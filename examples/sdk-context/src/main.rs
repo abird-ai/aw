@@ -1,8 +1,7 @@
 //! A labelled, deterministic SDK fixture. No CLI/web, credentials, file tools,
 //! project reads or real LLM. The store is SQLite in memory.
 use aw_agent_core::{
-    Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Message, Outcome, Provider,
-    Result,
+    Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput, ModelReply, Outcome, Provider, Result,
 };
 use aw_store::{
     ApplyContext, ApplyMode, PlanKind, PrepareContext, Selection, SessionBinding, SessionStore,
@@ -12,18 +11,10 @@ use std::{future::pending, path::PathBuf, sync::Arc};
 
 struct Fixture;
 impl Provider for Fixture {
-    fn stream<'a>(
-        &'a self,
-        _messages: &'a [Message],
-        _model: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
-            sink("[SDK fixture, not an LLM] Preserve the public API. Test outcomes remain attributed to the original source; no files or tests were touched.")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Default::default(),
-            })
+            out.text("[SDK fixture, not an LLM] Preserve the public API. Test outcomes remain attributed to the original source; no files or tests were touched.")?;
+            Ok(ModelReply::answer(Default::default()))
         })
     }
 }

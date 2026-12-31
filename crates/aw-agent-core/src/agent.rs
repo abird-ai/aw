@@ -12,9 +12,11 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 
 mod authored_read;
 mod native_write;
+mod round;
 mod tool_checkpoint;
 pub use authored_read::{NativeReadPort, PreparedNativeRead};
-pub use native_write::{NativeAgentState, NativeStateOwner, NativeStateWriter, NativeToolWrite};
+pub use native_write::{NativeAgentState, NativeStateOwner, NativeStateWriter, NativeToolCall};
+pub use round::{Proposal, Round, RoundPolicy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc, time::Duration};
@@ -167,6 +169,7 @@ pub struct AgentBuilder {
     binding_authority: crate::tool::ToolBindingAuthority,
     scope_lifecycles: Vec<Arc<dyn crate::InvocationScopeLifecycle>>,
     tool_policy_lifecycles: Vec<Arc<dyn crate::ToolPolicyLifecycle>>,
+    round_policy: Option<Arc<dyn RoundPolicy>>,
     revision_policy: Option<Arc<dyn crate::tool::ToolRevisionPolicy>>,
     account: Option<(AccountDescriptor, PrincipalId, String)>,
     delegated_default: bool,
@@ -228,6 +231,11 @@ impl AgentBuilder {
         self.tool_policy_lifecycles.push(lifecycle);
         self
     }
+    /// Install one trusted, shrink-only policy for model rounds and whole proposals.
+    pub fn round_policy(mut self, policy: Arc<dyn RoundPolicy>) -> Self {
+        self.round_policy = Some(policy);
+        self
+    }
     /// Explicit trusted host authorization, never inferred from an external
     /// hook, model selection or project document. Default is *no revisions*.
     pub fn tool_revision_policy(
@@ -238,7 +246,7 @@ impl AgentBuilder {
         self
     }
     /// Explicit host-owned account for the shorthand `prompt` path. Hosts with
-    /// multiple users should select a lease per prompt and call `prompt_as`.
+    /// multiple users should select a lease per submission with `Generate::using`.
     pub fn account(
         mut self,
         account: AccountDescriptor,
@@ -349,6 +357,7 @@ impl AgentBuilder {
             binding_authority,
             scope_lifecycles: self.scope_lifecycles,
             tool_policy_lifecycles: self.tool_policy_lifecycles,
+            round_policy: self.round_policy,
             revision_policy: self.revision_policy,
             default_pool: pool,
             default_account,
@@ -378,6 +387,7 @@ struct RevisionEvidence<'a> {
 struct ProviderProjection {
     messages: Vec<Message>,
     specs: Vec<ToolSpec>,
+    round_tools: Option<round::RoundTools>,
     tool_declarations: ToolDeclarationEvidence,
     // Retained locally after admission; later segments never select pending rows.
     initial_context: Vec<ContextBlock>,
@@ -457,32 +467,37 @@ impl TurnAccess<'_> {
         Ok(disclosure)
     }
 
+    fn context_check(&self) -> ContextCheck<'_> {
+        if self.admitted {
+            ContextCheck::Admitted {
+                turn_id: self.turn_id,
+                identity: self.identity,
+                prompt: self.input,
+                harness: self.agent.harness_execution_pin(),
+                segment: self.segment,
+            }
+        } else {
+            ContextCheck::Segment(self.identity, self.segment)
+        }
+    }
+
     async fn check(&self, reader: &mut SelectionReader) -> Result<()> {
         if let Some(journal) = &self.agent.journal {
             reader.revalidate()?;
-            let pin = self.agent.harness_execution_pin();
-            if self.admitted {
+            if !self.admitted {
                 journal
-                    .validate_admitted_context(
-                        self.turn_id,
-                        self.identity,
-                        self.input,
-                        pin,
-                        self.segment,
-                    )
-                    .await?;
-            } else {
-                journal
-                    .validate_harness(self.identity, self.input, pin)
-                    .await?;
-                journal
-                    .validate_context_for_segment(self.identity, self.segment)
+                    .validate_context(ContextCheck::Proposed {
+                        identity: self.identity,
+                        prompt: self.input,
+                        harness: self.agent.harness_execution_pin(),
+                    })
                     .await?;
             }
+            journal.validate_context(self.context_check()).await?;
             if let Some(expected) = self.capture {
                 // Authorizing today's pending set alone misses a withdrawn attachment.
                 let current = journal
-                    .prepare_context_for_segment(self.identity, self.segment)
+                    .prepare_context(ContextRead::Segment(self.identity, self.segment))
                     .await?;
                 if current.capture != Some(expected) {
                     return Err(Error::Conflict(
@@ -558,24 +573,26 @@ impl TurnAccess<'_> {
         let public = if self.agent.turn_hooks().is_empty() {
             output
         } else {
-            self.dispatch(
-                reader,
-                Some(crate::tool::NativeToolDeclarations::Invocation(specs)),
-                HookEvent::ToolResult {
-                    call: call.clone(),
-                    receipt: output.clone(),
-                    visible: output,
-                },
-                revision,
-            )
-            .await?
-            .visible_result()?
+            let visible = self
+                .dispatch(
+                    reader,
+                    Some(crate::tool::NativeToolDeclarations::Invocation(specs)),
+                    HookEvent::ToolResult {
+                        call: call.clone(),
+                        receipt: output.clone(),
+                        visible: output,
+                    },
+                    revision,
+                )
+                .await?
+                .visible_result()?;
+            if !visible.fits_budget(budget) {
+                return Err(Error::Limit(
+                    "tool hook projection exceeded per-call context budget",
+                ));
+            }
+            visible
         };
-        if public.content.len() > budget {
-            return Err(Error::Limit(
-                "tool hook projection exceeded per-call context budget",
-            ));
-        }
         self.check(reader).await?;
         self.check_tool(&call.name, revision)?;
         Ok(public)
@@ -624,6 +641,7 @@ pub struct Agent {
     binding_authority: crate::tool::ToolBindingAuthority,
     scope_lifecycles: Vec<Arc<dyn crate::InvocationScopeLifecycle>>,
     tool_policy_lifecycles: Vec<Arc<dyn crate::ToolPolicyLifecycle>>,
+    round_policy: Option<Arc<dyn RoundPolicy>>,
     revision_policy: Option<Arc<dyn crate::tool::ToolRevisionPolicy>>,
     default_pool: ProviderAccounts,
     default_account: Option<DefaultAccount>,
@@ -651,6 +669,7 @@ impl Agent {
             binding_authority: crate::tool::ToolBindingAuthority::default(),
             scope_lifecycles: Vec::new(),
             tool_policy_lifecycles: Vec::new(),
+            round_policy: None,
             revision_policy: None,
             account: None,
             delegated_default: false,
@@ -1170,6 +1189,7 @@ impl Agent {
             binding_authority: self.binding_authority.clone(),
             scope_lifecycles: self.scope_lifecycles.clone(),
             tool_policy_lifecycles: self.tool_policy_lifecycles.clone(),
+            round_policy: self.round_policy.clone(),
             revision_policy: self.revision_policy.clone(),
             default_pool: self.default_pool.clone(),
             default_account: self.default_account.clone(),
@@ -1311,13 +1331,8 @@ impl Agent {
     /// Registration contract only. A current grant is still required for every dispatch.
     pub fn requires_native_approval(&self, name: &str) -> bool {
         self.tools
-            .tools
             .get(name)
             .is_some_and(|tool| tool.requires_native_approval)
-    }
-    pub fn requires_native_write_approval(&self, name: &str) -> bool {
-        self.requires_native_approval(name)
-            && self.tools.effect_of(name) == Some(&ToolEffect::Write)
     }
     /// Host-only registration preflight. This includes ungranted tools so an
     /// external adapter can reject collisions/capacity *before* publishing any
@@ -1671,6 +1686,7 @@ impl Agent {
             || self.frozen_harness.is_some()
             || !self.compaction.empty()
             || !self.turn_hooks().is_empty()
+            || self.round_policy.is_some()
             || self.turn_context_program().is_some()
             || !self.context_blocks().is_empty()
         {
@@ -1741,7 +1757,10 @@ impl Agent {
         let identity = selected.identity();
         let request = selected
             .provider()
-            .retry_projection(&identity.model, messages)
+            .retry_projection(
+                crate::RetryKind::Opening,
+                &crate::ModelRequest::new(&identity.model, messages, &[]),
+            )
             .ok_or(Error::Unavailable("provider cannot project this retry"))?;
         selected.revalidate()?;
 
@@ -2126,93 +2145,97 @@ impl Agent {
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
         let selected = self.default_selection()?;
-        self.prompt_as(&selected, prompt, cancel, on_event).await
-    }
-    /// The host establishes the authenticated user and session read/append ACL,
-    /// then selects THAT user's provider lease. History is shared; credentials,
-    /// accounts, actor, payer, model and inference location are per call.
-    /// Inference may run in a local host independent of the remote history UI.
-    pub async fn prompt_as<C, F>(
-        &mut self,
-        selected: &ProviderSelection,
-        prompt: impl Into<String>,
-        cancel: C,
-        on_event: F,
-    ) -> Result<Turn>
-    where
-        C: Future<Output = ()> + Send,
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
-    {
-        // One pinned Turn state; avoid moving the large loop future through
-        // each embedded/hosted async caller's stack.
-        self.prompt_as_with_options(
-            selected,
-            prompt,
-            &crate::TurnOptions::default(),
+        Box::pin(self.generate_inner(
+            &selected,
+            (prompt.into(), Default::default()),
             cancel,
-            on_event,
-        )
+            (on_event, true),
+            None,
+            &TurnOptions::default(),
+        ))
         .await
+        .map(Generation::into_turn)
     }
 
-    /// Trusted submission path. Source labels never enter provider options
-    /// or messages. A same-context retry uses the journal's original source.
-    pub async fn prompt_from<C, F>(
+    /// Submit ordered content. The observer receives lifecycle events, not previews.
+    /// Check `Generation::answer` for an accepted final round.
+    pub async fn generate<C, F>(
         &mut self,
-        selected: &ProviderSelection,
-        prompt: impl Into<String>,
+        request: Generate<'_>,
+        cancel: C,
+        observe: F,
+    ) -> Result<Generation>
+    where
+        C: Future<Output = ()> + Send,
+        F: FnMut(&AgentEvent) + Send,
+    {
+        self.submit(None, request, cancel, observe).await
+    }
+
+    /// Trusted submission path. The host establishes the authenticated user's ACL
+    /// and explicitly selects that user's lease. Source labels stay out of settings.
+    pub async fn generate_from<C, F>(
+        &mut self,
         source: crate::input_history::Source,
-        options: &crate::TurnOptions,
+        request: Generate<'_>,
         cancel: C,
-        on_event: F,
-    ) -> Result<Turn>
+        observe: F,
+    ) -> Result<Generation>
     where
         C: Future<Output = ()> + Send,
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
+        F: FnMut(&AgentEvent) + Send,
     {
-        Box::pin(self.prompt_as_inner(selected, (prompt, source), cancel, on_event, None, options))
-            .await
+        self.submit(Some(source), request, cancel, observe).await
     }
 
-    /// Supply options for this invocation of the ordinary Agent loop.
-    pub async fn prompt_with_options<C, F>(
+    async fn submit<C, F>(
         &mut self,
-        prompt: impl Into<String>,
-        options: &crate::TurnOptions,
+        source: Option<crate::input_history::Source>,
+        mut request: Generate<'_>,
         cancel: C,
-        on_event: F,
-    ) -> Result<Turn>
+        mut observe: F,
+    ) -> Result<Generation>
     where
         C: Future<Output = ()> + Send,
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
+        F: FnMut(&AgentEvent) + Send,
     {
-        let selected = self.default_selection()?;
-        self.prompt_as_with_options(&selected, prompt, options, cancel, on_event)
-            .await
-    }
-
-    pub async fn prompt_as_with_options<C, F>(
-        &mut self,
-        selected: &ProviderSelection,
-        prompt: impl Into<String>,
-        options: &crate::TurnOptions,
-        cancel: C,
-        on_event: F,
-    ) -> Result<Turn>
-    where
-        C: Future<Output = ()> + Send,
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
-    {
-        self.prompt_from(
+        let default;
+        let selected = match request.selected {
+            Some(selected) => selected,
+            None if source.is_some() => {
+                return Err(Error::Denied(
+                    "trusted submission requires an explicit provider selection",
+                ));
+            }
+            None => {
+                default = self.default_selection()?;
+                &default
+            }
+        };
+        let mut delivery = request.delivery.take();
+        let (prompt, options) = request.prepare()?;
+        let deliver = delivery.is_some();
+        let callback = |event: &AgentEvent| {
+            if !matches!(event, AgentEvent::Delta { .. }) {
+                observe(event);
+            }
+            match delivery.as_mut() {
+                Some(send) => send(event),
+                None => Ok(()),
+            }
+        };
+        // Pin the large Turn future once at the host boundary.
+        Box::pin(self.generate_inner(
             selected,
-            prompt,
-            Default::default(),
-            options,
+            (prompt, source.unwrap_or_default()),
             cancel,
-            on_event,
-        )
+            (callback, deliver),
+            None,
+            &options,
+        ))
         .await
     }
+
     /// One Actor admission adapter over the SAME Agent turn loop. The optional
     /// trusted host step gate only interrupts or parks at existing safe phases;
     /// it cannot change tool grants, inject unjournaled context or run models.
@@ -2239,25 +2262,42 @@ impl Agent {
                 &default
             }
         };
-        Box::pin(self.prompt_as_inner(
+        Box::pin(self.generate_inner(
             selected,
-            input,
+            (input.0.into(), input.1),
             cancel,
-            on_event,
+            (on_event, true),
             Some(gate),
-            &crate::TurnOptions::default(),
+            &TurnOptions::default(),
         ))
         .await
+        .map(Generation::into_turn)
     }
+
+    fn declaration_evidence(
+        selected: &ProviderSelection,
+        tool_checks: accounts::TurnToolChecks,
+        specs: &[ToolSpec],
+    ) -> Result<ToolDeclarationEvidence> {
+        let tool_declarations = ToolDeclarationEvidence::from_specs(specs)?;
+        if !specs.is_empty() && !selected.supports_turn_tools(tool_checks.model_allows)? {
+            return Err(Error::Protocol(
+                "selected provider does not support configured tool protocol",
+            ));
+        }
+        Ok(tool_declarations)
+    }
+
     async fn prepare_provider_projection(
         &self,
         selected: &ProviderSelection,
         tool_checks: accounts::TurnToolChecks,
         input: &str,
         current_turn: Option<(&[Message], &[ContextBlock])>,
-        turn_id: u64,
+        machine: &TurnMachine,
         step_gate: Option<&dyn crate::control::AgentStepGate>,
     ) -> Result<ProviderProjection> {
+        let turn_id = machine.turn_id();
         if self.persistence_fault {
             return Err(Error::Storage(
                 "journal failed; reload/recover the session before continuing",
@@ -2292,7 +2332,7 @@ impl Agent {
         let mut prepared_context = match (&self.journal, current_turn) {
             (Some(journal), None) => {
                 journal
-                    .prepare_context_for_segment(identity, authority_segment.as_ref())
+                    .prepare_context(ContextRead::Segment(identity, authority_segment.as_ref()))
                     .await?
             }
             _ => PreparedContextBlocks::default(),
@@ -2411,7 +2451,7 @@ impl Agent {
         if let Some(toolset) = self.turn_toolset() {
             self.validate_toolset(toolset)?;
         }
-        let specs = self
+        let mut specs = self
             .tools
             .visible_selected(
                 &identity.actor,
@@ -2425,22 +2465,23 @@ impl Agent {
                     .allows_bound(&identity.actor, &self.tool_policy, &spec.name, step_gate)
             })
             .collect::<Vec<_>>();
-        let tool_declarations = ToolDeclarationEvidence::from_specs(&specs)?;
-        if !specs.is_empty() && !selected.supports_turn_tools(tool_checks.model_allows)? {
-            return Err(Error::Protocol(
-                "selected provider does not support configured tool protocol",
-            ));
-        }
+        let round_tools = if let Some(policy) = self.round_policy.as_deref() {
+            let mut tools = round::RoundTools::new(self, &specs)?;
+            tools.narrow(self, policy, machine, identity, &mut specs, step_gate)?;
+            Some(tools)
+        } else {
+            None
+        };
+        let tool_declarations = Self::declaration_evidence(selected, tool_checks, &specs)?;
         tool_checks.check_input(&messages, &specs)?;
         reader.revalidate()?;
         if let Some(journal) = &self.journal {
-            journal
-                .validate_context_for_segment(identity, authority_segment.as_ref())
-                .await?;
+            journal.validate_context(access.context_check()).await?;
         }
         Ok(ProviderProjection {
             messages,
             specs,
+            round_tools,
             tool_declarations,
             initial_context: prepared_context.blocks,
             context_capture: prepared_context.capture,
@@ -2469,15 +2510,15 @@ impl Agent {
         Some(grants)
     }
 
-    async fn prompt_as_inner<C, F>(
+    async fn generate_inner<C, F>(
         &mut self,
         selected: &ProviderSelection,
-        (prompt, source): (impl Into<String>, crate::input_history::Source),
+        (prompt, source): (String, crate::input_history::Source),
         cancel: C,
-        mut on_event: F,
+        (mut on_event, deliver): (F, bool),
         step_gate: Option<&dyn crate::control::AgentStepGate>,
         options: &crate::TurnOptions,
-    ) -> Result<Turn>
+    ) -> Result<Generation>
     where
         C: Future<Output = ()> + Send,
         F: FnMut(&AgentEvent) -> Result<()> + Send,
@@ -2495,7 +2536,6 @@ impl Agent {
             ));
         }
         let id = self.conversation.next_turn_id();
-        let prompt = prompt.into();
         #[cfg(any(feature = "prompt-image", feature = "structured-output"))]
         let original = match self.journal.as_ref().and_then(|journal| {
             journal.original_turn_options(id, active_selection.identity(), &prompt)
@@ -2508,6 +2548,22 @@ impl Agent {
         };
         #[cfg(any(feature = "prompt-image", feature = "structured-output"))]
         let options = original.as_ref().unwrap_or(options);
+        // Also check journal-supplied options. No existing text host, Actor,
+        // private replay window or delegated executor can retain mixed output.
+        if !options.output.is_text()
+            && (deliver
+                || step_gate.is_some()
+                || self.journal.is_some()
+                || self.execution_binding.is_some()
+                || self.execution_scope.is_some()
+                || self.frozen_harness.is_some()
+                || !self.compaction.empty()
+                || active_selection.provider().delegated_binding().is_some())
+        {
+            return Err(Error::Unavailable(
+                "media output requires an in-memory destination",
+            ));
+        }
         if options.generation.is_some() && (self.journal.is_some() || self.frozen_harness.is_some())
         {
             return Err(Error::Unavailable(
@@ -2529,11 +2585,7 @@ impl Agent {
         };
         #[cfg(feature = "prompt-image")]
         let options = normalized.as_ref();
-        let tool_checks = if options.is_empty() {
-            accounts::TurnToolChecks::default()
-        } else {
-            active_selection.preflight_turn_options(options)?
-        };
+        let mut tool_checks = active_selection.preflight_turn_options(options)?;
         let mut identity = active_selection.identity().clone();
         let mut selection_reader = active_selection.reader()?;
         let mut sink_reader = active_selection.reader()?;
@@ -2551,22 +2603,33 @@ impl Agent {
             owner_cancel.as_mut().as_pin_mut(),
         );
         tokio::pin!(cancel);
+        // The same turn machine is driven by std Agent and no_std+alloc
+        // embedding hosts. Native async transport/journals are only host ports.
+        let mut machine = portable_step(TurnMachine::new(
+            id,
+            portable_step(PortableLimits::new(
+                self.tool_policy.max_model_rounds,
+                self.tool_policy.max_tool_calls,
+            ))?,
+        ))?;
+        // Pin once in the Turn future; deadline wrappers move only a reference.
         let prepare = self.prepare_provider_projection(
             &active_selection,
             tool_checks,
             &prompt,
             None,
-            id,
+            &machine,
             step_gate,
         );
         let ProviderProjection {
             mut messages,
             mut specs,
+            mut round_tools,
             mut tool_declarations,
             initial_context,
             context_capture,
             context_projection,
-        } = match controlled(prepare, cancel.as_mut(), deadline).await {
+        } = match controlled(std::pin::pin!(prepare), cancel.as_mut(), deadline).await {
             Ok(v) => v,
             Err(e) => {
                 let _ = notify(
@@ -2612,6 +2675,7 @@ impl Agent {
             .options
             .max_output_bytes
             .saturating_sub(prior.map_or(0, |t| t.answer.len()));
+        let emit_deltas = deliver || self.events.is_some();
         let mut original_callback = on_event;
         let mut held = Vec::<AgentEvent>::new();
         let sender = if guarded { None } else { self.events.clone() };
@@ -2653,15 +2717,12 @@ impl Agent {
                 prompt: prompt.clone(),
                 identity: identity.clone(),
             };
-            let admission = journal.begin_with_input_source(
-                start,
-                self.harness_execution_pin().cloned(),
-                context_capture,
-                context_projection,
-                source,
-                retry_projection,
-            );
-            match admission.await {
+            let admission = TurnAdmission::from(start)
+                .with_source(source)
+                .with_harness(self.harness_execution_pin().cloned())
+                .with_retry_projection(retry_projection)
+                .with_context(context_capture, context_projection)?;
+            match journal.begin(admission).await {
                 Ok(admitted) => (admitted.0, project_retry),
                 Err(e) => {
                     self.persistence_fault = matches!(e, Error::Storage(_));
@@ -2686,15 +2747,7 @@ impl Agent {
             context_messages: vec![Message::text(id * 1024, Role::User, &prompt)],
             needs_reconciliation: false,
         };
-        // The same turn machine is driven by std Agent and no_std+alloc
-        // embedding hosts. Native async transport/journals are only host ports.
-        let mut machine = portable_step(TurnMachine::new(
-            id,
-            portable_step(PortableLimits::new(
-                self.tool_policy.max_model_rounds,
-                self.tool_policy.max_tool_calls,
-            ))?,
-        ))?;
+        let mut final_content = generation::Content::default();
         let mut portable_trace = Vec::<PortableEvent>::new();
         let mut provider_attempt_ordinal = 0u32;
         let mut journaled_authority_segment: Option<crate::AuthoritySegment> = None;
@@ -2716,6 +2769,7 @@ impl Agent {
                 },
             )?;
             'model_rounds: for round in 0..self.tool_policy.max_model_rounds {
+                let mut refresh_offer = round > 0;
                 if let Some(gate) = step_gate {
                     // Prior effects have already been factually receipted.
                     // Cancelled here means a settled interrupted Turn, never
@@ -2742,6 +2796,7 @@ impl Agent {
                                 "same-Turn authority-update input is invalid",
                             ));
                         }
+                        refresh_offer |= self.round_policy.is_some();
                         note_input(turn.context_messages.len(), gate, &update.segment);
                         let message = Message::text(
                             id * 1024 + turn.context_messages.len() as u64,
@@ -2787,19 +2842,22 @@ impl Agent {
                                         .find(|message| message.role == Role::User)
                                         .map(|message| message.content.clone())
                                         .unwrap_or_else(|| prompt.clone());
+                                    tool_checks = active_selection.preflight_turn_options(options)?;
                                     let rebuilt = self
                                         .prepare_provider_projection(
                                             &active_selection,
-                                            accounts::TurnToolChecks::default(),
+                                            tool_checks,
                                             &projection_input,
                                             Some((&turn.context_messages, &initial_context)),
-                                            id,
+                                            &machine,
                                             step_gate,
                                         )
                                         .await?;
                                     messages = rebuilt.messages;
                                     specs = rebuilt.specs;
+                                    round_tools = rebuilt.round_tools;
                                     tool_declarations = rebuilt.tool_declarations;
+                                    refresh_offer = false;
                                 }
                                 Some(_) => evidence.validate_identity(&identity)?,
                                 None if evidence.actor != identity.actor => {
@@ -2825,10 +2883,28 @@ impl Agent {
                         }
                     }
                 }
-                if round > 0 {
+                if let (Some(tools), Some(policy)) = (&mut round_tools, self.round_policy.as_deref()) {
+                    // Admission prepared round one. Steering or a revoked grant can
+                    // invalidate that offer before the first model checkpoint.
+                    refresh_offer = refresh_offer || specs.iter().any(|spec| {
+                        !self.tools.allows_bound(
+                            &identity.actor, &self.tool_policy, &spec.name, step_gate,
+                        )
+                    });
+                    if refresh_offer
+                        && tools.narrow(self, policy, &machine, &identity, &mut specs, step_gate)?
+                    {
+                        tool_declarations =
+                            Self::declaration_evidence(&active_selection, tool_checks, &specs)?;
+                    }
+                }
+                if refresh_offer {
                     // Even a denied proposal adds a call and result to history.
                     tool_checks.check_input(&messages, &specs)?;
                 }
+                let current_round = self.round_policy.as_deref().map(|policy| {
+                    (policy, self.next_round(&machine, &identity, &specs))
+                });
                 portable_trace.push(portable_step(machine.begin_model())?);
                 debug_assert_eq!(machine.rounds(), round + 1);
                 selection_reader.revalidate()?;
@@ -2861,10 +2937,10 @@ impl Agent {
                     segment: journaled_authority_segment.as_ref(),
                     capture: None,
                 };
-                let mut round_text = String::new();
+                let round_start = turn.answer.len();
                 let mut extra_used = 0u8;
                 let mut opening_refusal = None;
-                let reply = loop {
+                let (mut reply, content) = loop {
                     if provider_attempt_ordinal >= crate::MAX_PROVIDER_ATTEMPTS_PER_TURN {
                         return Err(Error::Limit(
                             "bounded provider-attempt limit reached; no hidden retry",
@@ -2932,92 +3008,75 @@ impl Agent {
                         } else {
                             None
                         };
-                        let start = JournalEntry::InvocationStarted {
-                            ordinal: invocation_context.ordinal,
-                            identity: identity.clone(),
-                            tool_declarations: Some(tool_declarations),
-                        };
-                        if let Some(refusal) = opening_refusal.take() {
-                            match j.append_opening_retry(id, start, projection).await? {
-                                journal::JournalAppend::Committed => {}
-                                journal::JournalAppend::DeferredByBudget(block) => {
-                                    // Settle the actual refusal; show both reasons.
-                                    turn.error = Some(format!("{refusal}; {block}"));
-                                    return Err(refusal);
-                                }
-                            }
-                        } else {
-                            j.append_invocation_start(id, start, projection).await?;
+                        let mut start = InvocationStart::new(
+                            invocation_context.ordinal,
+                            identity.clone(),
+                            Some(tool_declarations),
+                        )?.with_retry_projection(projection);
+                        let refusal = opening_refusal.take();
+                        if refusal.is_some() {
+                            let prior = turn.invocations.last().ok_or(Error::Protocol(
+                                "opening retry lacks its settled refusal",
+                            ))?;
+                            start = start.after_opening_refusal(prior)?;
+                        }
+                        if let JournalAppend::DeferredByBudget(block) = j.start_invocation(id, start).await? {
+                            let Some(refusal) = refusal else {
+                                return Err(block);
+                            };
+                            // Settle the actual refusal; show both reasons.
+                            turn.error = Some(format!("{refusal}; {block}"));
+                            return Err(refusal);
                         }
                     }
-                    let text_before = round_text.len();
-                    let mut sink_fault = None;
-                    let generated = {
-                        let mut sink = |text: &str| -> Result<()> {
-                            if sink_fault.is_some() {
-                                return Err(Error::Protocol("stream already rejected"));
-                            }
-                            let accepted = (|| {
-                                sink_reader.revalidate()?;
-                                if turn.answer.len().saturating_add(text.len())
-                                    > answer_limit
-                                {
-                                    return Err(Error::Limit("response text limit reached"));
-                                }
-                                round_text.push_str(text);
-                                turn.answer.push_str(text);
-                                notify(
-                                    &sender,
-                                    &mut on_event,
-                                    AgentEvent::Delta {
-                                        turn_id: id,
-                                        text: text.into(),
-                                    },
-                                )
-                            })();
-                            if let Err(error) = accepted {
-                                sink_fault = Some(error);
-                                return Err(Error::Protocol("stream callback rejected"));
-                            }
-                            Ok(())
-                        };
-                        controlled(
-                            async {
-                                access.check(&mut selection_reader).await?;
-                                let window = self.compaction_window(&active_selection)?;
-                                if let Some(disclosure) = &retry_disclosure {
-                                    disclosure.revalidate()?;
-                                }
-                                active_selection
-                                    .provider()
-                                    .invoke_admitted(
-                                        crate::provider::AdmittedInvocation {
-                                            context: &invocation_context,
-                                            selected: &active_selection,
-                                            agent: self,
-                                            window,
-                                            retry_disclosure: retry_disclosure.as_ref(),
-                                        },
-                                        &messages,
-                                        &specs,
-                                        &mut sink,
-                                        options,
-                                    )
-                                    .await
-                            },
-                            cancel.as_mut(),
-                            deadline,
-                        )
-                        .await
+                    let remaining = answer_limit.saturating_sub(turn.answer.len());
+                    let mut sink = |text: &str| -> Result<()> {
+                        sink_reader.revalidate()?;
+                        turn.answer.push_str(text);
+                        if emit_deltas {
+                            notify(
+                                &sender,
+                                &mut on_event,
+                                AgentEvent::Delta { turn_id: id, text: text.into() },
+                            )?;
+                        }
+                        Ok(())
                     };
+                    let mut output = ModelOutput::for_agent(&mut sink, options.output, remaining);
+                    let generated = controlled(
+                        async {
+                            access.check(&mut selection_reader).await?;
+                            let window = self.compaction_window(&active_selection)?;
+                            if let Some(disclosure) = &retry_disclosure {
+                                disclosure.revalidate()?;
+                            }
+                            let call = crate::ModelCall::admitted(
+                                crate::provider::AdmittedInvocation {
+                                    context: &invocation_context,
+                                    selected: &active_selection,
+                                    agent: self,
+                                    window,
+                                    retry_disclosure: retry_disclosure.as_ref(),
+                                },
+                                &messages,
+                                &specs,
+                                options,
+                            );
+                            active_selection.provider().invoke(call, &mut output).await
+                        },
+                        cancel.as_mut(),
+                        deadline,
+                    )
+                    .await;
+                    let (content, sink_fault) = output.finish();
                     let undisbursed = matches!(generated, Err(Error::BeforeDispatch(_)))
-                        && round_text.len() == text_before
+                        && content.is_empty()
                         && sink_fault.is_none();
                     let record = InvocationRecord {
                         ordinal: invocation_context.ordinal,
                         identity: identity.clone(),
                         tool_declarations: Some(tool_declarations),
-                        meta: generated.as_ref().ok().map(|r| r.meta.clone()),
+                        meta: generated.as_ref().ok().map(crate::ModelReply::meta),
                         outcome: if sink_fault.is_some() {
                             "stream_rejected"
                         } else if undisbursed {
@@ -3055,7 +3114,7 @@ impl Agent {
                     if let Err(ref error) = generated {
                         if prior.is_none() && self.options.retry.allow(
                             error,
-                            round_text.len() != text_before,
+                            !content.is_empty(),
                             extra_used,
                             provider_attempt_ordinal,
                         ) {
@@ -3086,55 +3145,77 @@ impl Agent {
                             continue;
                         }
                     }
-                    break generated?;
+                    break (generated?, content);
                 };
-                turn.meta = Some(reply.meta.clone());
+                turn.meta = Some(reply.meta());
                 let mut assistant = Message::text(
                     id * 1024 + turn.context_messages.len() as u64,
                     Role::Assistant,
-                    round_text,
+                    &turn.answer[round_start..],
                 );
-                assistant.tool_calls = reply.tool_calls.clone();
-                assistant.provider_context = reply.provider_context;
+                assistant.tool_calls = reply.tool_calls().to_vec();
+                assistant.provider_context = reply.provider_context.take();
                 if let Some(j) = &self.journal {
                     let mut recorded = assistant.clone();
                     recorded.provider_context = None;
                     j.append(id, JournalEntry::Assistant { message: recorded })
                         .await?;
                 }
-                if reply.tool_calls.is_empty() {
+                if !matches!(reply.finish(), crate::Finish::Calls(_)) {
+                    let complete = matches!(reply.finish(), crate::Finish::Answer);
                     #[cfg(feature = "structured-output")]
                     if let Some(schema) = &options.output_schema {
-                        // Text emitted during tool rounds is progress, outside the final JSON value.
+                        // Tool-round progress is outside the final JSON value.
                         turn.answer.clone_from(&assistant.content);
-                        if reply.meta.complete() {
+                        if complete {
                             if let Err(error) = schema.parse_answer(&turn.answer) {
                                 turn.context_messages.push(assistant);
                                 return Err(error);
                             }
                         }
                     }
-                    portable_trace.push(portable_step(
-                        machine.complete_text(reply.meta.complete(), !turn.answer.is_empty()),
-                    )?);
                     turn.context_messages.push(assistant);
-                    if !reply.meta.complete() || turn.answer.is_empty() {
-                        turn.outcome = Outcome::Incomplete;
-                        turn.error = Some(match reply.meta.finish_reason.as_str() {
-                            "refusal" => "provider refused the requested structured answer",
-                            "incomplete" => "provider returned an incomplete response",
-                            _ => "provider did not complete a text answer",
-                        }.into());
-                    } else {
+                    let accepted = complete && content.satisfies(options.output);
+                    if accepted {
+                        if let Some((policy, entry)) = current_round {
+                            entry.check(policy, Proposal::Final)?;
+                        }
                         turn.outcome = Outcome::Completed;
+                    } else {
+                        turn.outcome = Outcome::Incomplete;
+                        turn.error = Some(match reply.finish() {
+                            crate::Finish::Refused if options.output_schema().is_some() => {
+                                "provider refused the requested structured answer"
+                            }
+                            crate::Finish::Refused => "provider refused the requested answer",
+                            crate::Finish::Incomplete => "provider returned an incomplete response",
+                            _ => "provider did not complete the requested answer",
+                        }.into());
+                    }
+                    if options.output.is_text() {
+                        portable_trace.push(portable_step(machine.complete_text(
+                            complete, !content.is_empty(),
+                        ))?);
+                    } else {
+                        portable_step(machine.complete_content(accepted))?;
+                    }
+                    if accepted {
+                        final_content = content;
                     }
                     return Ok::<(), Error>(());
+                }
+                if content.has_media() {
+                    return Err(Error::Protocol("media in a tool round cannot be replayed"));
                 }
                 if prior.is_some() {
                     return Err(Error::Denied("saved Tool round permits an answer only; no Tool was run"));
                 }
-                let proposals = reply
-                    .tool_calls
+                let original = match reply.finish() {
+                    crate::Finish::Calls(calls) => calls,
+                    _ => return Err(Error::Protocol("expected a complete tool proposal")),
+                };
+                let calls = original.as_slice();
+                let proposals = calls
                     .iter()
                     .map(|call| ProposedCall {
                         id: &call.id,
@@ -3142,10 +3223,7 @@ impl Agent {
                     })
                     .collect::<Vec<_>>();
                 let proposed_event = machine
-                    .propose_batch(
-                        &proposals,
-                        matches!(reply.meta.finish_reason.as_str(), "tool_calls" | "stop"),
-                    )
+                    .propose_batch(&proposals, true)
                     .map_err(|error| match error {
                         aw_agent_kernel::turn::Error::Exhausted => Error::Limit(
                             "tool-call budget exhausted; no calls from this round executed",
@@ -3170,12 +3248,19 @@ impl Agent {
                     std::collections::BTreeMap::<String, (ToolCall, ToolSource, ToolEffect)>::new();
                 // A mixed undeclared batch cannot expose any proposal to Tool
                 // callbacks or Hooks. The original denial path receipts every ID.
-                let all_declared = reply
-                    .tool_calls
+                let all_declared = calls
                     .iter()
                     .all(|call| specs.iter().any(|spec| spec.name == call.name));
-                for call in &reply.tool_calls {
-                    call.validate_envelope()?;
+                let mut veto = match current_round {
+                    Some((policy, entry)) if all_declared => {
+                        entry.check(policy, Proposal::Calls(original)).err()
+                    }
+                    _ => None,
+                };
+                for call in calls {
+                    if veto.is_some() {
+                        break;
+                    }
                     if !all_declared {
                         if !specs.iter().any(|spec| spec.name == call.name) {
                             denied.insert(call.id.clone(), "Tool was not declared for this provider invocation");
@@ -3191,9 +3276,11 @@ impl Agent {
                         denied.insert(call.id.clone(), "not granted or source unavailable");
                         continue;
                     }
-                    let (tool, spec) = self.tools.get(&call.name).ok_or(Error::Protocol(
+                    let registered = self.tools.get(&call.name).ok_or(Error::Protocol(
                         "registered tool disappeared before preflight",
                     ))?;
+                    let tool = &registered.tool;
+                    let spec = &registered.spec;
                     if tool.validate(&call.arguments).is_err() {
                         denied.insert(call.id.clone(), "invalid proposed tool arguments");
                         continue;
@@ -3239,7 +3326,7 @@ impl Agent {
                                 policy.as_ref(),
                                 call,
                                 &approved,
-                                &spec,
+                                spec,
                                 source,
                                 &identity,
                             )
@@ -3266,10 +3353,8 @@ impl Agent {
                         denied.insert(call.id.clone(), "grant/schema changed during tool hook");
                         continue;
                     }
-                    let authored_scope = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        tool.authored_read_scope()
-                    })).map_err(|_| Error::Denied("authored Read scope panicked"))?;
-                    if let Some(scope) = &authored_scope {
+                    let dispatch = registered.native_dispatch()?;
+                    if let tool::NativeDispatch::Authored(scope) = &dispatch {
                         if scope.validate_for(&self.binding_authority, &self.tools, &approved.name).is_err()
                             || self.journal.is_none()
                             || self.turn_hooks().iter().any(|hook| hook.wants_stage(HookStage::Tool))
@@ -3278,15 +3363,28 @@ impl Agent {
                             continue;
                         }
                     }
-                    batch.push((approved, tool, spec, authored_scope));
+                    batch.push((approved, tool, spec, dispatch));
                 }
-                if !denied.is_empty() {
+                // Only a fully authorized revision needs a second whole-group
+                // decision. Unchanged proposals borrow the provider batch above.
+                if denied.is_empty() && !revisions.is_empty() {
+                    if let Some((policy, entry)) = current_round {
+                        let effective = batch
+                            .iter()
+                            .map(|(call, ..)| call.clone())
+                            .collect::<Vec<_>>();
+                        veto = crate::CallBatch::try_from(effective)
+                            .and_then(|group| entry.check(policy, Proposal::Calls(&group)))
+                            .err();
+                    }
+                }
+                if veto.is_some() || !denied.is_empty() {
                     portable_trace.push(portable_step(machine.reject_batch())?);
                     // Assistant is an ORIGINAL immutable provider proposal.
                     // A denial cannot rewrite or delete its tool-call IDs.
                     messages.push(assistant.clone());
                     turn.context_messages.push(assistant);
-                    for call in &reply.tool_calls {
+                    for call in calls {
                         let reason = denied
                             .get(&call.id)
                             .copied()
@@ -3335,6 +3433,9 @@ impl Agent {
                         );
                         turn.context_messages.push(message.clone());
                         messages.push(message);
+                    }
+                    if let Some(error) = veto {
+                        return Err(error);
                     }
                     continue;
                 }
@@ -3385,7 +3486,7 @@ impl Agent {
                         portable_trace.push(portable_step(machine.reject_batch())?);
                         messages.push(assistant.clone());
                         turn.context_messages.push(assistant.clone());
-                        for call in &reply.tool_calls {
+                        for call in calls {
                             let output = ToolOutput::error(ToolRecord::SUPERSEDED);
                             let record = ToolRecord {
                                 authored: None,
@@ -3630,8 +3731,8 @@ impl Agent {
                     // retains its actual Read effect for journal/reconciliation.
                     let effects = batch[cursor..]
                         .iter()
-                        .map(|(call, _, spec, authored)| {
-                            if authored.is_none() && spec.effect == ToolEffect::Read
+                        .map(|(call, _, spec, dispatch)| {
+                            if matches!(dispatch, tool::NativeDispatch::Ordinary) && spec.effect == ToolEffect::Read
                                 && call.arguments.get("parallel").and_then(|v| v.as_bool())
                                     == Some(true)
                             {
@@ -3650,10 +3751,10 @@ impl Agent {
                     let bash_size=if self.tool_policy.allow_parallel_bash {
                         let pending=&batch[cursor..];
                         let mut count=0usize;
-                        for (call,tool,spec,authored) in pending.iter()
+                        for (call,tool,spec,dispatch) in pending.iter()
                             .take(self.tool_policy.max_parallel_bash){
-                            let candidate=authored.is_none() && spec.effect==ToolEffect::Process
-                                && !self.requires_native_approval(&call.name)
+                            let candidate=matches!(dispatch, tool::NativeDispatch::Ordinary)
+                                && spec.effect==ToolEffect::Process
                                 &&matches!(call.name.as_str(),
                                     "bash"|"pwsh"|"powershell")
                                 &&call.arguments.get("parallel")
@@ -3853,7 +3954,7 @@ impl Agent {
                                 output.validate_with_limit(result_ceiling)?;
                                 Ok::<_, Error>((
                                     ordinal,
-                                    bounded_tool_output(output, result_budget),
+                                    output.bounded(result_budget)?,
                                 ))
                             });
                         }
@@ -3879,15 +3980,7 @@ impl Agent {
                                 // Revocation during an in-flight read cannot
                                 // leak stale content into the next model round.
                                 let check = async {
-                                    selection_reader.revalidate()?;
-                                    if let Some(j) = &self.journal {
-                                        j.validate_context_for_segment(
-                                            &identity,
-                                            journaled_authority_segment.as_ref(),
-                                        )
-                                        .await?;
-                                    }
-                                    selection_reader.revalidate()?;
+                                    access.check(&mut selection_reader).await?;
                                     for (call, _, spec, _) in wave {
                                         if let Some((original, source, effect)) =
                                             revisions.get(&call.id)
@@ -4026,7 +4119,7 @@ impl Agent {
                     }
                     // Barrier or singleton path preserves the original
                     // exact journal/tool events and portable E2 trace.
-                    let (call, tool, spec, authored_scope) = batch[cursor].clone();
+                    let (call, tool, spec, dispatch) = batch[cursor].clone();
                     let result_ceiling = self
                         .tools
                         .result_ceiling_of(&call.name)
@@ -4045,16 +4138,14 @@ impl Agent {
                         output: None,
                     };
                     let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
-                        original, revised: &call, spec: &spec, source, effect,
+                        original, revised: &call, spec, source, effect,
                     });
-                    let approved_grant = if matches!(spec.effect, ToolEffect::Write | ToolEffect::Process)
-                        && self.requires_native_approval(&call.name)
-                    {
-                        let approval = tool.native_approval().ok_or(Error::Denied("registered native approval unavailable"))?;
-                        Some(controlled(
+                    let reviewed = if let tool::NativeDispatch::Reviewed(approval) = dispatch {
+                        let grant = controlled(
                             access.approve_native_call(approval, &mut selection_reader, &invocation_context, &call, revision),
                             cancel.as_mut(), deadline,
-                        ).await?)
+                        ).await?;
+                        Some((approval, grant))
                     } else {
                         None
                     };
@@ -4097,7 +4188,7 @@ impl Agent {
                             // An acknowledged intent is not a grant to enter Tool code.
                             access.check(reader).await?;
                             access.check_tool(&call.name, revision)?;
-                            if let Some(grant) = &approved_grant {
+                            if let Some((_, grant)) = &reviewed {
                                 self.binding_authority.revalidate(&identity.actor, grant.binding())?;
                             }
                             portable_trace.push(portable_step(machine.start_effect(true))?);
@@ -4125,7 +4216,7 @@ impl Agent {
                                     live_step_gate: step_gate.map(|gate| gate.shared_gate()).transpose()?,
                                 })
                     };
-                    let output = if let Some(scope) = authored_scope.as_deref() {
+                    let output = if let tool::NativeDispatch::Authored(scope) = &dispatch {
                         match controlled(entry(&mut selection_reader), cancel.as_mut(), tool_deadline).await {
                             Ok(context) => {
                                 let mut read = NativeReadPort::new(
@@ -4149,18 +4240,18 @@ impl Agent {
                     } else {
                         controlled(async {
                             let context = entry(&mut selection_reader).await?;
-                            if approved_grant.is_some() || (context.effect == ToolEffect::Write
+                            if reviewed.is_some() || (context.effect == ToolEffect::Write
                                 && self.frozen_harness.as_ref().is_none_or(|h| h.toolset.is_some())
                                 && self.journal.is_some() && context.source.is_trusted_host()
                                 && self.tools.claim_route_of(&call.name).is_none())
                             {
-                                let port = NativeToolWrite {
+                                let port = NativeToolCall {
                                     context, access: &access, reader: &mut selection_reader,
-                                    name: &call.name, revision, deadline: tool_deadline,
-                                    approved: approved_grant.as_ref().map(|_| (tool.as_ref(), &call.arguments)),
+                                    call: &call, revision, deadline: tool_deadline,
+                                    approved: reviewed.as_ref().map(|(_, grant)| (tool.as_ref(), grant)),
                                 };
-                                if approved_grant.is_some() {
-                                    tool.execute_approved(port, &call.arguments).await
+                                if let Some((approval, _)) = &reviewed {
+                                    approval.execute_approved(port, &call.arguments).await
                                 } else {
                                     tool.execute_write(port, &call.arguments).await
                                 }
@@ -4173,7 +4264,7 @@ impl Agent {
                     match output {
                         Ok(output) => {
                             output.validate_with_limit(result_ceiling)?;
-                            let output = bounded_tool_output(output, result_budget);
+                            let output = output.bounded(result_budget)?;
                             portable_trace.push(portable_step(machine.settle_effect())?);
                             turn.tool_records[index].status = if output.is_error {
                                 ToolStatus::Failed
@@ -4244,18 +4335,20 @@ impl Agent {
                     return Err(Error::Limit("tool trace budget reached"));
                 }
                 if !turn.answer.is_empty() {
-                    if turn.answer.len() + 2 > self.options.max_output_bytes {
+                    if turn.answer.len() + 2 > answer_limit {
                         return Err(Error::Limit("response text limit reached"));
                     }
                     turn.answer.push_str("\n\n");
-                    notify(
-                        &sender,
-                        &mut on_event,
-                        AgentEvent::Delta {
-                            turn_id: id,
-                            text: "\n\n".into(),
-                        },
-                    )?;
+                    if emit_deltas {
+                        notify(
+                            &sender,
+                            &mut on_event,
+                            AgentEvent::Delta {
+                                turn_id: id,
+                                text: "\n\n".into(),
+                            },
+                        )?;
+                    }
                 }
             }
             Err(Error::Limit(
@@ -4308,7 +4401,7 @@ impl Agent {
         }
         if let Some(j) = &self.journal {
             if let Err(e) = j
-                .finish_with_input_sources(turn.clone(), failure, &sources)
+                .finish(TurnSettlement::new(turn.clone(), failure, &sources))
                 .await
             {
                 self.persistence_fault = true;
@@ -4318,7 +4411,7 @@ impl Agent {
         }
         if guarded {
             if let Some(j) = &self.journal {
-                if let Err(e) = j.validate_context().await {
+                if let Err(e) = j.validate_context(ContextCheck::Owner).await {
                     self.persistence_fault = true;
                     return Err(e);
                 }
@@ -4349,12 +4442,15 @@ impl Agent {
                 }
             }
         }
-        let _ = notify(
-            &self.events,
-            &mut original_callback,
-            AgentEvent::Finished { turn: turn.clone() },
-        );
-        Ok(turn)
+        let finished = AgentEvent::Finished { turn };
+        if let Some(sender) = &self.events {
+            let _ = sender.send(finished.clone());
+        }
+        let _ = original_callback(&finished);
+        let AgentEvent::Finished { turn } = finished else {
+            unreachable!()
+        };
+        Ok(Generation::new(turn, final_content))
     }
 }
 /// Mark and journal every *acknowledged* read intent interrupted, in model
@@ -4442,38 +4538,6 @@ fn per_tool_result_budget(fair_share: usize, registered_ceiling: usize) -> Resul
     Ok(budget)
 }
 
-fn bounded_tool_output(mut output: ToolOutput, budget: usize) -> ToolOutput {
-    if output.content.len() > budget {
-        // A truncated JSON object is neither a valid machine result nor
-        // transparent to the model. Preserve truthful machine-readable
-        // truncation metadata instead of slicing through encoded binary data.
-        if output.content.starts_with('{') || output.content.starts_with('[') {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&output.content) {
-                if value.is_object() || value.is_array() {
-                    const MARKERS: [&str; 2] = [
-                        r#"{"truncated":true,"incomplete_reason":"output_budget","hint":"retry with smaller limit or narrower path"}"#,
-                        r#"{"truncated":true}"#,
-                    ];
-                    for marker in MARKERS {
-                        if marker.len() <= budget {
-                            output.content = marker.to_owned();
-                            output.truncated = true;
-                            return output;
-                        }
-                    }
-                }
-            }
-        }
-        let mut boundary = budget;
-        while !output.content.is_char_boundary(boundary) {
-            boundary -= 1;
-        }
-        output.content.truncate(boundary);
-        output.truncated = true;
-    }
-    output
-}
-
 fn tool_result_message(id: u64, call: &ToolCall, output: &ToolOutput) -> Message {
     let mut message = Message::text(id, Role::Tool, output.model_content());
     message.tool_call_id = Some(call.id.clone());
@@ -4518,55 +4582,31 @@ mod output_projection_tests {
         calls: AtomicUsize,
     }
     impl Provider for OneToolProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("test requires typed tool invocation")) })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
-        ) -> crate::provider::ModelFuture<'a> {
+
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
                 if call == 0 {
-                    Ok(crate::provider::ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            usage: crate::Usage {
-                                input_tokens: Some(1),
-                                output_tokens: Some(1),
-                            },
-                        },
-                        tool_calls: vec![ToolCall {
+                    ModelReply::calls(
+                        vec![ToolCall {
                             id: "budget-call".into(),
                             name: self.name.into(),
                             arguments: serde_json::json!({}),
                         }],
-                        provider_context: None,
-                    })
-                } else {
-                    sink("done")?;
-                    Ok(crate::provider::ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: crate::Usage {
-                                input_tokens: Some(1),
-                                output_tokens: Some(1),
-                            },
+                        crate::Usage {
+                            input_tokens: Some(1),
+                            output_tokens: Some(1),
                         },
-                        tool_calls: Vec::new(),
-                        provider_context: None,
-                    })
+                    )
+                } else {
+                    out.text("done")?;
+                    Ok(ModelReply::answer(crate::Usage {
+                        input_tokens: Some(1),
+                        output_tokens: Some(1),
+                    }))
                 }
             })
         }
@@ -4682,12 +4722,7 @@ mod output_projection_tests {
 
     struct ParallelPolicyProvider;
     impl Provider for ParallelPolicyProvider {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -4854,11 +4889,17 @@ mod output_projection_tests {
     #[test]
     fn structured_json_is_never_cut_mid_token_when_budget_allows_marker() {
         let data = serde_json::json!({"entries":["a".repeat(400)],"truncated":false}).to_string();
-        let bounded = bounded_tool_output(ToolOutput::text(data), 160);
+        let bounded = ToolOutput::text(data).bounded(160).unwrap();
         assert!(bounded.truncated);
         let parsed: serde_json::Value = serde_json::from_str(&bounded.content).unwrap();
         assert_eq!(parsed["truncated"], true);
         assert_eq!(parsed["incomplete_reason"], "output_budget");
+        let error = ToolOutput::error(format!("  {{\"note\":\"{}\"}}", "x".repeat(120)));
+        assert!(error.content.len() < 160 && error.model_content().len() > 160);
+        let projected = error.bounded(160).unwrap();
+        assert!(projected.is_error && projected.truncated);
+        assert!(projected.model_content().len() <= 160);
+        assert!(ToolOutput::bounded_text(r#"{"more":"does not fit"}"#, 10).is_err());
     }
     #[test]
     fn model_receives_parseable_json_when_tool_signals_truncation() {
@@ -4897,9 +4938,19 @@ mod output_projection_tests {
     }
     #[test]
     fn ordinary_text_truncates_at_unicode_boundary() {
-        let bounded = bounded_tool_output(ToolOutput::text("snow 雪 works"), 7);
+        let marker = "\n[output truncated]";
+        let budget = 7 + marker.len();
+        let text = "snow 雪 works and more text";
+        let bounded = ToolOutput::text(text).bounded(budget).unwrap();
         assert!(bounded.truncated);
         assert_eq!(bounded.content, "snow ");
+        assert_eq!(bounded.model_content(), format!("snow {marker}"));
+        assert_eq!(bounded.clone().bounded(budget).unwrap(), bounded);
+        let literal = format!("literal{marker}");
+        let complete = ToolOutput::bounded_text(&literal, literal.len()).unwrap();
+        assert!(!complete.truncated);
+        assert_eq!(complete.model_content(), literal);
+        assert!(ToolOutput::bounded_text(text, marker.len() - 1).is_err());
     }
 }
 
@@ -4917,25 +4968,23 @@ mod native_context_tests {
 
     struct InertProvider;
     impl Provider for InertProvider {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             panic!("native preparation must not invoke the provider")
         }
     }
 
     struct Journal;
     impl TurnJournal for Journal {
-        fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
+        fn begin(&self, _: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
             panic!("native preparation must not admit a Turn")
+        }
+        fn start_invocation(&self, _: u64, _: InvocationStart) -> JournalFuture<'_, JournalAppend> {
+            panic!("native preparation must not start an invocation")
         }
         fn append<'a>(&'a self, _: u64, _: JournalEntry) -> JournalFuture<'a, ()> {
             panic!("native preparation must not append journal evidence")
         }
-        fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+        fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
             panic!("native preparation must not finish a Turn")
         }
         fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {

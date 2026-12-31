@@ -14,20 +14,13 @@ struct Echo {
     contexts: Arc<Mutex<Vec<Vec<Message>>>>,
 }
 impl Provider for Echo {
-    fn stream<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.contexts.lock().unwrap().push(messages.to_vec());
-            sink("answer")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                ..Default::default()
-            })
+            out.text("answer")?;
+            Ok(ModelReply::answer(Default::default()))
         })
     }
 }
@@ -165,13 +158,11 @@ async fn private_sources_do_not_change_provider_messages_or_crowd_out_human_reca
     for (client, source) in [(&mut agent, human), (&mut automated, plugin.clone())] {
         let selected = client.default_selection()?;
         client
-            .prompt_from(
-                &selected,
-                "continue",
+            .generate_from(
                 source,
-                &TurnOptions::default(),
+                Generate::text("continue").using(&selected),
                 pending(),
-                |_| Ok(()),
+                |_| {},
             )
             .await?;
         client.prompt("next", pending(), |_| Ok(())).await?;
@@ -186,13 +177,11 @@ async fn private_sources_do_not_change_provider_messages_or_crowd_out_human_reca
     let selected = agent.default_selection()?;
     for _ in 0..130 {
         agent
-            .prompt_from(
-                &selected,
-                "loop",
+            .generate_from(
                 plugin.clone(),
-                &TurnOptions::default(),
+                Generate::text("loop").using(&selected),
                 pending(),
-                |_| Ok(()),
+                |_| {},
             )
             .await?;
     }

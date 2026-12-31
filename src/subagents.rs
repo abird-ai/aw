@@ -3273,9 +3273,10 @@ mod tests {
     use super::*;
     use aw::config;
     use aw_agent_core::{
-        AccountDescriptor, AgentExecutionBinding, CompletionFuture, CompletionMeta, DeltaSink,
-        InvocationScope, JournalEntry, Outcome, PrincipalId, Provider, ToolCall, ToolContext,
-        ToolEffect, ToolRecord, ToolStatus, Turn, TurnJournal, TurnStart, Usage,
+        AccountDescriptor, AgentExecutionBinding, DeltaSink, InvocationScope,
+        JournalEntry, ModelCall, ModelIntent, ModelOutput, Outcome, PrincipalId, Provider,
+        RequestSupport, ToolCall, ToolContext, ToolEffect, ToolRecord, ToolStatus, Turn,
+        TurnJournal, TurnStart, Usage,
     };
     use aw_agent_core::{Message, ModelFuture, ModelReply, Role};
     #[cfg(feature = "workspace")]
@@ -3342,35 +3343,16 @@ mod tests {
 
     impl ModelFirstProvider {
         fn tool_reply(call_id: &str, name: &str, arguments: Value) -> ModelReply {
-            ModelReply {
-                meta: CompletionMeta {
-                    finish_reason: "tool_calls".into(),
-                    usage: Usage {
-                        input_tokens: Some(8),
-                        output_tokens: Some(4),
-                    },
-                },
-                tool_calls: vec![ToolCall {
-                    id: call_id.into(),
-                    name: name.into(),
-                    arguments,
-                }],
-                provider_context: None,
-            }
+            ModelReply::calls(vec![ToolCall {
+                id: call_id.into(),
+                name: name.into(),
+                arguments,
+            }], Usage { input_tokens: Some(8), output_tokens: Some(4) }).unwrap()
         }
 
         fn final_reply(sink: &mut DeltaSink<'_>, answer: &str) -> Result<ModelReply> {
             sink(answer)?;
-            Ok(ModelReply {
-                meta: CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(8),
-                        output_tokens: Some(4),
-                    },
-                },
-                ..Default::default()
-            })
+            Ok(ModelReply::answer(Usage { input_tokens: Some(8), output_tokens: Some(4) }))
         }
 
         fn last_tool_content(messages: &[Message]) -> Result<&str> {
@@ -3403,30 +3385,17 @@ mod tests {
     }
 
     impl Provider for ModelFirstProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
 
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async {
-                Err(Error::Protocol(
-                    "model-first fixture requires tool protocol",
-                ))
-            })
-        }
-
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [Message],
-            _: &'a str,
-            tools: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let tools = call.request().tools();
             Box::pin(async move {
                 let round = self.calls.fetch_add(1, Ordering::SeqCst);
                 let names = tools
@@ -3457,7 +3426,7 @@ mod tests {
                         )
                     }
                     (ModelFirstWorkflow::Read, 1) => {
-                        return Self::final_reply(sink, "read workflow complete")
+                        return Self::final_reply(&mut |s| out.text(s), "read workflow complete")
                     }
                     (ModelFirstWorkflow::Graph, 0) => {
                         assert!(names.contains("batch"));
@@ -3473,7 +3442,7 @@ mod tests {
                         )
                     }
                     (ModelFirstWorkflow::Graph, 1) => {
-                        return Self::final_reply(sink, "graph workflow complete")
+                        return Self::final_reply(&mut |s| out.text(s), "graph workflow complete")
                     }
                     (ModelFirstWorkflow::BashHandoff, 0) => {
                         assert!(names.contains("bash"));
@@ -3534,7 +3503,10 @@ mod tests {
                         )
                     }
                     (ModelFirstWorkflow::BashHandoff, 4) => {
-                        return Self::final_reply(sink, "bash handoff workflow complete")
+                        return Self::final_reply(
+                            &mut |s| out.text(s),
+                            "bash handoff workflow complete",
+                        )
                     }
                     _ => return Err(Error::Protocol("unexpected model-first provider round")),
                 };
@@ -3708,41 +3680,17 @@ mod tests {
     }
 
     impl Provider for ModelFirstAgentProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
 
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            messages: &'a [Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async move {
-                if Self::is_child(messages) {
-                    self.child_calls.fetch_add(1, Ordering::SeqCst);
-                    sink("model-first child answer")?;
-                    return Ok(CompletionMeta {
-                        finish_reason: "stop".into(),
-                        usage: Usage {
-                            input_tokens: Some(6),
-                            output_tokens: Some(4),
-                        },
-                    });
-                }
-                Err(Error::Protocol(
-                    "parent Agent workflow requires tool protocol",
-                ))
-            })
-        }
-
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [Message],
-            _: &'a str,
-            tools: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let tools = call.request().tools();
             Box::pin(async move {
                 if Self::is_child(messages) {
                     self.child_calls.fetch_add(1, Ordering::SeqCst);
@@ -3754,17 +3702,11 @@ mod tests {
                         vec!["events_publish", "events_subscribe"],
                         "stable model-only child exposes only bounded Agent/Event controls"
                     );
-                    sink("model-first child answer")?;
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(6),
-                                output_tokens: Some(4),
-                            },
-                        },
-                        ..Default::default()
-                    });
+                    out.text("model-first child answer")?;
+                    return Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(6),
+                        output_tokens: Some(4),
+                    }));
                 }
 
                 let round = self.parent_calls.fetch_add(1, Ordering::SeqCst);
@@ -3779,15 +3721,8 @@ mod tests {
                 match round {
                     0 => {
                         *self.first_tool.lock().unwrap() = Some("agent".into());
-                        Ok(ModelReply {
-                            meta: CompletionMeta {
-                                finish_reason: "tool_calls".into(),
-                                usage: Usage {
-                                    input_tokens: Some(8),
-                                    output_tokens: Some(4),
-                                },
-                            },
-                            tool_calls: vec![ToolCall {
+                        ModelReply::calls(
+                            vec![ToolCall {
                                 id: "mf-agent".into(),
                                 name: "agent".into(),
                                 arguments: json!({
@@ -3795,8 +3730,11 @@ mod tests {
                                     "background":false
                                 }),
                             }],
-                            provider_context: None,
-                        })
+                            Usage {
+                                input_tokens: Some(8),
+                                output_tokens: Some(4),
+                            },
+                        )
                     }
                     1 => {
                         let result = messages
@@ -3807,17 +3745,11 @@ mod tests {
                                 "parent Agent workflow missing child result",
                             ))?;
                         assert!(result.content.contains("model-first child answer"));
-                        sink("parent Agent workflow complete")?;
-                        Ok(ModelReply {
-                            meta: CompletionMeta {
-                                finish_reason: "stop".into(),
-                                usage: Usage {
-                                    input_tokens: Some(8),
-                                    output_tokens: Some(4),
-                                },
-                            },
-                            ..Default::default()
-                        })
+                        out.text("parent Agent workflow complete")?;
+                        Ok(ModelReply::answer(Usage {
+                            input_tokens: Some(8),
+                            output_tokens: Some(4),
+                        }))
                     }
                     _ => Err(Error::Protocol("unexpected parent Agent workflow round")),
                 }
@@ -3943,12 +3875,11 @@ mod tests {
         let accounts = ProviderAccounts::new("local").unwrap();
         struct ProviderFixture;
         impl Provider for ProviderFixture {
-            fn stream<'a>(
+            fn invoke<'a>(
                 &'a self,
-                _: &'a [Message],
-                _: &'a str,
-                _: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
+                _: ModelCall<'a>,
+                _: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
                 Box::pin(async { Err(Error::Protocol("provider unused")) })
             }
         }
@@ -4032,30 +3963,18 @@ mod tests {
     }
 
     impl Provider for WholeGraphDelegateProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
 
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async {
-                Err(Error::Protocol(
-                    "whole-Graph delegate fixture requires tool protocol",
-                ))
-            })
-        }
-
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [Message],
-            model: &'a str,
-            tools: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let model = call.request().model();
+            let tools = call.request().tools();
             Box::pin(async move {
                 assert_eq!(model, "fixture-model");
                 let is_delegate = messages.iter().any(|message| {
@@ -4086,33 +4005,23 @@ mod tests {
                             !tool_result.content.is_empty(),
                             "delegate receives one factual original Batch receipt"
                         );
-                        sink("delegate prose must never replace the Graph receipt")?;
-                        return Ok(ModelReply {
-                            meta: CompletionMeta {
-                                finish_reason: "stop".into(),
-                                usage: Usage {
-                                    input_tokens: Some(4),
-                                    output_tokens: Some(2),
-                                },
-                            },
-                            ..Default::default()
-                        });
+                        out.text("delegate prose must never replace the Graph receipt")?;
+                        return Ok(ModelReply::answer(Usage {
+                            input_tokens: Some(4),
+                            output_tokens: Some(2),
+                        }));
                     }
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            usage: Usage {
-                                input_tokens: Some(4),
-                                output_tokens: Some(1),
-                            },
-                        },
-                        tool_calls: vec![ToolCall {
+                    return ModelReply::calls(
+                        vec![ToolCall {
                             id: "delegate-whole-graph".into(),
                             name: "batch".into(),
                             arguments: json!({}),
                         }],
-                        provider_context: None,
-                    });
+                        Usage {
+                            input_tokens: Some(4),
+                            output_tokens: Some(1),
+                        },
+                    );
                 }
 
                 self.parent_calls.fetch_add(1, Ordering::SeqCst);
@@ -4127,28 +4036,15 @@ mod tests {
                     assert!(!result
                         .content
                         .contains("delegate prose must never replace the Graph receipt"));
-                    sink("whole graph parent done")?;
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(4),
-                                output_tokens: Some(2),
-                            },
-                        },
-                        ..Default::default()
-                    });
+                    out.text("whole graph parent done")?;
+                    return Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(4),
+                        output_tokens: Some(2),
+                    }));
                 }
 
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "tool_calls".into(),
-                        usage: Usage {
-                            input_tokens: Some(4),
-                            output_tokens: Some(1),
-                        },
-                    },
-                    tool_calls: vec![ToolCall {
+                ModelReply::calls(
+                    vec![ToolCall {
                         id: "whole-graph-batch".into(),
                         name: "batch".into(),
                         arguments: json!({
@@ -4159,8 +4055,11 @@ mod tests {
                             ]]
                         }),
                     }],
-                    provider_context: None,
-                })
+                    Usage {
+                        input_tokens: Some(4),
+                        output_tokens: Some(1),
+                    },
+                )
             })
         }
     }
@@ -4169,30 +4068,17 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Provider for PolicyDelegateProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
 
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async {
-                Err(Error::Protocol(
-                    "policy delegate fixture requires tool protocol",
-                ))
-            })
-        }
-
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [Message],
-            _model: &'a str,
-            tools: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let tools = call.request().tools();
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 assert!(messages.iter().any(|message| {
@@ -4215,33 +4101,23 @@ mod tests {
                         messages.last().unwrap().tool_call_id.as_deref(),
                         Some("delegate-original")
                     );
-                    sink("delegate prose must not replace the native receipt")?;
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(4),
-                                output_tokens: Some(2),
-                            },
-                        },
-                        ..Default::default()
-                    })
+                    out.text("delegate prose must not replace the native receipt")?;
+                    Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(4),
+                        output_tokens: Some(2),
+                    }))
                 } else {
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            usage: Usage {
-                                input_tokens: Some(4),
-                                output_tokens: Some(1),
-                            },
-                        },
-                        tool_calls: vec![ToolCall {
+                    ModelReply::calls(
+                        vec![ToolCall {
                             id: "delegate-original".into(),
                             name: "read".into(),
                             arguments: json!({}),
                         }],
-                        provider_context: None,
-                    })
+                        Usage {
+                            input_tokens: Some(4),
+                            output_tokens: Some(1),
+                        },
+                    )
                 }
             })
         }
@@ -4294,12 +4170,13 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Provider for EchoProvider {
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            messages: &'a [aw_agent_core::Message],
-            model: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
+        ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let model = call.request().model();
             Box::pin(async move {
                 assert_eq!(model, "fixture-model");
                 assert!(messages
@@ -4309,14 +4186,11 @@ mod tests {
                     .iter()
                     .any(|message| message.content == "parent secret text"));
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                sink("child answer")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(3),
-                        output_tokens: Some(2),
-                    },
-                })
+                out.text("child answer")?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                }))
             })
         }
     }
@@ -4326,12 +4200,13 @@ mod tests {
         finish_successor: Arc<tokio::sync::Notify>,
     }
     impl Provider for ForkHistoryProvider {
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            messages: &'a [aw_agent_core::Message],
-            model: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
+        ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let model = call.request().model();
             Box::pin(async move {
                 assert_eq!(model, "fixture-model");
                 assert!(messages
@@ -4350,18 +4225,15 @@ mod tests {
                     .iter()
                     .any(|message| message.content == "active parent turn"));
                 if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    sink("fork child answer")?;
+                    out.text("fork child answer")?;
                 } else {
                     self.finish_successor.notified().await;
-                    sink("successor answer")?;
+                    out.text("successor answer")?;
                 }
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(5),
-                        output_tokens: Some(2),
-                    },
-                })
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(5),
+                    output_tokens: Some(2),
+                }))
             })
         }
     }
@@ -4372,40 +4244,18 @@ mod tests {
         grandchild_calls: Arc<AtomicUsize>,
     }
     impl Provider for GraphAgentProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
 
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            messages: &'a [Message],
-            model: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async move {
-                assert_eq!(model, "fixture-model");
-                assert!(messages
-                    .iter()
-                    .any(|message| message.content == "level2 graph child"));
-                self.grandchild_calls.fetch_add(1, Ordering::SeqCst);
-                sink("level2 graph answer")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(2),
-                        output_tokens: Some(1),
-                    },
-                })
-            })
-        }
-
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [Message],
-            model: &'a str,
-            tools: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let model = call.request().model();
+            let tools = call.request().tools();
             Box::pin(async move {
                 assert_eq!(model, "fixture-model");
                 if messages
@@ -4414,17 +4264,11 @@ mod tests {
                 {
                     assert!(!tools.iter().any(|tool| tool.name == "batch"));
                     self.grandchild_calls.fetch_add(1, Ordering::SeqCst);
-                    sink("level2 graph answer")?;
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(2),
-                                output_tokens: Some(1),
-                            },
-                        },
-                        ..Default::default()
-                    });
+                    out.text("level2 graph answer")?;
+                    return Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(2),
+                        output_tokens: Some(1),
+                    }));
                 }
 
                 if messages
@@ -4444,27 +4288,14 @@ mod tests {
                         let result = messages.last().unwrap();
                         assert_eq!(result.tool_call_id.as_deref(), Some("nested-agent"));
                         assert!(result.content.contains("level2 graph answer"));
-                        sink("level1 graph answer")?;
-                        return Ok(ModelReply {
-                            meta: CompletionMeta {
-                                finish_reason: "stop".into(),
-                                usage: Usage {
-                                    input_tokens: Some(4),
-                                    output_tokens: Some(2),
-                                },
-                            },
-                            ..Default::default()
-                        });
+                        out.text("level1 graph answer")?;
+                        return Ok(ModelReply::answer(Usage {
+                            input_tokens: Some(4),
+                            output_tokens: Some(2),
+                        }));
                     }
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            usage: Usage {
-                                input_tokens: Some(3),
-                                output_tokens: Some(1),
-                            },
-                        },
-                        tool_calls: vec![ToolCall {
+                    return ModelReply::calls(
+                        vec![ToolCall {
                             id: "nested-agent".into(),
                             name: "agent".into(),
                             arguments: json!({
@@ -4473,8 +4304,11 @@ mod tests {
                                 "background":false
                             }),
                         }],
-                        provider_context: None,
-                    });
+                        Usage {
+                            input_tokens: Some(3),
+                            output_tokens: Some(1),
+                        },
+                    );
                 }
 
                 self.parent_calls.fetch_add(1, Ordering::SeqCst);
@@ -4483,27 +4317,17 @@ mod tests {
                     .any(|m| m.role == Role::User && m.content == "independent graph")
                 {
                     if messages.last().is_some_and(|m| m.role == Role::Tool) {
-                        sink("independent answer")?;
-                        return Ok(ModelReply {
-                            meta: CompletionMeta {
-                                finish_reason: "stop".into(),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        });
+                        out.text("independent answer")?;
+                        return Ok(ModelReply::answer(Default::default()));
                     }
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            ..Default::default()
-                        },
-                        tool_calls: vec![ToolCall {
+                    return ModelReply::calls(
+                        vec![ToolCall {
                             id: "independent-read".into(),
                             name: "batch".into(),
                             arguments: json!({"ops":[["read",{"path":"marker","numbered":false}]]}),
                         }],
-                        ..Default::default()
-                    });
+                        Default::default(),
+                    );
                 }
                 let batch = tools
                     .iter()
@@ -4528,28 +4352,15 @@ mod tests {
                     let result = messages.last().unwrap();
                     assert_eq!(result.tool_call_id.as_deref(), Some("graph-agent-batch"));
                     assert!(result.content.contains("level1 graph answer"));
-                    sink("parent graph answer")?;
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(4),
-                                output_tokens: Some(2),
-                            },
-                        },
-                        ..Default::default()
-                    });
+                    out.text("parent graph answer")?;
+                    return Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(4),
+                        output_tokens: Some(2),
+                    }));
                 }
 
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "tool_calls".into(),
-                        usage: Usage {
-                            input_tokens: Some(4),
-                            output_tokens: Some(1),
-                        },
-                    },
-                    tool_calls: vec![ToolCall {
+                ModelReply::calls(
+                    vec![ToolCall {
                         id: "graph-agent-batch".into(),
                         name: "batch".into(),
                         arguments: json!({
@@ -4564,8 +4375,11 @@ mod tests {
                             ]]
                         }),
                     }],
-                    provider_context: None,
-                })
+                    Usage {
+                        input_tokens: Some(4),
+                        output_tokens: Some(1),
+                    },
+                )
             })
         }
     }
@@ -4576,38 +4390,18 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Provider for RecursiveProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            messages: &'a [Message],
-            model: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async move {
-                assert_eq!(model, "fixture-model");
-                assert!(messages
-                    .iter()
-                    .any(|message| message.content == "level2 task"));
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                sink("level2 answer")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(2),
-                        output_tokens: Some(1),
-                    },
-                })
-            })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [Message],
-            model: &'a str,
-            tools: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let model = call.request().model();
+            let tools = call.request().tools();
             Box::pin(async move {
                 assert_eq!(model, "fixture-model");
                 let names = tools
@@ -4620,17 +4414,11 @@ mod tests {
                 {
                     assert_eq!(names, vec!["events_publish", "events_subscribe"]);
                     self.calls.fetch_add(1, Ordering::SeqCst);
-                    sink("level2 answer")?;
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(2),
-                                output_tokens: Some(1),
-                            },
-                        },
-                        ..Default::default()
-                    });
+                    out.text("level2 answer")?;
+                    return Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(2),
+                        output_tokens: Some(1),
+                    }));
                 }
                 assert_eq!(names, vec!["agent", "events_publish", "events_subscribe"]);
                 assert!(messages
@@ -4653,27 +4441,14 @@ mod tests {
                         "{}",
                         result.content
                     );
-                    sink("level1 answer")?;
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(4),
-                                output_tokens: Some(2),
-                            },
-                        },
-                        ..Default::default()
-                    })
+                    out.text("level1 answer")?;
+                    Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(4),
+                        output_tokens: Some(2),
+                    }))
                 } else {
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            usage: Usage {
-                                input_tokens: Some(3),
-                                output_tokens: Some(1),
-                            },
-                        },
-                        tool_calls: vec![ToolCall {
+                    ModelReply::calls(
+                        vec![ToolCall {
                             id: "recursive-leaf".into(),
                             name: "agent".into(),
                             arguments: json!({
@@ -4682,8 +4457,11 @@ mod tests {
                                 "background": false
                             }),
                         }],
-                        provider_context: None,
-                    })
+                        Usage {
+                            input_tokens: Some(3),
+                            output_tokens: Some(1),
+                        },
+                    )
                 }
             })
         }
@@ -4695,24 +4473,18 @@ mod tests {
     }
     #[cfg(feature = "workspace")]
     impl Provider for WorkspaceToolProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("workspace fixture requires tool adapter")) })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [Message],
-            model: &'a str,
-            tools: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let model = call.request().model();
+            let tools = call.request().tools();
             Box::pin(async move {
                 assert_eq!(model, "fixture-model");
                 let names = tools
@@ -4739,27 +4511,17 @@ mod tests {
                     let result = messages.last().unwrap();
                     assert_eq!(result.tool_call_id.as_deref(), Some("child-write"));
                     assert!(!result.content.starts_with("ERROR:"));
-                    sink("child workspace answer")?;
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(4),
-                                output_tokens: Some(2),
-                            },
-                        },
-                        ..Default::default()
-                    })
+                    out.text("child workspace answer")?;
+                    Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(4),
+                        output_tokens: Some(2),
+                    }))
                 } else {
                     assert!(messages
                         .iter()
                         .any(|message| message.content == "workspace task"));
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            ..Default::default()
-                        },
-                        tool_calls: vec![ToolCall {
+                    ModelReply::calls(
+                        vec![ToolCall {
                             id: "child-write".into(),
                             name: "write".into(),
                             arguments: json!({
@@ -4767,8 +4529,8 @@ mod tests {
                                 "content": "created only in child worktree\\n"
                             }),
                         }],
-                        provider_context: None,
-                    })
+                        Default::default(),
+                    )
                 }
             })
         }
@@ -4778,24 +4540,17 @@ mod tests {
     struct ReadOnlyToolProvider;
     #[cfg(feature = "workspace")]
     impl Provider for ReadOnlyToolProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("read-only fixture requires tool adapter")) })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [Message],
-            _: &'a str,
-            tools: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let tools = call.request().tools();
             Box::pin(async move {
                 let names = tools
                     .iter()
@@ -4807,27 +4562,17 @@ mod tests {
                     .is_some_and(|message| message.role == Role::Tool)
                 {
                     assert!(messages.last().unwrap().content.contains("parent bytes"));
-                    sink("read-only child answer")?;
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    })
+                    out.text("read-only child answer")?;
+                    Ok(ModelReply::answer(Default::default()))
                 } else {
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            ..Default::default()
-                        },
-                        tool_calls: vec![ToolCall {
+                    ModelReply::calls(
+                        vec![ToolCall {
                             id: "child-read".into(),
                             name: "read".into(),
                             arguments: json!({"path":"base.txt","line":1,"lines":20}),
                         }],
-                        provider_context: None,
-                    })
+                        Default::default(),
+                    )
                 }
             })
         }
@@ -5182,7 +4927,7 @@ mod tests {
                 turn_id: 1,
                 prompt: "parent paid attempt".into(),
                 identity: selected.identity().clone(),
-            })
+            }.into())
             .await
             .unwrap();
         for kind in [
@@ -5445,7 +5190,7 @@ mod tests {
                 turn_id: 1,
                 prompt: "parent policy turn".into(),
                 identity: identity.clone(),
-            })
+            }.into())
             .await
             .unwrap();
 
@@ -6179,7 +5924,7 @@ mod tests {
                 turn_id: 1,
                 prompt: "parent seed".into(),
                 identity: identity.clone(),
-            })
+            }.into())
             .await
             .unwrap();
         parent_handle
@@ -6197,7 +5942,7 @@ mod tests {
                 invocations: Vec::new(),
                 context_messages: Vec::new(),
                 needs_reconciliation: false,
-            })
+            }.into())
             .await
             .unwrap();
         parent_handle
@@ -6205,7 +5950,7 @@ mod tests {
                 turn_id: 2,
                 prompt: "active parent turn".into(),
                 identity: identity.clone(),
-            })
+            }.into())
             .await
             .unwrap();
 
@@ -6557,7 +6302,7 @@ mod tests {
                     turn_id: 1,
                     prompt: "delegate".into(),
                     identity: identity.clone(),
-                })
+                }.into())
                 .await?;
             let ctx = ToolContext {
                 effect: ToolEffect::Process,
@@ -6615,16 +6360,12 @@ mod tests {
                 turn_id: 2,
                 prompt: "unfinished".into(),
                 identity: identity.clone(),
-            })
+            }.into())
             .await?;
-            next.start_delegated_invocation(
-                child.info.delegation_root_id.as_deref().unwrap(),
-                2,
-                1,
-                identity,
-                None,
-            )
-            .await?;
+            next.with_delegation_budget(child.info.delegation_root_id.clone().unwrap())
+                .start_invocation(2, aw_agent_core::InvocationStart::new(1, identity, None)?)
+                .await?
+                .require_commit()?;
             let pending = live.owner.jobs_queue_text_from_parent(
                 &ToolContext {
                     call_id: "later".into(),
@@ -6736,7 +6477,7 @@ mod tests {
                 turn_id: 1,
                 prompt: "parent secret text".into(),
                 identity: identity.clone(),
-            })
+            }.into())
             .await
             .unwrap();
 
@@ -6883,7 +6624,7 @@ mod tests {
             .1
             .with_delegation_budget(relations[0].delegation_root_id.clone().unwrap());
         child_journal
-            .validate_harness(&identity, "child continuation", None)
+            .validate_context(aw_agent_core::ContextCheck::Proposed { identity: &identity, prompt: "child continuation", harness: None })
             .await
             .unwrap();
         // Session Submit alone must not release child context without its admitted segment.
@@ -6906,18 +6647,18 @@ mod tests {
             .unwrap();
         assert!(matches!(
             child_journal
-                .validate_context_for_segment(selected.identity(), None)
+                .validate_context(aw_agent_core::ContextCheck::Segment(selected.identity(), None))
                 .await,
             Err(Error::Denied(_))
         ));
         assert!(matches!(
             child_journal
-                .additional_context_for_segment(selected.identity(), None)
+                .prepare_context(aw_agent_core::ContextRead::Segment(selected.identity(), None))
                 .await,
             Err(Error::Denied(_))
         ));
         let prepared_context = child_journal
-            .prepare_context_for_segment(&identity, None)
+            .prepare_context(aw_agent_core::ContextRead::Segment(&identity, None))
             .await
             .unwrap();
         assert!(prepared_context.blocks.is_empty());
@@ -6929,22 +6670,17 @@ mod tests {
         };
         assert!(matches!(
             child_journal
-                .validate_harness(&identity, "child continuation", Some(&inherited_pin))
+                .validate_context(aw_agent_core::ContextCheck::Proposed { identity: &identity, prompt: "child continuation", harness: Some(&inherited_pin) })
                 .await,
             Err(Error::Conflict(_))
         ));
         assert!(matches!(
             child_journal
-                .begin_with_context_projection(
-                    TurnStart {
+                .begin(aw_agent_core::TurnAdmission::from(TurnStart {
                         turn_id: 2,
                         prompt: "child continuation".into(),
                         identity: identity.clone(),
-                    },
-                    Some(inherited_pin),
-                    prepared_context.capture,
-                    Some(aw_agent_core::ContextProjection::new(Vec::new()).unwrap()),
-                )
+                    }).with_harness(Some(inherited_pin)).with_context(prepared_context.capture, Some(aw_agent_core::ContextProjection::new(Vec::new()).unwrap())).unwrap())
                 .await,
             Err(Error::Conflict(_))
         ));
@@ -7550,19 +7286,20 @@ mod tests {
             started: Arc<AtomicBool>,
         }
         impl Provider for BlockingProvider {
-            fn stream<'a>(
+            fn invoke<'a>(
                 &'a self,
-                messages: &'a [Message],
-                model: &'a str,
-                _sink: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
+                call: ModelCall<'a>,
+                _: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
+                let messages = call.request().messages();
+                let model = call.request().model();
                 Box::pin(async move {
                     assert_eq!(model, "fixture-model");
                     assert!(messages
                         .iter()
                         .any(|message| message.content == "blocking task"));
                     self.started.store(true, Ordering::SeqCst);
-                    std::future::pending::<Result<CompletionMeta>>().await
+                    std::future::pending().await
                 })
             }
         }
@@ -7603,7 +7340,7 @@ mod tests {
                 turn_id: 1,
                 prompt: "parent secret text".into(),
                 identity: identity.clone(),
-            })
+            }.into())
             .await
             .unwrap();
         let parent_binding = store.agent_binding(&actor, &parent.id, &branch.id).unwrap();
@@ -7760,7 +7497,7 @@ mod tests {
                 turn_id: 1,
                 prompt: "parent secret text".into(),
                 identity: identity.clone(),
-            })
+            }.into())
             .await
             .unwrap();
         // The real Agent journals its Assistant proposal before the Process
@@ -7939,7 +7676,7 @@ mod tests {
                 turn_id: 1,
                 prompt: "parent secret text".into(),
                 identity: identity.clone(),
-            })
+            }.into())
             .await
             .unwrap();
         // The real Agent journals its Assistant proposal before the Process
@@ -8104,7 +7841,7 @@ mod tests {
                 turn_id: 1,
                 prompt: "delegate".into(),
                 identity: identity.clone(),
-            })
+            }.into())
             .await
             .unwrap();
         // The real Agent journals its Assistant proposal before the Process

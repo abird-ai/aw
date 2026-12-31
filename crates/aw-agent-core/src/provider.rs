@@ -5,26 +5,29 @@ pub mod target;
 #[cfg(feature = "prompt-image")]
 pub use input::PromptPart;
 
-use crate::{
-    tool::{ToolCall, ToolSpec},
-    CompletionMeta, Error, Message, Result,
-};
+use crate::{tool::ToolSpec, Error, Message, Result};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, pin::Pin};
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct ModelReply {
-    pub meta: CompletionMeta,
-    pub tool_calls: Vec<ToolCall>,
-    #[serde(skip)]
-    pub provider_context: Option<String>,
+mod call;
+mod reply;
+pub use call::{InputDescriptor, ModelCall, ModelIntent, ModelRequest, RequestSupport, RetryKind};
+pub use reply::{CallBatch, Finish, ModelReply};
+
+/// An opaque provider-owned value. Only adapters define conversions;
+/// the receiving provider must check the concrete type before admission.
+#[derive(Clone)]
+pub struct GenerationSettings(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl GenerationSettings {
+    pub fn new<T: Send + Sync + 'static>(value: T) -> Self {
+        Self(std::sync::Arc::new(value))
+    }
 }
-impl core::fmt::Debug for ModelReply {
+
+impl core::fmt::Debug for GenerationSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ModelReply")
-            .field("meta", &self.meta)
-            .field("tool_calls", &self.tool_calls)
-            .finish_non_exhaustive()
+        f.write_str("GenerationSettings(..)")
     }
 }
 
@@ -32,8 +35,10 @@ impl core::fmt::Debug for ModelReply {
 /// keep their own independent input and output contracts.
 #[derive(Debug, Default, Clone)]
 pub struct TurnOptions {
+    /// Requested final content. Ordinary providers and hosts support text only.
+    pub output: crate::OutputSpec,
     /// Provider-owned generation settings. Never journaled or forwarded as wire JSON.
-    pub generation: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    pub generation: Option<GenerationSettings>,
     #[cfg(feature = "structured-output")]
     pub output_schema: Option<crate::OutputSchema>,
     #[cfg(feature = "prompt-image")]
@@ -46,15 +51,15 @@ pub struct TurnOptions {
 
 impl TurnOptions {
     pub fn with_generation<T: Send + Sync + 'static>(mut self, settings: T) -> Self {
-        self.generation = Some(std::sync::Arc::new(settings));
+        self.generation = Some(GenerationSettings::new(settings));
         self
     }
 
     pub fn generation<T: 'static>(&self) -> Result<Option<&T>> {
         self.generation
-            .as_deref()
+            .as_ref()
             .map(|settings| {
-                settings.downcast_ref().ok_or(Error::Unavailable(
+                settings.0.downcast_ref().ok_or(Error::Unavailable(
                     "generation settings do not match the selected provider",
                 ))
             })
@@ -91,13 +96,20 @@ impl TurnOptions {
 
     /// Check local input budgets before admitting or encoding a caller's parts.
     pub fn validate_input_parts(&self) -> Result<()> {
+        self.output.validate()?;
+        if !self.output.is_text() && self.output_schema().is_some() {
+            return Err(Error::Unavailable("structured output requires text only"));
+        }
         #[cfg(feature = "prompt-image")]
         self.check_parts("")?;
         Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.generation.is_none() && !self.has_input_parts() && self.output_schema().is_none()
+        self.output.is_text()
+            && self.generation.is_none()
+            && !self.has_input_parts()
+            && self.output_schema().is_none()
     }
 }
 
@@ -141,7 +153,6 @@ pub struct DelegatedBinding {
 pub type ModelFuture<'a> = Pin<Box<dyn Future<Output = Result<ModelReply>> + Send + 'a>>;
 
 pub type DeltaSink<'a> = dyn FnMut(&str) -> Result<()> + Send + 'a;
-pub type CompletionFuture<'a> = Pin<Box<dyn Future<Output = Result<CompletionMeta>> + Send + 'a>>;
 
 /// Native journal identity, not a journal handle or durable authority.
 pub struct JournalBinding(std::sync::Weak<dyn crate::TurnJournal>);
@@ -239,33 +250,24 @@ pub fn missing_tool_continuation(messages: &[Message], tools: &[ToolSpec]) -> bo
             .any(|m| m.role == crate::Role::Assistant && m.provider_context.is_none())
 }
 
-/// A provider emits visible text only and returns explicit completion metadata.
-/// Implementations must observe callback errors, bound parsing/output buffering,
-/// and be cancellation-safe when their future is dropped. Dropping does not
-/// guarantee that a remote vendor stops computing or billing.
+/// Object-safe, transport-independent finite generation. A dropped future
+/// does not prove that the vendor stopped computing or billing.
 pub trait Provider: Send + Sync {
-    /// Effect-free commitment to the exact credential-free stock request for
-    /// `model` and `messages`: no tools, private window or Turn options
-    /// ([`TurnOptions::is_empty`]). Bind the destination and effective request
-    /// settings, not local message IDs. Never resolve credentials, perform I/O,
-    /// invoke inference or retain request bodies. Return `None` unless the
-    /// adapter can reproduce that exact projection without effects.
-    fn retry_projection(&self, _model: &str, _messages: &[crate::Message]) -> Option<[u8; 32]> {
-        None
+    /// Local only. No prompt disclosure, credentials, network or inference.
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(false)
     }
 
-    /// Effect-free commitment to the exact stock POST for a Tool round, under
-    /// the same no-I/O and no-retention contract as [`Provider::retry_projection`].
-    /// Supply the original visible messages and ordered declarations, never a
-    /// transcript stripped of private state. The caller must exclude windows and
-    /// nonempty Turn options (including media), and bind typed Tool effects and
-    /// grants separately. Return `None` for any uncertain continuation.
-    fn round_retry_projection(
-        &self,
-        _model: &str,
-        _messages: &[crate::Message],
-        _tools: &[crate::ToolSpec],
-    ) -> Option<[u8; 32]> {
+    /// One dispatch, with the original authority and a bounded content writer.
+    fn invoke<'a>(
+        &'a self,
+        call: ModelCall<'a>,
+        out: &'a mut crate::ModelOutput<'_>,
+    ) -> ModelFuture<'a>;
+
+    /// Exact credential-free request commitment. No I/O or retention.
+    /// Preserve the distinct eligibility of opening and Tool retries.
+    fn retry_projection(&self, _kind: RetryKind, _request: &ModelRequest<'_>) -> Option<[u8; 32]> {
         None
     }
 
@@ -290,133 +292,6 @@ pub trait Provider: Send + Sync {
     fn delegated_binding(&self) -> Option<DelegatedBinding> {
         None
     }
-    /// Default preserves existing local providers. Delegated transports require
-    /// this identity-aware path, not stream() with inferred/global user settings.
-    fn invoke<'a>(
-        &'a self,
-        _context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
-        self.stream_tools(messages, model, tools, sink)
-    }
-
-    /// Providers must explicitly opt into model-specific generation controls.
-    fn validate_model_options(&self, _model: &str, options: &TurnOptions) -> Result<()> {
-        if options.generation.is_some() {
-            return Err(Error::Unavailable(
-                "provider does not support generation overrides",
-            ));
-        }
-        self.validate_turn_options(options)
-    }
-
-    /// Validate generation-bearing options and optionally return this Turn's
-    /// effective model facts. Returned facts replace recorded_inference for
-    /// media and tool checks and must include all local and selected limits.
-    fn validate_model_request(
-        &self,
-        model: &str,
-        options: &TurnOptions,
-    ) -> Result<Option<target::ModelFacts>> {
-        self.validate_model_options(model, options)?;
-        Ok(None)
-    }
-
-    /// Additional input limits for the validated request. Local only;
-    /// the adapter does not receive messages or the Actor's tools here.
-    fn request_tool_limit(
-        &self,
-        _options: &TurnOptions,
-        _facts: &target::ModelFacts,
-    ) -> ToolInputLimit {
-        ToolInputLimit::Unrestricted
-    }
-
-    /// Preflight without credentials, network or inference.
-    fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
-        if options.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::Unavailable(
-                "selected provider does not support the requested Turn options",
-            ))
-        }
-    }
-
-    fn invoke_with_options<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-        options: &'a TurnOptions,
-    ) -> ModelFuture<'a> {
-        if !options.is_empty() {
-            return Box::pin(async {
-                Err(Error::Unavailable(
-                    "provider cannot dispatch these Turn options",
-                ))
-            });
-        }
-        self.invoke(context, messages, model, tools, sink)
-    }
-
-    /// Original Agent dispatch only. Adapters without native private state
-    /// retain their existing invocation path, including remote transports.
-    fn invoke_admitted<'a>(
-        &'a self,
-        invocation: AdmittedInvocation<'a>,
-        messages: &'a [Message],
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-        options: &'a TurnOptions,
-    ) -> ModelFuture<'a> {
-        let context = invocation.context();
-        self.invoke_with_options(
-            context,
-            messages,
-            &context.identity.model,
-            tools,
-            sink,
-            options,
-        )
-    }
-
-    /// Opt-in protocol capability, not a claim that every configured model supports tools.
-    fn supports_tools(&self) -> bool {
-        false
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
-        Box::pin(async move {
-            if !tools.is_empty() {
-                return Err(Error::Protocol(
-                    "provider does not implement the tool-call protocol",
-                ));
-            }
-            Ok(ModelReply {
-                meta: self.stream(messages, model, sink).await?,
-                tool_calls: Vec::new(),
-                provider_context: None,
-            })
-        })
-    }
-
-    fn stream<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a>;
 }
 
 impl dyn Provider + '_ {
@@ -431,8 +306,10 @@ impl dyn Provider + '_ {
         model: &str,
         before_metadata: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
-        if !self.supports_tools() {
-            return Ok(false);
+        let support = self.preflight(ModelIntent::new(model, &TurnOptions::default()))?;
+        let allowed = support.supports_tools();
+        if !allowed || support.facts().is_some() {
+            return Ok(allowed);
         }
         before_metadata()?;
         self.model_allows_tool_history(model)
@@ -441,8 +318,8 @@ impl dyn Provider + '_ {
     /// Recorded exclusion only. Retaining past calls does not require
     /// protocol support for new declarations or guarantee replay.
     pub fn model_allows_tool_history(&self, model: &str) -> Result<bool> {
-        Ok(!self
+        Ok(self
             .recorded_inference(model)?
-            .is_some_and(|facts| facts.supports_tools == Some(false)))
+            .is_none_or(|facts| facts.supports_tools != Some(false)))
     }
 }

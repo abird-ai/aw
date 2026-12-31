@@ -613,16 +613,11 @@ async fn check_handler_model_release(
     data: &serde_json::Value,
 ) {
     use aw_agent_core::{
-        AccountDescriptor, CompletionFuture, DeltaSink, Message, Provider, ProviderAccounts,
+        AccountDescriptor, Message, ModelCall, ModelFuture, ModelOutput, Provider, ProviderAccounts,
     };
     struct NoInference;
     impl Provider for NoInference {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             panic!("Handler model inspection must not run inference")
         }
     }

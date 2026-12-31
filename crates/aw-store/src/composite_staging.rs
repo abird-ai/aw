@@ -2070,18 +2070,17 @@ mod tests {
     #[tokio::test]
     async fn aw_p6_10s_original_unknown_paid_terminal_remains_unknown_after_quarantine() {
         use aw_agent_core::{
-            Agent, AgentOptions, CompletionFuture, DeltaSink, InvocationRecord, JournalEntry,
-            Message, Outcome, Provider, Turn, TurnJournal, TurnStart,
+            Agent, AgentOptions, InvocationRecord, JournalEntry, ModelCall, ModelFuture,
+            ModelOutput, Outcome, Provider, Turn, TurnJournal, TurnStart,
         };
         use std::sync::Arc;
         struct NeverProvider;
         impl Provider for NeverProvider {
-            fn stream<'a>(
+            fn invoke<'a>(
                 &'a self,
-                _messages: &'a [Message],
-                _model: &'a str,
-                _sink: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
+                _: ModelCall<'a>,
+                _: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
                 Box::pin(async { panic!("no paid provider may run during cold restore") })
             }
         }
@@ -2100,23 +2099,24 @@ mod tests {
             .unwrap();
         let (_, journal) = owner.activate(&actor, &session.id, &branch.id).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "uncertain original provider".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "uncertain original provider".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         journal
-            .append(
+            .start_invocation(
                 1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal: 1,
-                    identity: identity.clone(),
-                },
+                aw_agent_core::InvocationStart::new(1, identity.clone(), None).unwrap(),
             )
             .await
+            .unwrap()
+            .require_commit()
             .unwrap();
         let receipt = InvocationRecord {
             tool_declarations: None,
@@ -2136,21 +2136,24 @@ mod tests {
             .await
             .unwrap();
         journal
-            .finish(Turn {
-                id: 1,
-                prompt: "uncertain original provider".into(),
-                answer: String::new(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Failed,
-                meta: None,
-                error: Some("unknown original bill; inspection required".into()),
-                actor: Some(identity.actor.clone()),
-                tool_records: vec![],
-                invocations: vec![receipt],
-                context_messages: vec![],
-                needs_reconciliation: true,
-            })
+            .finish(
+                Turn {
+                    id: 1,
+                    prompt: "uncertain original provider".into(),
+                    answer: String::new(),
+                    model: identity.model.clone(),
+                    profile: identity.account_id.clone(),
+                    outcome: Outcome::Failed,
+                    meta: None,
+                    error: Some("unknown original bill; inspection required".into()),
+                    actor: Some(identity.actor.clone()),
+                    tool_records: vec![],
+                    invocations: vec![receipt],
+                    context_messages: vec![],
+                    needs_reconciliation: true,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let initial: i64 = owner
@@ -3582,19 +3585,18 @@ mod tests {
     #[tokio::test]
     async fn aw_p6_10t_unmatched_original_tool_records_cannot_be_hidden_by_other_receipts() {
         use aw_agent_core::{
-            Agent, AgentOptions, CompletionFuture, DeltaSink, JournalEntry, Message, Outcome,
+            Agent, AgentOptions, JournalEntry, ModelCall, ModelFuture, ModelOutput, Outcome,
             Provider, ToolCall, ToolEffect, ToolRecord, ToolSourceEvidence, ToolStatus, Turn,
             TurnJournal, TurnStart,
         };
         use std::sync::Arc;
         struct UnusedProvider;
         impl Provider for UnusedProvider {
-            fn stream<'a>(
+            fn invoke<'a>(
                 &'a self,
-                _: &'a [Message],
-                _: &'a str,
-                _: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
+                _: ModelCall<'a>,
+                _: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
                 Box::pin(async {
                     panic!("inspection must never invoke a real or synthetic provider")
                 })
@@ -3619,29 +3621,35 @@ mod tests {
             .unwrap();
         let (_, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "factual Tool provenance".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "factual Tool provenance".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         journal
-            .finish(Turn {
-                id: 1,
-                prompt: "factual Tool provenance".into(),
-                answer: String::new(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Failed,
-                meta: None,
-                error: Some("original Tool provenance inspected".into()),
-                actor: Some(identity.actor.clone()),
-                invocations: vec![],
-                tool_records: vec![],
-                context_messages: vec![],
-                needs_reconciliation: false,
-            })
+            .finish(
+                Turn {
+                    id: 1,
+                    prompt: "factual Tool provenance".into(),
+                    answer: String::new(),
+                    model: identity.model.clone(),
+                    profile: identity.account_id.clone(),
+                    outcome: Outcome::Failed,
+                    meta: None,
+                    error: Some("original Tool provenance inspected".into()),
+                    actor: Some(identity.actor.clone()),
+                    invocations: vec![],
+                    tool_records: vec![],
+                    context_messages: vec![],
+                    needs_reconciliation: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         // TEST-ONLY fixture: inject two deliberately INCONSISTENT factual

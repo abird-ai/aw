@@ -1005,23 +1005,29 @@ mod tests {
             needs_reconciliation: false,
         };
         handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "settled".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "settled".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
-        handle.finish(turn(1, "settled")).await.unwrap();
+        handle.finish(turn(1, "settled").into()).await.unwrap();
         let settled = store
             .checkpoint_create_history_only(&actor, &reference, None, "host:settled")
             .unwrap();
         handle
-            .begin(TurnStart {
-                turn_id: 2,
-                prompt: "running".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 2,
+                    prompt: "running".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let rev = store
@@ -1050,7 +1056,7 @@ mod tests {
                 .unwrap(),
             rev
         );
-        handle.finish(turn(2, "running")).await.unwrap();
+        handle.finish(turn(2, "running").into()).await.unwrap();
         assert_eq!(
             store
                 .checkpoint_create_history_only(

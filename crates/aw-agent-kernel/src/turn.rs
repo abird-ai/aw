@@ -125,6 +125,17 @@ pub struct ProposedCall<'a> {
     pub id: &'a str,
     pub name: &'a str,
 }
+impl ProposedCall<'_> {
+    /// Lexical checks only. The batch and history owners check uniqueness.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !valid_call_token(self.id, MAX_CALL_ID_BYTES)
+            || !valid_call_token(self.name, MAX_CALL_NAME_BYTES)
+        {
+            return Err(Error::InvalidCall);
+        }
+        Ok(())
+    }
+}
 /// Explicit host-authored child of the executing singleton Tool. This shape
 /// is not a provider proposal or an authority grant. Initially only Read
 /// children are supported; the host must prove the exact target and scope.
@@ -136,10 +147,8 @@ pub struct AuthoredCall<'a> {
 }
 impl AuthoredCall<'_> {
     pub fn validate(&self) -> Result<(), Error> {
-        if !valid_call_id(self.parent_id)
-            || !valid_call_id(self.call.id)
-            || !valid_call_name(self.call.name)
-        {
+        self.call.validate()?;
+        if !valid_call_token(self.parent_id, MAX_CALL_ID_BYTES) {
             return Err(Error::InvalidCall);
         }
         if self.parent_id == self.call.id {
@@ -190,16 +199,9 @@ pub struct TurnMachine {
     wave_receipts: usize,
     unsafe_intent_seen: bool,
 }
-fn valid_call_id(text: &str) -> bool {
+fn valid_call_token(text: &str, max_bytes: usize) -> bool {
     !text.is_empty()
-        && text.len() <= MAX_CALL_ID_BYTES
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
-}
-fn valid_call_name(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= MAX_CALL_NAME_BYTES
+        && text.len() <= max_bytes
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
@@ -270,17 +272,26 @@ impl TurnMachine {
         self.phase = Phase::WaitingModel;
         Ok(Event::ModelStarted(self.rounds))
     }
-    pub fn complete_text(&mut self, complete: bool, nonempty: bool) -> Result<Event, Error> {
+    /// Settle validated final content. Only the host knows its format and custody.
+    pub fn complete_content(&mut self, accepted: bool) -> Result<Phase, Error> {
         if self.phase != Phase::WaitingModel {
             return Err(Error::InvalidTransition);
         }
-        if complete && nonempty {
-            self.phase = Phase::Completed;
-            Ok(Event::TextCompleted)
+        self.phase = if accepted {
+            Phase::Completed
         } else {
-            self.phase = Phase::Incomplete;
-            Ok(Event::TextIncomplete)
-        }
+            Phase::Incomplete
+        };
+        Ok(self.phase)
+    }
+
+    pub fn complete_text(&mut self, complete: bool, nonempty: bool) -> Result<Event, Error> {
+        let phase = self.complete_content(complete && nonempty)?;
+        Ok(if phase == Phase::Completed {
+            Event::TextCompleted
+        } else {
+            Event::TextIncomplete
+        })
     }
     /// Atomically validate an entire model-proposed batch. IDs must be unique
     /// across the turn; incomplete proposals can never enter an effect phase.
@@ -302,21 +313,12 @@ impl TurnMachine {
             return Err(Error::Exhausted);
         }
         for (index, call) in calls.iter().enumerate() {
-            if !valid_call_id(call.id)
-                || !valid_call_name(call.name)
-                || self.seen.iter().any(|past| past == call.id)
+            if self.seen.iter().any(|past| past == call.id)
                 || calls[..index].iter().any(|prior| prior.id == call.id)
             {
-                return Err(
-                    if self.seen.iter().any(|past| past == call.id)
-                        || calls[..index].iter().any(|prior| prior.id == call.id)
-                    {
-                        Error::DuplicateCall
-                    } else {
-                        Error::InvalidCall
-                    },
-                );
+                return Err(Error::DuplicateCall);
             }
+            call.validate()?;
         }
         // Reject an alloc capacity error before changing protocol state.
         self.pending
@@ -844,6 +846,16 @@ mod tests {
             },
         ];
         assert_eq!(m.propose_batch(&duplicate, true), Err(Error::DuplicateCall));
+        let call = ProposedCall {
+            id: "A_1.:-",
+            name: "read:file",
+        };
+        assert_eq!(call.validate(), Ok(()));
+        for bad in ["", " x", "λ", &"x".repeat(MAX_CALL_NAME_BYTES + 1)] {
+            let call = ProposedCall { name: bad, ..call };
+            assert_eq!(call.validate(), Err(Error::InvalidCall));
+            assert_eq!(m.propose_batch(&[call], true), Err(Error::InvalidCall));
+        }
         assert_eq!(m.phase(), Phase::WaitingModel);
         assert_eq!(m.propose_batch(&single(), false), Err(Error::InvalidCall));
         assert_eq!(

@@ -1426,11 +1426,14 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
             .with_sponsored_funding(funding.clone())
             .unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "review task".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "review task".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let segment = AuthoritySegment {
@@ -1466,11 +1469,8 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
                 tool_declarations: None,
             },
         };
-        let start = |ordinal| JournalEntry::InvocationStarted {
-            ordinal,
-            identity: identity.clone(),
-            tool_declarations: None,
-        };
+        let start =
+            |ordinal| aw_agent_core::InvocationStart::new(ordinal, identity.clone(), None).unwrap();
         if let Some(hop) = hop {
             if matches!(
                 hop,
@@ -1482,21 +1482,24 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
                     aw_agent_core::Outcome::Completed
                 };
                 journal
-                    .finish(aw_agent_core::Turn {
-                        id: 1,
-                        prompt: "review task".into(),
-                        answer: String::new(),
-                        model: identity.model.clone(),
-                        profile: identity.account_id.clone(),
-                        outcome,
-                        meta: None,
-                        error: None,
-                        actor: Some(identity.actor.clone()),
-                        tool_records: vec![],
-                        invocations: vec![],
-                        context_messages: vec![],
-                        needs_reconciliation: false,
-                    })
+                    .finish(
+                        aw_agent_core::Turn {
+                            id: 1,
+                            prompt: "review task".into(),
+                            answer: String::new(),
+                            model: identity.model.clone(),
+                            profile: identity.account_id.clone(),
+                            outcome,
+                            meta: None,
+                            error: None,
+                            actor: Some(identity.actor.clone()),
+                            tool_records: vec![],
+                            invocations: vec![],
+                            context_messages: vec![],
+                            needs_reconciliation: false,
+                        }
+                        .into(),
+                    )
                     .await
                     .unwrap();
                 b.actor_input_transition(&bob, &input, State::Dispatching, State::Settled)
@@ -1516,35 +1519,40 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
             if matches!(hop, fork_issuer::Hop::Run | fork_issuer::Hop::GrantRevoked) {
                 // Neither sublimit exhaustion nor its revocation disables the parent grant.
                 journal.append(1, model(1)).await.unwrap();
-                journal.append(1, start(1)).await.unwrap();
+                journal
+                    .start_invocation(1, start(1))
+                    .await
+                    .unwrap()
+                    .require_commit()
+                    .unwrap();
             }
             return;
         }
         journal.append(1, model(1)).await.unwrap();
         assert!(matches!(
-            bare.append(1, start(1)).await,
+            bare.start_invocation(1, start(1)).await,
             Err(Error::Denied(
                 "sponsored invocation requires a fresh issuer reservation"
             ))
         ));
         assert!(
-            journal.append(1, start(2)).await.is_err(),
+            journal.start_invocation(1, start(2)).await.is_err(),
             "different ordinal cannot reserve"
         );
         issuer.expired.store(true, Ordering::Release);
         assert!(matches!(
-            journal.append(1, start(1)).await,
+            journal.start_invocation(1, start(1)).await,
             Err(Error::Denied("issuer terms unavailable"))
         ));
         issuer.expired.store(false, Ordering::Release);
         assert_eq!(issuer.state(), None, "refused starts must not reserve");
         if exercise == fork_issuer::Exercise::Withdraw {
             assert!(matches!(
-                journal.append(1, start(1)).await,
+                journal.start_invocation(1, start(1)).await,
                 Err(Error::Denied(_))
             ));
             assert!(matches!(
-                bare.append(1, start(1)).await,
+                bare.start_invocation(1, start(1)).await,
                 Err(Error::Denied(_))
             ));
             assert!(matches!(
@@ -1562,7 +1570,12 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
             assert_eq!(issuer.state(), Some(fork_issuer::Slot::Held));
             return;
         }
-        journal.append(1, start(1)).await.unwrap();
+        journal
+            .start_invocation(1, start(1))
+            .await
+            .unwrap()
+            .require_commit()
+            .unwrap();
 
         // A second real child using the same budget cannot take the held slot.
         let sibling_ref = a
@@ -1615,11 +1628,14 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
             .1
             .with_sponsored_funding(sf)
             .unwrap();
-        sj.begin(TurnStart {
-            turn_id: 1,
-            prompt: "review task".into(),
-            identity: identity.clone(),
-        })
+        sj.begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "review task".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
         sj.append(
@@ -1641,12 +1657,12 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
         .unwrap();
         sj.append(1, model(1)).await.unwrap();
         assert!(matches!(
-            sj.append(1, start(1)).await,
+            sj.start_invocation(1, start(1)).await,
             Err(Error::Limit("issuer shared budget exhausted"))
         ));
 
         assert!(matches!(
-            journal.append(1, start(1)).await,
+            journal.start_invocation(1, start(1)).await,
             Err(Error::Conflict("sponsored model attempt already started"))
         ));
         assert!(matches!(
@@ -1699,12 +1715,12 @@ async fn sponsored_peer_case(exercise: fork_issuer::Exercise) {
             .unwrap();
         journal.append(1, model(2)).await.unwrap();
         assert!(matches!(
-            journal.append(1, start(2)).await,
+            journal.start_invocation(1, start(2)).await,
             Err(Error::Limit("issuer shared budget exhausted"))
         ));
         accounts.revoke(&identity.account_id).unwrap();
         assert!(matches!(
-            journal.append(1, start(2)).await,
+            journal.start_invocation(1, start(2)).await,
             Err(Error::Denied(_))
         ));
         b.revoke_session_participation(&bob, child_id, &identity.actor)
@@ -2379,11 +2395,14 @@ async fn authored_tool_replica_retains_origin_and_rejects_version_downgrade() {
         grant_revision: 1,
     };
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "parent".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "parent".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let mut parent = ToolRecord {
@@ -2456,21 +2475,24 @@ async fn authored_tool_replica_retains_origin_and_rejects_version_downgrade() {
         .await
         .unwrap();
     journal
-        .finish(Turn {
-            id: 1,
-            prompt: "parent".into(),
-            answer: "done".into(),
-            model: identity.model,
-            profile: identity.account_id,
-            outcome: Outcome::Completed,
-            meta: None,
-            error: None,
-            actor: Some(actor.clone()),
-            tool_records: vec![parent, child.clone()],
-            invocations: vec![],
-            context_messages: vec![],
-            needs_reconciliation: false,
-        })
+        .finish(
+            Turn {
+                id: 1,
+                prompt: "parent".into(),
+                answer: "done".into(),
+                model: identity.model,
+                profile: identity.account_id,
+                outcome: Outcome::Completed,
+                meta: None,
+                error: None,
+                actor: Some(actor.clone()),
+                tool_records: vec![parent, child.clone()],
+                invocations: vec![],
+                context_messages: vec![],
+                needs_reconciliation: false,
+            }
+            .into(),
+        )
         .await
         .unwrap();
 
@@ -2517,29 +2539,21 @@ async fn authored_tool_replica_retains_origin_and_rejects_version_downgrade() {
 #[tokio::test]
 async fn workspace_replica_handoff_bootstraps_remote_writer_and_fast_forwards_on_failback() {
     use aw_agent_core::{
-        AccountDescriptor, Agent, AgentOptions, CompletionFuture, CompletionMeta, ContextFuture,
-        ContextInput, ContextPrefix, ContextProgram, ContextProjection, DeltaSink, Message,
+        AccountDescriptor, Agent, AgentOptions, ContextFuture, ContextInput, ContextPrefix,
+        ContextProgram, ContextProjection, ModelCall, ModelFuture, ModelOutput, ModelReply,
         Provider, Usage,
     };
     use std::{future::pending, sync::Arc};
 
     struct Echo;
     impl Provider for Echo {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
-                sink("replicated source observation")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(1),
-                        output_tokens: Some(1),
-                    },
-                })
+                out.text("replicated source observation")?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(1),
+                    output_tokens: Some(1),
+                }))
             })
         }
     }

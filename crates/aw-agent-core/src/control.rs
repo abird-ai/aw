@@ -1262,10 +1262,11 @@ impl Drop for ClaimGuard {
 mod tests {
     use super::*;
     use crate::{
-        CompletionFuture, CompletionMeta, DeltaSink, HistoryState, InvocationScope, JournalEntry,
-        JournalFuture, ModelFuture, ModelReply, Outcome, Provider, Role, Tool, ToolCall,
-        ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec, ToolStatus, TurnJournal,
-        TurnStart, Usage,
+        AdmittedInputSource, HistoryState, InvocationScope, InvocationStart, JournalAppend,
+        JournalEntry, JournalFuture, ModelCall, ModelFuture, ModelIntent, ModelOutput, ModelReply,
+        Outcome, Provider, RequestSupport, Role, Tool, ToolCall, ToolContext, ToolEffect,
+        ToolFuture, ToolOutput, ToolSpec, ToolStatus, TurnAdmission, TurnJournal, TurnSettlement,
+        Usage,
     };
     use aw_agent_kernel::{
         actor::RuntimeKey,
@@ -1507,22 +1508,19 @@ mod tests {
     }
     struct EchoProvider(Arc<AtomicUsize>);
     impl Provider for EchoProvider {
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            messages: &'a [crate::Message],
-            _model: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
+        ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
             Box::pin(async move {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                sink(&messages.last().expect("prompt").content)?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(3),
-                        output_tokens: Some(1),
-                    },
-                })
+                out.text(&messages.last().expect("prompt").content)?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(1),
+                }))
             })
         }
     }
@@ -1609,16 +1607,11 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Provider for SlowProvider {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [crate::Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.entered.notify_one();
-                pending::<crate::Result<CompletionMeta>>().await
+                pending().await
             })
         }
     }
@@ -1673,24 +1666,16 @@ mod tests {
         SameTurnInterruptMidBatch,
     }
     impl Provider for CallProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> crate::Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [crate::Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("test requires typed tool invocation")) })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            history: &'a [crate::Message],
-            _: &'a str,
-            _: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let history = call.request().messages();
             Box::pin(async move {
                 if !self.triggered.swap(true, Ordering::SeqCst) {
                     match self.kind {
@@ -1729,29 +1714,19 @@ mod tests {
                             arguments: json!({}),
                         }]
                     };
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            usage: Usage {
-                                input_tokens: Some(2),
-                                output_tokens: Some(2),
-                            },
-                        },
+                    ModelReply::calls(
                         tool_calls,
-                        ..Default::default()
-                    })
-                } else {
-                    sink(&history.last().expect("history").content)?;
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(2),
-                                output_tokens: Some(1),
-                            },
+                        Usage {
+                            input_tokens: Some(2),
+                            output_tokens: Some(2),
                         },
-                        ..Default::default()
-                    })
+                    )
+                } else {
+                    out.text(&history.last().expect("history").content)?;
+                    Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(2),
+                        output_tokens: Some(1),
+                    }))
                 }
             })
         }
@@ -2029,13 +2004,24 @@ mod tests {
                 branch_id: "main".into(),
             }))
         }
-        fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
+        fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
             Box::pin(async move {
+                let (start, source) = input.into_plain()?;
                 self.events
                     .lock()
                     .unwrap()
                     .push(format!("begin:{}", start.turn_id));
-                Ok(())
+                Ok(source.into())
+            })
+        }
+        fn start_invocation(
+            &self,
+            id: u64,
+            _: InvocationStart,
+        ) -> JournalFuture<'_, JournalAppend> {
+            Box::pin(async move {
+                self.events.lock().unwrap().push(format!("intent:{id}"));
+                Ok(JournalAppend::Committed)
             })
         }
         fn append<'a>(&'a self, id: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
@@ -2043,7 +2029,7 @@ mod tests {
                 let kind = match entry {
                     JournalEntry::AuthoritySegmentStarted { .. } => "segment",
                     JournalEntry::ModelInvocationAdmitted { .. } => "admission",
-                    JournalEntry::InvocationStarted { .. } => "intent",
+                    JournalEntry::InvocationStarted { .. } => unreachable!("typed start required"),
                     JournalEntry::InvocationFinished { .. } => "result",
                     JournalEntry::Assistant { .. } => "assistant",
                     JournalEntry::ToolStarted { .. } => "tool-intent",
@@ -2055,7 +2041,8 @@ mod tests {
                 Ok(())
             })
         }
-        fn finish<'a>(&'a self, turn: Turn) -> JournalFuture<'a, ()> {
+        fn finish<'a>(&'a self, end: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
+            let (turn, _, _) = end.into_parts();
             Box::pin(async move {
                 self.events
                     .lock()
@@ -2221,53 +2208,35 @@ mod tests {
     }
     struct ToolProposal;
     impl Provider for ToolProposal {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> crate::Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [crate::Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("tool proposal required")) })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            history: &'a [crate::Message],
-            _: &'a str,
-            _: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let history = call.request().messages();
             Box::pin(async move {
                 if history.last().is_some_and(|m| m.role == crate::Role::Tool) {
-                    sink("done")?;
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(2),
-                                output_tokens: Some(1),
-                            },
-                        },
-                        ..Default::default()
-                    })
+                    out.text("done")?;
+                    Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(2),
+                        output_tokens: Some(1),
+                    }))
                 } else {
-                    Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            usage: Usage {
-                                input_tokens: Some(2),
-                                output_tokens: Some(1),
-                            },
-                        },
-                        tool_calls: vec![ToolCall {
+                    ModelReply::calls(
+                        vec![ToolCall {
                             id: "write-1".into(),
                             name: "slow_write".into(),
                             arguments: json!({}),
                         }],
-                        ..Default::default()
-                    })
+                        Usage {
+                            input_tokens: Some(2),
+                            output_tokens: Some(1),
+                        },
+                    )
                 }
             })
         }
@@ -2392,23 +2361,15 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Provider for FlippingProvider {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [crate::Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                sink("paid response")?;
+                out.text("paid response")?;
                 self.active.store(false, Ordering::SeqCst);
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(1),
-                        output_tokens: Some(1),
-                    },
-                })
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(1),
+                    output_tokens: Some(1),
+                }))
             })
         }
     }
@@ -2615,58 +2576,40 @@ mod tests {
     }
     struct RevivingProvider(Arc<AtomicBool>, Arc<AtomicUsize>);
     impl Provider for RevivingProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> crate::Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [crate::Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("tool proposal required")) })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [crate::Message],
-            _: &'a str,
-            _: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
             Box::pin(async move {
                 self.1.fetch_add(1, Ordering::SeqCst);
                 if messages.last().is_some_and(|m| m.role == crate::Role::Tool) {
-                    sink("tool was denied; acknowledged")?;
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(2),
-                                output_tokens: Some(1),
-                            },
-                        },
-                        ..Default::default()
-                    });
+                    out.text("tool was denied; acknowledged")?;
+                    return Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(2),
+                        output_tokens: Some(1),
+                    }));
                 }
                 // Source was invisible to the initial envelope check, but
                 // revives after an async provider dispatch. ToolPolicy alone
                 // is insufficient: the Actor Envelope lacks this exact grant.
                 self.0.store(true, Ordering::SeqCst);
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "tool_calls".into(),
-                        usage: Usage {
-                            input_tokens: Some(2),
-                            output_tokens: Some(1),
-                        },
-                    },
-                    tool_calls: vec![ToolCall {
+                ModelReply::calls(
+                    vec![ToolCall {
                         id: "late-1".into(),
                         name: "late_tool".into(),
                         arguments: json!({}),
                     }],
-                    ..Default::default()
-                })
+                    Usage {
+                        input_tokens: Some(2),
+                        output_tokens: Some(1),
+                    },
+                )
             })
         }
     }

@@ -2,12 +2,12 @@
 
 use aw_agent_core::tool::ToolBindingAuthority;
 use aw_agent_core::{
-    provider::{CompletionFuture, DeltaSink, Provider},
     publication::{self, Publisher, Version},
     AccountDescriptor, ComponentVersion, ContextFuture, ContextInput, ContextProgram,
-    ContextProjection, EventKey, ExtensionRegistry, Hook, LoopStrategy, Message, PrincipalId,
-    ProviderAccounts, ProviderSelection, StateContract, StateScope, ToolParallelism, ToolSelection,
-    View, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry,
+    ContextProjection, EventKey, ExtensionRegistry, Hook, LoopStrategy, ModelCall, ModelFuture,
+    ModelOutput, PrincipalId, Provider, ProviderAccounts, ProviderSelection, StateContract,
+    StateScope, ToolParallelism, ToolSelection, View, ViewFailure, ViewHandle, ViewOutcome,
+    ViewRegistry,
 };
 use aw_control::{
     ComponentBinding, ComponentRef, ComponentRole, DecimalU64, HarnessDefinition, HarnessField,
@@ -180,12 +180,7 @@ impl NativeMemory {
 
 struct NativeProvider(Arc<AtomicUsize>);
 impl Provider for NativeProvider {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::Relaxed);
             Err(aw_agent_core::Error::Protocol(

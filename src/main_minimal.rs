@@ -611,19 +611,19 @@ impl Host {
             .as_mut()
             .ok_or_else(|| Error::Config("configure a provider/model before sending".into()))?;
         let selected = agent.default_selection()?;
-        self.runtime.block_on(agent.prompt_from(
-            &selected,
-            text,
-            source.attribution(),
-            &options,
-            async move {
-                tokio::select! {
-                    _ = interrupt() => {},
-                    _ = cancel.cancelled() => {},
-                }
-            },
-            &mut sink,
-        ))
+        self.runtime
+            .block_on(agent.generate_from(
+                source.attribution(),
+                options.generate(&text).using(&selected).deliver(&mut sink),
+                async move {
+                    tokio::select! {
+                        _ = interrupt() => {},
+                        _ = cancel.cancelled() => {},
+                    }
+                },
+                |_| {},
+            ))
+            .map(aw_agent_core::Generation::into_turn)
     }
 }
 

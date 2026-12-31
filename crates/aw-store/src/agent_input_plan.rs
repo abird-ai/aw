@@ -2525,11 +2525,14 @@ mod tests {
             grant_revision: 1,
         };
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "active".into(),
-                identity,
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "active".into(),
+                    identity,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let control_item = AgentInputAdd {
@@ -2779,21 +2782,24 @@ mod tests {
             1
         );
         journal
-            .finish(Turn {
-                id: 1,
-                prompt: "active".into(),
-                answer: String::new(),
-                model: "model".into(),
-                profile: "fixture".into(),
-                outcome: Outcome::Cancelled,
-                meta: None,
-                error: None,
-                actor: Some(actor.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
+            .finish(
+                Turn {
+                    id: 1,
+                    prompt: "active".into(),
+                    answer: String::new(),
+                    model: "model".into(),
+                    profile: "fixture".into(),
+                    outcome: Outcome::Cancelled,
+                    meta: None,
+                    error: None,
+                    actor: Some(actor.clone()),
+                    tool_records: Vec::new(),
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
     }

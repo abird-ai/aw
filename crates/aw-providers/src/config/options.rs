@@ -185,6 +185,44 @@ fn check_gemini_budget(model: Option<&str>, tokens: i32) -> Result<()> {
     Ok(())
 }
 
+impl Protocol {
+    // Core already checked the schema. Inspect only schema nodes, not property
+    // names or enum values which may happen to look like assertions.
+    pub(crate) fn check_schema_assertions(self, node: &serde_json::Value) -> Result<()> {
+        let unsupported: &[&str] = match self {
+            Self::Chat | Self::Responses => return Ok(()),
+            Self::Gemini => &["minLength", "maxLength", "const", "pattern"],
+            Self::Messages | Self::Ollama => &[
+                "minLength",
+                "maxLength",
+                "const",
+                "pattern",
+                "minimum",
+                "format",
+            ],
+        };
+        if unsupported.iter().any(|&key| node.get(key).is_some()) {
+            return Err(Error::Unavailable(
+                "selected codec does not support this answer schema assertion",
+            ));
+        }
+        if let Some(properties) = node["properties"].as_object() {
+            for child in properties.values() {
+                self.check_schema_assertions(child)?;
+            }
+        }
+        if let Some(items) = node.get("items") {
+            self.check_schema_assertions(items)?;
+        }
+        if let Some(choices) = node["anyOf"].as_array() {
+            for child in choices {
+                self.check_schema_assertions(child)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Profile {
     /// Skip only a valid saved budget. Incompatible recipes and conflicts
     /// within the same patch must still reach native validation.

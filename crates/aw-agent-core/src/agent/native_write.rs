@@ -144,11 +144,12 @@ impl Agent {
         grant.require_registration(&self.tools)?;
         let binding = grant.binding();
         if binding.effect != ToolEffect::Write
+            || self.requires_native_approval(tool)
             || !binding.source.is_trusted_host()
             || binding.claim_route.is_some()
         {
             return Err(Error::Denied(
-                "State writer requires a native non-claim Write Tool",
+                "State writer requires an unreviewed native non-claim Write Tool",
             ));
         }
         Ok(NativeStateWriter {
@@ -216,17 +217,17 @@ impl TurnAccess<'_> {
 
 /// Borrowed from one original native dispatch after the Tool intent is acknowledged.
 /// Publishing State requires a separate enrolled Write grant.
-pub struct NativeToolWrite<'a> {
+pub struct NativeToolCall<'a> {
     pub(super) context: ToolContext,
     pub(super) access: &'a TurnAccess<'a>,
     pub(super) reader: &'a mut SelectionReader,
-    pub(super) name: &'a str,
+    pub(super) call: &'a crate::ToolCall,
     pub(super) revision: Option<RevisionEvidence<'a>>,
-    pub(super) approved: Option<(&'a dyn crate::Tool, &'a serde_json::Value)>,
+    pub(super) approved: Option<(&'a dyn crate::Tool, &'a CapturedToolGrant)>,
     pub(super) deadline: Instant,
 }
 
-impl NativeToolWrite<'_> {
+impl NativeToolCall<'_> {
     pub fn context(&self) -> &ToolContext {
         &self.context
     }
@@ -237,16 +238,37 @@ impl NativeToolWrite<'_> {
         tool: &dyn crate::Tool,
         arguments: &serde_json::Value,
     ) -> Result<ToolContext> {
-        if !self.approved.is_some_and(|(registered, approved)| {
-            std::ptr::addr_eq(registered, tool) && std::ptr::eq(approved, arguments)
-        }) {
+        let (registered, grant) = self
+            .approved
+            .ok_or(Error::Denied("original approved native call required"))?;
+        let agent = self.access.agent;
+        let binding = grant.binding();
+        if !std::ptr::addr_eq(registered, tool)
+            || !std::ptr::eq(&self.call.arguments, arguments)
+            || self.call.name != binding.name
+            || self.call.id != self.context.call_id
+            || self.context.source != binding.source
+            || self.context.effect != binding.effect
+            || self.context.execution_site != binding.execution_site
+            || self.context.execution_owner.as_ref() != agent.execution_binding()
+            || self.context.scope != agent.journal_scope()?
+        {
             return Err(Error::Denied("original approved native call required"));
         }
+        self.reader.revalidate()?;
+        self.access.check_tool(&self.call.name, self.revision)?;
+        grant.require_registration(&agent.tools)?;
+        grant.with_revalidated_binding(&agent.binding_authority, &self.context.actor, || {
+            self.check_live()
+        })?;
         Ok(self.context)
     }
 
-    pub(crate) fn into_context(self) -> ToolContext {
-        self.context
+    pub(crate) fn into_unreviewed_context(self) -> Result<ToolContext> {
+        if self.approved.is_some() {
+            return Err(Error::Denied("reviewed Tool requires approved dispatch"));
+        }
+        Ok(self.context)
     }
 
     fn check_live(&self) -> Result<()> {
@@ -267,7 +289,8 @@ impl NativeToolWrite<'_> {
         let binding = writer.grant.binding();
         if writer.installation.as_ref().map(Weak::as_ptr)
             != agent.frozen_harness.as_ref().map(|h| Arc::as_ptr(&h.pin))
-            || binding.name != self.name
+            || self.approved.is_some()
+            || binding.name != self.call.name
             || ctx.scope.as_ref() != Some(&writer.scope)
             || !agent.journal.as_ref().is_some_and(|journal| {
                 std::ptr::addr_eq(Arc::as_ptr(journal), writer.journal.as_ptr())

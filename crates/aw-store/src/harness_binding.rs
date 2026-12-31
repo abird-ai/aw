@@ -1491,8 +1491,8 @@ impl SessionStore {
 pub(crate) mod tests {
     use super::*;
     use aw_agent_core::{
-        AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, Outcome, Turn,
-        TurnJournal, TurnStart,
+        AccountOwner, BillingOwner, ContextCheck, CredentialCustody, InvocationIdentity, Outcome,
+        Turn, TurnAdmission, TurnJournal, TurnStart,
     };
     use aw_control::{
         ComponentBinding, ComponentRef, ComponentRole, HarnessDefinition, HarnessLimits,
@@ -1846,11 +1846,15 @@ pub(crate) mod tests {
             binding_revision: 1,
         };
         assert!(handle
-            .validate_harness(&start.identity, &start.prompt, Some(&pin))
+            .validate_context(ContextCheck::Proposed {
+                identity: &start.identity,
+                prompt: &start.prompt,
+                harness: Some(&pin)
+            })
             .await
             .is_err());
         assert!(handle
-            .begin_with_harness(start.clone(), pin.clone())
+            .begin(TurnAdmission::from(start.clone()).with_harness(Some(pin.clone())))
             .await
             .is_err());
 
@@ -1978,18 +1982,26 @@ pub(crate) mod tests {
             )
             .is_err());
         assert!(handle
-            .validate_harness(&start.identity, &start.prompt, None)
+            .validate_context(ContextCheck::Proposed {
+                identity: &start.identity,
+                prompt: &start.prompt,
+                harness: None
+            })
             .await
             .is_err());
-        assert!(handle.begin(start.clone()).await.is_err());
+        assert!(handle.begin(start.clone().into()).await.is_err());
         let mut wrong = pin.clone();
         wrong.digest = "0".repeat(64);
         assert!(handle
-            .validate_harness(&start.identity, &start.prompt, Some(&wrong))
+            .validate_context(ContextCheck::Proposed {
+                identity: &start.identity,
+                prompt: &start.prompt,
+                harness: Some(&wrong)
+            })
             .await
             .is_err());
         assert!(handle
-            .begin_with_harness(start.clone(), wrong)
+            .begin(TurnAdmission::from(start.clone()).with_harness(Some(wrong)))
             .await
             .is_err());
         {
@@ -2017,11 +2029,15 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert!(handle
-            .validate_harness(&start.identity, &start.prompt, Some(&pin))
+            .validate_context(ContextCheck::Proposed {
+                identity: &start.identity,
+                prompt: &start.prompt,
+                harness: Some(&pin)
+            })
             .await
             .is_err());
         assert!(handle
-            .begin_with_harness(start.clone(), pin.clone())
+            .begin(TurnAdmission::from(start.clone()).with_harness(Some(pin.clone())))
             .await
             .is_err());
         let held = store.agent_get(&owner, &reference).unwrap().rev;
@@ -2087,20 +2103,24 @@ pub(crate) mod tests {
         ));
         let collaborator_start = turn_start(&collaborator);
         assert!(handle
-            .validate_harness(
-                &collaborator_start.identity,
-                &collaborator_start.prompt,
-                Some(&pin)
-            )
+            .validate_context(ContextCheck::Proposed {
+                identity: &collaborator_start.identity,
+                prompt: &collaborator_start.prompt,
+                harness: Some(&pin)
+            })
             .await
             .is_err());
         assert!(handle
-            .begin_with_harness(collaborator_start, pin.clone())
+            .begin(TurnAdmission::from(collaborator_start).with_harness(Some(pin.clone())))
             .await
             .is_err());
 
         handle
-            .validate_harness(&start.identity, &start.prompt, Some(&pin))
+            .validate_context(ContextCheck::Proposed {
+                identity: &start.identity,
+                prompt: &start.prompt,
+                harness: Some(&pin),
+            })
             .await
             .unwrap();
         // Current authority is checked again after successful preflight.
@@ -2120,7 +2140,7 @@ pub(crate) mod tests {
             .host_harness_for_turn(&owner, &reference, &format!("{reference}/t:1"))
             .is_err());
         assert!(handle
-            .begin_with_harness(start.clone(), pin.clone())
+            .begin(TurnAdmission::from(start.clone()).with_harness(Some(pin.clone())))
             .await
             .is_err());
         {
@@ -2136,7 +2156,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         handle
-            .begin_with_harness(start.clone(), pin.clone())
+            .begin(TurnAdmission::from(start.clone()).with_harness(Some(pin.clone())))
             .await
             .unwrap();
         let turn_ref = format!("{reference}/t:1");
@@ -2152,10 +2172,10 @@ pub(crate) mod tests {
             Some(binding.clone())
         );
         assert!(handle
-            .begin_with_harness(start.clone(), pin.clone())
+            .begin(TurnAdmission::from(start.clone()).with_harness(Some(pin.clone())))
             .await
             .is_err());
-        handle.finish(completed(&start)).await.unwrap();
+        handle.finish(completed(&start).into()).await.unwrap();
         {
             let connection = store.connection().unwrap();
             assert_eq!(
@@ -2194,11 +2214,18 @@ pub(crate) mod tests {
             .unwrap();
         let unbound_start = turn_start(&owner);
         unbound
-            .validate_harness(&unbound_start.identity, &unbound_start.prompt, None)
+            .validate_context(ContextCheck::Proposed {
+                identity: &unbound_start.identity,
+                prompt: &unbound_start.prompt,
+                harness: None,
+            })
             .await
             .unwrap();
-        unbound.begin(unbound_start.clone()).await.unwrap();
-        unbound.finish(completed(&unbound_start)).await.unwrap();
+        unbound.begin(unbound_start.clone().into()).await.unwrap();
+        unbound
+            .finish(completed(&unbound_start).into())
+            .await
+            .unwrap();
         assert!(store
             .host_harness_for_turn(&owner, &reference, &format!("{unbound_ref}/t:1"),)
             .unwrap()
@@ -2237,11 +2264,19 @@ pub(crate) mod tests {
         );
         let (_, restored) = reopened.activate(&owner, &session.id, &branch.id).unwrap();
         assert!(restored
-            .validate_harness(&start.identity, &start.prompt, None)
+            .validate_context(ContextCheck::Proposed {
+                identity: &start.identity,
+                prompt: &start.prompt,
+                harness: None
+            })
             .await
             .is_err());
         restored
-            .validate_harness(&start.identity, &start.prompt, Some(&pin))
+            .validate_context(ContextCheck::Proposed {
+                identity: &start.identity,
+                prompt: &start.prompt,
+                harness: Some(&pin),
+            })
             .await
             .unwrap();
     }
@@ -2277,7 +2312,7 @@ pub(crate) mod tests {
         let (_, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
         let start = turn_start(&owner);
         handle
-            .begin_with_harness(start.clone(), pin.clone())
+            .begin(TurnAdmission::from(start.clone()).with_harness(Some(pin.clone())))
             .await
             .unwrap();
         let request = aw_control::ActivateHarnessRequest {
@@ -2295,12 +2330,22 @@ pub(crate) mod tests {
         activation.commit().unwrap();
         assert!(matches!(
             handle
-                .validate_harness(&start.identity, "fresh prompt", Some(&pin))
+                .validate_context(ContextCheck::Proposed {
+                    identity: &start.identity,
+                    prompt: "fresh prompt",
+                    harness: Some(&pin)
+                })
                 .await,
             Err(Error::Conflict(_))
         ));
         let admitted = |turn, pin| {
-            handle.validate_admitted_context(turn, &start.identity, &start.prompt, Some(pin), None)
+            handle.validate_context(ContextCheck::Admitted {
+                turn_id: turn,
+                identity: &start.identity,
+                prompt: &start.prompt,
+                harness: Some(pin),
+                segment: None,
+            })
         };
         admitted(start.turn_id, &pin).await.unwrap();
         assert!(admitted(start.turn_id + 1, &pin).await.is_err());
@@ -2309,7 +2354,7 @@ pub(crate) mod tests {
         failed.outcome = Outcome::Failed;
         failed.answer.clear();
         failed.error = Some("fixture stopped before provider dispatch".into());
-        handle.finish(failed).await.unwrap();
+        handle.finish(failed.into()).await.unwrap();
         let operation: String = store
             .connection()
             .unwrap()
@@ -2376,29 +2421,45 @@ pub(crate) mod tests {
             .bind_retry_operation_scoped(operation.clone())
             .unwrap();
         assert!(retry
-            .validate_harness(&retry_start.identity, &retry_start.prompt, None)
+            .validate_context(ContextCheck::Proposed {
+                identity: &retry_start.identity,
+                prompt: &retry_start.prompt,
+                harness: None
+            })
             .await
             .is_err());
         assert!(retry
-            .validate_harness(
-                &retry_start.identity,
-                &retry_start.prompt,
-                Some(&future_pin),
-            )
+            .validate_context(ContextCheck::Proposed {
+                identity: &retry_start.identity,
+                prompt: &retry_start.prompt,
+                harness: Some(&future_pin)
+            })
             .await
             .is_err());
         assert!(retry
-            .validate_harness(&retry_start.identity, "different input", Some(&pin),)
+            .validate_context(ContextCheck::Proposed {
+                identity: &retry_start.identity,
+                prompt: "different input",
+                harness: Some(&pin)
+            })
             .await
             .is_err());
         let mut wrong_destination = retry_start.identity.clone();
         wrong_destination.model = "different-model".into();
         assert!(retry
-            .validate_harness(&wrong_destination, &retry_start.prompt, Some(&pin),)
+            .validate_context(ContextCheck::Proposed {
+                identity: &wrong_destination,
+                prompt: &retry_start.prompt,
+                harness: Some(&pin)
+            })
             .await
             .is_err());
         retry
-            .validate_harness(&retry_start.identity, &retry_start.prompt, Some(&pin))
+            .validate_context(ContextCheck::Proposed {
+                identity: &retry_start.identity,
+                prompt: &retry_start.prompt,
+                harness: Some(&pin),
+            })
             .await
             .unwrap();
         // Passing preflight does not cache permission for final admission.
@@ -2414,7 +2475,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert!(retry
-            .begin_with_harness(retry_start.clone(), pin.clone())
+            .begin(TurnAdmission::from(retry_start.clone()).with_harness(Some(pin.clone())))
             .await
             .is_err());
         store
@@ -2430,10 +2491,10 @@ pub(crate) mod tests {
             .bind_retry_operation_scoped(operation.clone())
             .unwrap();
         retry
-            .begin_with_harness(retry_start.clone(), pin.clone())
+            .begin(TurnAdmission::from(retry_start.clone()).with_harness(Some(pin.clone())))
             .await
             .unwrap();
-        retry.finish(completed(&retry_start)).await.unwrap();
+        retry.finish(completed(&retry_start).into()).await.unwrap();
         drop(guard);
         {
             let connection = store.connection().unwrap();
@@ -2459,7 +2520,11 @@ pub(crate) mod tests {
         }
         // An ordinary new operation remains governed by its Agent default.
         assert!(retry
-            .validate_harness(&retry_start.identity, &retry_start.prompt, Some(&pin),)
+            .validate_context(ContextCheck::Proposed {
+                identity: &retry_start.identity,
+                prompt: &retry_start.prompt,
+                harness: Some(&pin)
+            })
             .await
             .is_err());
         let (unbound_session, unbound_branch, _) = create(&store, &owner, &temp.0);
@@ -2467,8 +2532,11 @@ pub(crate) mod tests {
             .activate(&owner, &unbound_session.id, &unbound_branch.id)
             .unwrap();
         let unbound_start = turn_start(&owner);
-        unbound.begin(unbound_start.clone()).await.unwrap();
-        unbound.finish(completed(&unbound_start)).await.unwrap();
+        unbound.begin(unbound_start.clone().into()).await.unwrap();
+        unbound
+            .finish(completed(&unbound_start).into())
+            .await
+            .unwrap();
         let connection = store.connection().unwrap();
         let run: String = connection
             .query_row(
@@ -2562,7 +2630,7 @@ pub(crate) mod tests {
             let mut start = turn_start(&owner);
             start.turn_id = installed.binding_revision;
             journal
-                .begin_with_harness(start.clone(), installed.clone())
+                .begin(TurnAdmission::from(start.clone()).with_harness(Some(installed.clone())))
                 .await
                 .unwrap();
             assert!(matches!(
@@ -2581,7 +2649,7 @@ pub(crate) mod tests {
                 .host_operation_get(&owner, &reference, key)
                 .unwrap()
                 .is_none());
-            journal.finish(completed(&start)).await.unwrap();
+            journal.finish(completed(&start).into()).await.unwrap();
             let HarnessActivationStart::Prepared(change) = prepare().unwrap() else {
                 panic!("unexpected replay")
             };
@@ -2633,7 +2701,7 @@ pub(crate) mod tests {
         let (_, handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
         let start = turn_start(&owner);
         handle
-            .begin_with_harness(start.clone(), pin(&original_binding))
+            .begin(TurnAdmission::from(start.clone()).with_harness(Some(pin(&original_binding))))
             .await
             .unwrap();
         let revoked = prepare("selection-r2", &request);
@@ -2668,12 +2736,15 @@ pub(crate) mod tests {
             .unwrap()
             .is_none());
 
-        let invoke = |ordinal| aw_agent_core::JournalEntry::InvocationStarted {
-            ordinal,
-            identity: start.identity.clone(),
-            tool_declarations: None,
+        let invoke = |ordinal| {
+            aw_agent_core::InvocationStart::new(ordinal, start.identity.clone(), None).unwrap()
         };
-        handle.append(start.turn_id, invoke(1)).await.unwrap();
+        handle
+            .start_invocation(start.turn_id, invoke(1))
+            .await
+            .unwrap()
+            .require_commit()
+            .unwrap();
         let HarnessActivationCommit::Applied(receipt) = first.commit().unwrap() else {
             panic!("first publication must apply");
         };
@@ -2699,7 +2770,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(
             matches!(
-                handle.append(start.turn_id, invoke(2)).await,
+                handle.start_invocation(start.turn_id, invoke(2)).await,
                 Err(Error::Denied(_))
             ),
             "a retained Run pin is not current candidate authority"
@@ -2728,7 +2799,7 @@ pub(crate) mod tests {
         ));
         let mut turn = completed(&start);
         turn.invocations.push(record);
-        handle.finish(turn).await.unwrap();
+        handle.finish(turn.into()).await.unwrap();
         let HarnessActivationCommit::Applied(rolled_back) =
             prepare("rollback", &rollback).commit().unwrap()
         else {

@@ -2,8 +2,8 @@
 use crate::{
     completion::CompletionMeta,
     limits::{json_size, json_size_within, MAX_ATTEMPTS, MAX_CONTEXT_BYTES, MAX_PROMPT_BYTES},
-    provider::Provider,
-    Error, Result,
+    provider::{missing_tool_continuation, Provider, ToolInputLimit},
+    Error, Finish, ModelCall, ModelIntent, ModelOutput, ModelReply, Result,
 };
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, future::Future, time::Duration};
@@ -69,19 +69,26 @@ impl Message {
     }
 
     pub fn context_bytes(&self) -> usize {
-        self.content
+        self.context_bytes_with(|call| json_size(&call.arguments))
+            .expect("JSON value serializes to a sink")
+    }
+
+    // Validation already measures each compact argument against its own limit.
+    pub(crate) fn context_bytes_with<E>(
+        &self,
+        argument_bytes: impl Fn(&crate::ToolCall) -> std::result::Result<usize, E>,
+    ) -> std::result::Result<usize, E> {
+        let mut bytes = self
+            .content
             .len()
-            .saturating_add(self.provider_context.as_ref().map_or(0, String::len))
-            .saturating_add(
-                self.tool_calls
-                    .iter()
-                    .map(|call| {
-                        let args =
-                            json_size(&call.arguments).expect("JSON value serializes to a sink");
-                        call.name.len() + call.id.len() + args
-                    })
-                    .sum::<usize>(),
-            )
+            .saturating_add(self.provider_context.as_ref().map_or(0, String::len));
+        for call in &self.tool_calls {
+            bytes = bytes
+                .saturating_add(call.name.len())
+                .saturating_add(call.id.len())
+                .saturating_add(argument_bytes(call)?);
+        }
+        Ok(bytes)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -643,8 +650,22 @@ impl Conversation {
     {
         crate::validate_messages(&messages)?;
         self.check_retained_budget(&prompt, max_output)?;
+        let call = ModelCall::direct(model, &messages, &[]);
+        let support = provider.preflight(ModelIntent::new(model, call.request().options()))?;
+        if !support.tool_limit().accepts(&messages, &[])
+            || support.facts().is_some_and(|facts| {
+                (facts.supports_tools == Some(false)
+                    && !ToolInputLimit::NoTools.accepts(&messages, &[]))
+                    || (facts.requires_tool_continuation == Some(true)
+                        && missing_tool_continuation(&messages, &[]))
+            })
+        {
+            return Err(Error::Unavailable(
+                "projected tool input conflicts with the selected request",
+            ));
+        }
         let mut answer = String::new();
-        let result = {
+        let (result, meta) = {
             let mut sink = |text: &str| -> Result<()> {
                 if answer.len().saturating_add(text.len()) > max_output {
                     return Err(Error::Limit(
@@ -654,27 +675,31 @@ impl Conversation {
                 answer.push_str(text);
                 on_delta(text)
             };
-            tokio::select! {
+            let mut out = ModelOutput::new(&mut sink);
+            let result = tokio::select! {
                 biased;
-                _=cancel=>Err(Error::Cancelled),
-                _=tokio::time::sleep(timeout)=>Err(Error::Timeout),
-                result=provider.stream(&messages,model,&mut sink)=>result,
-            }
+                _ = cancel => Err(Error::Cancelled),
+                _ = tokio::time::sleep(timeout) => Err(Error::Timeout),
+                result = provider.invoke(call, &mut out) => result,
+            };
+            let meta = result.as_ref().ok().map(ModelReply::meta);
+            let (_, fault) = out.finish();
+            (fault.map_or(result, Err), meta)
         };
-        let (outcome, meta, error) = match result {
-            Ok(meta) if meta.complete() && !answer.is_empty() => {
-                (Outcome::Completed, Some(meta), None)
+        let (outcome, error) = match result {
+            Ok(reply) if matches!(reply.finish(), Finish::Answer) && !answer.is_empty() => {
+                (Outcome::Completed, None)
             }
-            Ok(meta) => {
+            Ok(_) => {
                 let why = if answer.is_empty() {
                     "provider completed without an answer"
                 } else {
                     "provider stopped incompletely (output limit/filter/other reason); not added to context"
                 };
-                (Outcome::Incomplete, Some(meta), Some(why.into()))
+                (Outcome::Incomplete, Some(why.into()))
             }
-            Err(Error::Cancelled) => (Outcome::Cancelled, None, Some(Error::Cancelled.to_string())),
-            Err(e) => (Outcome::Failed, None, Some(e.to_string())),
+            Err(Error::Cancelled) => (Outcome::Cancelled, Some(Error::Cancelled.to_string())),
+            Err(e) => (Outcome::Failed, Some(e.to_string())),
         };
         let id = self.next_id;
         self.next_id += 1;
@@ -704,38 +729,25 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{CompletionFuture, DeltaSink};
+    use crate::{ModelCall, ModelFuture, ModelOutput, ModelReply};
     use std::future::pending;
     struct Fake {
         fail: bool,
     }
     impl Provider for Fake {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
-                sink("hello")?;
+                out.text("hello")?;
                 if self.fail {
                     return Err(Error::Protocol("fixture failure"));
                 }
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    ..Default::default()
-                })
+                Ok(ModelReply::answer(Default::default()))
             })
         }
     }
     struct Slow;
     impl Provider for Slow {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(pending())
         }
     }

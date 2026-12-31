@@ -286,7 +286,6 @@ pub fn invoke(
         .find(|m| m.role == Role::User)
         .ok_or(Error::Protocol("no source"))?
         .content;
-    let mut reply = ModelReply::default();
     if let Some(source) = input.strip_prefix("Review ") {
         if !tools.is_empty() {
             return Err(Error::Denied("reviewer must be tool-free"));
@@ -301,8 +300,7 @@ pub fn invoke(
                 "first"
             },
         )?;
-        reply.meta.finish_reason = "stop".into();
-        return Ok(reply);
+        return Ok(ModelReply::answer(Default::default()));
     }
     let bill = Invoice::parse(input)?;
     let has = |clause| instructed(messages, clause);
@@ -327,8 +325,7 @@ pub fn invoke(
     // The reference is unassisted. The proposals opt into the registered helper.
     if !has(CHECK) && !has(SKILL) && last.role == Role::User {
         sink(&format!("draft {}c", amounts.iter().sum::<u64>()))?;
-        reply.meta.finish_reason = "stop".into();
-        return Ok(reply);
+        return Ok(ModelReply::answer(Default::default()));
     }
     let (name, arguments) = match (&last.role, last.name.as_deref()) {
         (Role::User, _) if has(REVIEW) => (AUDIT, json!({"source":input})),
@@ -353,18 +350,18 @@ pub fn invoke(
                 String::new()
             };
             sink(&format!("{status} {}{detail}", last.content))?;
-            reply.meta.finish_reason = "stop".into();
-            return Ok(reply);
+            return Ok(ModelReply::answer(Default::default()));
         }
         _ => return Err(Error::Protocol("unexpected invoice response")),
     };
-    reply.tool_calls.push(ToolCall {
-        id: format!("{name}-{}", last.id),
-        name: name.into(),
-        arguments,
-    });
-    reply.meta.finish_reason = "tool_calls".into();
-    Ok(reply)
+    ModelReply::calls(
+        vec![ToolCall {
+            id: format!("{name}-{}", last.id),
+            name: name.into(),
+            arguments,
+        }],
+        Default::default(),
+    )
 }
 
 // One foreground, tool-free reviewer per admitted Turn. Its only output is a row-order decision.
@@ -485,7 +482,7 @@ impl Tool for Audit {
         }
     }
     fn validate(&self, args: &Value) -> Result<()> {
-        if !args.as_object().is_some_and(|o| o.len() == 1) {
+        if args.as_object().is_none_or(|o| o.len() != 1) {
             return Err(Error::Denied("expected source only"));
         }
         Invoice::parse(

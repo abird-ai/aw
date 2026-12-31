@@ -79,14 +79,14 @@ impl Continuation {
     }
 
     pub(super) fn bind(&self, reply: &mut ModelReply) -> Result<()> {
-        if self.required && !reply.tool_calls.is_empty() && reply.provider_context.is_none() {
+        if self.required && !reply.tool_calls().is_empty() && reply.provider_context.is_none() {
             return Err(Error::Protocol(
                 "missing DeepSeek thinking continuation for tool calls",
             ));
         }
         if let Some(content) = reply.provider_context.take() {
-            if !reply.tool_calls.is_empty() {
-                let mut private = Self::prefix(&self.current, &reply.tool_calls)?;
+            if !reply.tool_calls().is_empty() {
+                let mut private = Self::prefix(&self.current, reply.tool_calls())?;
                 private.push_str(&content);
                 reply.provider_context = Some(private);
             }

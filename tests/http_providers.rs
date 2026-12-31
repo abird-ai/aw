@@ -4,6 +4,7 @@ use aw::{
     conversation::{Conversation, Outcome},
     provider::HttpProvider,
 };
+use aw_agent_core::{ModelCall, ModelOutput};
 use serde_json::Value;
 use std::{future::pending, time::Duration};
 use tokio::{
@@ -204,7 +205,10 @@ data: {trailer}
             scope: None,
         };
         let result = provider
-            .invoke(&context, &messages, "alias", &[], &mut |_| Ok(()))
+            .invoke(
+                ModelCall::bound(&context, &messages, &[], &Default::default()),
+                &mut ModelOutput::new(&mut |_| Ok(())),
+            )
             .await;
         assert_eq!(result.is_ok(), ordinal == 2);
         if ordinal == 3 {
@@ -370,8 +374,9 @@ async fn openrouter_inline_media_uses_the_selected_codec_and_keeps_usage_gaps() 
         let mut agent =
             Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
         let turn = agent
-            .prompt_with_options("", &admitted, pending(), |_| Ok(()))
-            .await?;
+            .generate(admitted.generate(""), pending(), |_| {})
+            .await?
+            .into_turn();
         assert_eq!(turn.answer, "ok", "{:?}", turn.error);
         let (_, body) = request.await.unwrap();
         assert_eq!(
@@ -434,8 +439,9 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
         ..Default::default()
     };
     let turn = agent
-        .prompt_with_options("Describe", &options, pending(), |_| Ok(()))
-        .await?;
+        .generate(options.generate("Describe"), pending(), |_| {})
+        .await?
+        .into_turn();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     let (_, body) = requests.next().unwrap().await.unwrap();
     assert_eq!(
@@ -600,10 +606,13 @@ async fn gemini_overflow_trailer_blocks_stale_estimates() -> aw::Result<()> {
     let messages = [Message::text(1, Role::User, "hello")];
     let mut answer = String::new();
     let result = http
-        .stream(&messages, "fixture", &mut |part| {
-            answer.push_str(part);
-            Ok(())
-        })
+        .invoke(
+            ModelCall::direct("fixture", &messages, &[]),
+            &mut ModelOutput::new(&mut |part| {
+                answer.push_str(part);
+                Ok(())
+            }),
+        )
         .await;
     assert!(matches!(
         result,
@@ -657,11 +666,15 @@ async fn metered_messages(start: Value, delta: Value) -> aw::Result<aw::metering
     let messages = [Message::text(1, Role::User, "hello")];
     let mut answer = String::new();
     let meta = http
-        .stream(&messages, "writer", &mut |part| {
-            answer.push_str(part);
-            Ok(())
-        })
-        .await?;
+        .invoke(
+            ModelCall::direct("writer", &messages, &[]),
+            &mut ModelOutput::new(&mut |part| {
+                answer.push_str(part);
+                Ok(())
+            }),
+        )
+        .await?
+        .meta();
     assert!(meta.complete());
     assert_eq!(answer, "ok");
     assert!(request.await.unwrap().0.starts_with("POST /messages "));
@@ -800,11 +813,15 @@ async fn responses_preserve_split_usage_at_completion() -> aw::Result<()> {
     for (total, request) in totals.into_iter().zip(requests) {
         let mut answer = String::new();
         let meta = http
-            .stream(&messages, "m", &mut |part| {
-                answer.push_str(part);
-                Ok(())
-            })
-            .await?;
+            .invoke(
+                ModelCall::direct("m", &messages, &[]),
+                &mut ModelOutput::new(&mut |part| {
+                    answer.push_str(part);
+                    Ok(())
+                }),
+            )
+            .await?
+            .meta();
         let (headers, _) = request.await.unwrap();
         assert!(headers.starts_with("POST /responses "));
         assert!(meta.complete());
@@ -926,10 +943,13 @@ async fn chat_reasoning_needs_a_count_before_pricing_output() -> aw::Result<()> 
     for ((reasoning, updates), request) in cases.into_iter().zip(requests) {
         let mut visible = String::new();
         let reply = http
-            .stream_tools(&messages, "m", &[], &mut |text| {
-                visible.push_str(text);
-                Ok(())
-            })
+            .invoke(
+                ModelCall::direct("m", &messages, &[]),
+                &mut ModelOutput::new(&mut |text| {
+                    visible.push_str(text);
+                    Ok(())
+                }),
+            )
             .await?;
         let (_, body) = request.await.unwrap();
         assert_eq!(body["reasoning_effort"], "high");
@@ -1075,7 +1095,7 @@ async fn openai_stream_and_request_shape() {
 async fn private_input_origin_does_not_change_the_chat_request() -> aw::Result<()> {
     use aw_agent_core::{
         input_history::{Origin, Source, View},
-        Agent, AgentOptions, TurnOptions,
+        Agent, AgentOptions, Generate,
     };
     use std::sync::Arc;
 
@@ -1088,15 +1108,14 @@ async fn private_input_origin_does_not_change_the_chat_request() -> aw::Result<(
             Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")).build()?;
         let selected = agent.default_selection()?;
         let turn = agent
-            .prompt_from(
-                &selected,
-                "continue",
+            .generate_from(
                 Source::new(origin),
-                &TurnOptions::default(),
+                Generate::text("continue").using(&selected),
                 pending(),
-                |_| Ok(()),
+                |_| {},
             )
-            .await?;
+            .await?
+            .into_turn();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         assert_eq!(
             agent
@@ -1144,10 +1163,13 @@ async fn azure_uses_deployment_path_and_only_api_key_header() {
     )];
     let mut answer = String::new();
     provider
-        .stream(&messages, "deploy-1", &mut |t| {
-            answer.push_str(t);
-            Ok(())
-        })
+        .invoke(
+            ModelCall::direct("deploy-1", &messages, &[]),
+            &mut ModelOutput::new(&mut |t| {
+                answer.push_str(t);
+                Ok(())
+            }),
+        )
         .await
         .unwrap();
     assert_eq!(answer, "answer");
@@ -1201,17 +1223,20 @@ async fn named_runtime_instances_keep_same_model_and_credentials_separate() {
                     .unwrap();
             let mut answer = String::new();
             provider
-                .stream(
-                    &[aw::conversation::Message::text(
-                        1,
-                        aw_agent_core::Role::User,
-                        "hello",
-                    )],
-                    &model,
-                    &mut |t| {
+                .invoke(
+                    ModelCall::direct(
+                        &model,
+                        &[aw::conversation::Message::text(
+                            1,
+                            aw_agent_core::Role::User,
+                            "hello",
+                        )],
+                        &[],
+                    ),
+                    &mut ModelOutput::new(&mut |t| {
                         answer.push_str(t);
                         Ok(())
-                    },
+                    }),
                 )
                 .await
                 .unwrap();
@@ -1319,11 +1344,17 @@ async fn model_constraints_follow_the_selected_connection_without_granting_model
     let provider = LazyHttpProvider::new(profile, Duration::from_secs(1)).unwrap();
     let messages = [Message::text(1, Role::User, "question")];
     assert!(provider
-        .stream(&messages, "reader", &mut |_| Ok(()))
+        .invoke(
+            ModelCall::direct("reader", &messages, &[]),
+            &mut ModelOutput::new(&mut |_| Ok(()))
+        )
         .await
         .is_err());
     provider
-        .stream(&messages, "writer", &mut |_| Ok(()))
+        .invoke(
+            ModelCall::direct("writer", &messages, &[]),
+            &mut ModelOutput::new(&mut |_| Ok(())),
+        )
         .await
         .unwrap();
     let (_, body) = request.await.unwrap();
@@ -1508,8 +1539,9 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     for generation in [current, reset] {
         options = options.with_generation(generation);
         let turn = agent
-            .prompt_with_options("go", &options, pending(), |_| Ok(()))
-            .await?;
+            .generate(options.generate("go"), pending(), |_| {})
+            .await?
+            .into_turn();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     }
     let (_, low) = requests.next().unwrap().await.unwrap();
@@ -1575,11 +1607,12 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
         ..Default::default()
     };
     assert!(agent
-        .prompt_with_options(
-            "blocked",
-            &TurnOptions::default().with_generation(request(513)),
+        .generate(
+            TurnOptions::default()
+                .with_generation(request(513))
+                .generate("blocked"),
             pending(),
-            |_| Ok(())
+            |_| {},
         )
         .await
         .is_err());
@@ -1624,16 +1657,18 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
     let mut changed =
         Agent::builder(Arc::new(other), AgentOptions::new("work", "writer")).build()?;
     let blocked = changed
-        .prompt_with_options("wrong account", &options, pending(), |_| Ok(()))
-        .await?;
+        .generate(options.generate("wrong account"), pending(), |_| {})
+        .await?
+        .into_turn();
     assert_eq!(blocked.outcome, Outcome::Failed);
     assert_eq!(
         blocked.error,
         Some(aw::Error::Denied("model snapshot credential changed").to_string())
     );
     let first = agent
-        .prompt_with_options("go", &options, pending(), |_| Ok(()))
-        .await?;
+        .generate(options.generate("go"), pending(), |_| {})
+        .await?
+        .into_turn();
     assert_eq!(first.answer, "first");
     assert!(!serde_json::to_string(&first)
         .unwrap()
@@ -1642,9 +1677,8 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
     let next = agent.next_turn_id();
     let mut started = false;
     let replay = agent
-        .prompt_with_options("again", &options, pending(), |event| {
+        .generate(options.generate("again"), pending(), |event| {
             started |= matches!(event, aw_agent_core::AgentEvent::Started { .. });
-            Ok(())
         })
         .await;
     assert!(!started);
@@ -1776,8 +1810,9 @@ async fn messages_manual_budget_respects_reset_limits_and_request_locks() -> aw:
     ];
     for ((options, cap, budget, temperature), wire) in cases.into_iter().zip(wires) {
         let turn = agent
-            .prompt_with_options("go", &options, pending(), |_| Ok(()))
-            .await?;
+            .generate(options.generate("go"), pending(), |_| {})
+            .await?
+            .into_turn();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         assert_eq!(turn.answer, "ok");
         let (headers, body) = wire.await.unwrap();
@@ -1800,13 +1835,17 @@ async fn chat_snapshot_body(
     admitted: aw::catalog::AdmittedRequest,
     wire: Request,
 ) -> aw::Result<Value> {
-    use aw_agent_core::{Agent, AgentOptions, TurnOptions};
+    use aw_agent_core::{Agent, AgentOptions, Generate};
 
     let mut agent = Agent::builder(provider, AgentOptions::new("work", model)).build()?;
-    let options = TurnOptions::default().with_generation(admitted);
     let turn = agent
-        .prompt_with_options("question", &options, pending(), |_| Ok(()))
-        .await?;
+        .generate(
+            Generate::text("question").settings(admitted),
+            pending(),
+            |_| {},
+        )
+        .await?
+        .into_turn();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.answer, "ok");
     let (headers, body) = wire.await.unwrap();
@@ -1998,7 +2037,10 @@ async fn portable_chat_dialects_select_native_options_without_carrying_trust() {
     assert_eq!(other["thinking"]["type"], "disabled");
     assert!(other.get("reasoning_effort").is_none());
     provider
-        .stream(&messages, "same", &mut |_| Ok(()))
+        .invoke(
+            ModelCall::direct("same", &messages, &[]),
+            &mut ModelOutput::new(&mut |_| Ok(())),
+        )
         .await
         .unwrap();
     let (headers, body) = request.await.unwrap();
@@ -2135,7 +2177,11 @@ async fn chat_listener_moves_select_kind_specific_model_caps_and_wire_controls()
         ));
 
         let http = HttpProvider::new(moved, Duration::from_secs(2))?;
-        http.stream(&messages, "writer", &mut |_| Ok(())).await?;
+        http.invoke(
+            ModelCall::direct("writer", &messages, &[]),
+            &mut ModelOutput::new(&mut |_| Ok(())),
+        )
+        .await?;
         let (_, body) = wire.await.unwrap();
         assert_eq!(body["model"], "writer");
         assert!(body.get("reasoning_effort").is_none());
@@ -2195,8 +2241,9 @@ async fn text_runtime_contract_survives_a_different_listener() -> aw::Result<()>
     let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "local")).build()?;
     let options = TurnOptions::default().with_generation(admitted);
     let turn = agent
-        .prompt_with_options("question", &options, pending(), |_| Ok(()))
-        .await?;
+        .generate(options.generate("question"), pending(), |_| {})
+        .await?
+        .into_turn();
     assert_eq!(turn.answer, "local answer");
     let (headers, body) = request.await.unwrap();
     assert!(headers.starts_with("POST /v1/chat/completions "));
@@ -2230,15 +2277,19 @@ async fn gemini_snapshot_config(
     admitted: aw::catalog::AdmittedRequest,
     wire: Request,
 ) -> aw::Result<Value> {
-    use aw_agent_core::{Agent, AgentOptions, TurnOptions};
+    use aw_agent_core::{Agent, AgentOptions, Generate};
     use std::sync::Arc;
 
     let http = HttpProvider::new(profile, Duration::from_secs(2))?;
     let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", model)).build()?;
-    let options = TurnOptions::default().with_generation(admitted);
     let turn = agent
-        .prompt_with_options("question", &options, pending(), |_| Ok(()))
-        .await?;
+        .generate(
+            Generate::text("question").settings(admitted),
+            pending(),
+            |_| {},
+        )
+        .await?
+        .into_turn();
     assert_eq!(turn.answer, "ok");
     let (headers, body) = wire.await.unwrap();
     let id = model.strip_prefix("models/").unwrap_or(model);
@@ -2657,9 +2708,10 @@ async fn gemini_request_budget_applies_to_visible_tools() -> aw::Result<()> {
         .build()?;
     let options = TurnOptions::default().with_generation(request);
     let turn = agent
-        .prompt_with_options("go", &options, pending(), |_| Ok(()))
+        .generate(options.generate("go"), pending(), |_| {})
         .await
-        .expect("visible Echo must use the request budget of 0, not the default of 128");
+        .expect("visible Echo must use the request budget of 0, not the default of 128")
+        .into_turn();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     let (_, body) = wire.await.unwrap();
     assert_eq!(
@@ -2709,9 +2761,10 @@ async fn gemini_snapshot_budget_applies_to_png_input() -> aw::Result<()> {
     let mut agent =
         Agent::builder(Arc::new(http), AgentOptions::new("work", FLASH_LITE)).build()?;
     let turn = agent
-        .prompt_with_options("look", &options, pending(), |_| Ok(()))
+        .generate(options.generate("look"), pending(), |_| {})
         .await
-        .expect("PNG input must use the admitted budget of 512, not the default of 128");
+        .expect("PNG input must use the admitted budget of 512, not the default of 128")
+        .into_turn();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     let (_, body) = wire.await.unwrap();
     assert_eq!(
@@ -2789,8 +2842,9 @@ async fn openai_media_stays_on_the_current_user_despite_identical_history() -> a
         let prior = agent.prompt(&prompt, pending(), |_| Ok(())).await?;
         assert_eq!(prior.outcome, Outcome::Completed, "{:?}", prior.error);
         let turn = agent
-            .prompt_with_options("", &options, pending(), |_| Ok(()))
-            .await?;
+            .generate(options.generate(""), pending(), |_| {})
+            .await?
+            .into_turn();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         assert_eq!(turn.answer, "seen");
         assert_eq!(turn.tool_records.len(), 1);
@@ -2922,12 +2976,16 @@ async fn native_media_binds_tool_context_without_overrides() -> aw::Result<()> {
         };
         let mut history = vec![Message::text(1024, Role::User, prompt.clone())];
         let first = http
-            .invoke_with_options(&ctx, &history, "writer", &tools, &mut |_| Ok(()), &original)
+            .invoke(
+                ModelCall::bound(&ctx, &history, &tools, &original),
+                &mut ModelOutput::new(&mut |_| Ok(())),
+            )
             .await?;
         assert!(first.provider_context.is_some());
         let mut assistant = Message::text(1025, Role::Assistant, "");
-        assistant.tool_calls = first.tool_calls;
-        assistant.provider_context = first.provider_context;
+        let (_, calls, private) = first.into_parts();
+        assistant.tool_calls = calls;
+        assistant.provider_context = private;
         let mut result = Message::text(1026, Role::Tool, "from-tool");
         result.tool_call_id = Some(assistant.tool_calls[0].id.clone());
         result.name = Some("echo".into());
@@ -2936,7 +2994,10 @@ async fn native_media_binds_tool_context_without_overrides() -> aw::Result<()> {
 
         // The listener still has the real follow-up queued. Reject before dispatch.
         let bad = http
-            .invoke_with_options(&ctx, &history, "writer", &tools, &mut |_| Ok(()), &changed)
+            .invoke(
+                ModelCall::bound(&ctx, &history, &tools, &changed),
+                &mut ModelOutput::new(&mut |_| Ok(())),
+            )
             .await;
         assert!(matches!(bad, Err(Error::Denied(_))), "{kind:?}: {bad:?}");
         assert!(matches!(
@@ -2944,9 +3005,12 @@ async fn native_media_binds_tool_context_without_overrides() -> aw::Result<()> {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         let good = http
-            .invoke_with_options(&ctx, &history, "writer", &tools, &mut |_| Ok(()), &original)
+            .invoke(
+                ModelCall::bound(&ctx, &history, &tools, &original),
+                &mut ModelOutput::new(&mut |_| Ok(())),
+            )
             .await?;
-        assert!(good.meta.complete());
+        assert!(matches!(good.finish(), aw_agent_core::Finish::Answer));
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Some(2), Some(2)]);
         for (round, request) in requests.into_iter().enumerate() {
             let (_, body) = request.await.unwrap();
@@ -3060,8 +3124,9 @@ async fn ollama_images_stay_on_the_original_turn_and_each_metered_request() -> a
         .tool(compaction::Echo)
         .build()?;
     let first = agent
-        .prompt_with_options("Look", &options, pending(), |_| Ok(()))
-        .await?;
+        .generate(options.generate("Look"), pending(), |_| {})
+        .await?
+        .into_turn();
     assert_eq!(first.answer, "seen", "{:?}", first.error);
     assert!(!serde_json::to_string(&first).unwrap().contains(PNG));
     assert_eq!(
@@ -3196,8 +3261,9 @@ async fn ollama_snapshot_checks_the_wire_switch_not_the_effort_preference() -> a
     ];
     for ((options, enabled), wire) in cases.into_iter().zip(wires) {
         let turn = agent
-            .prompt_with_options("question", &options, pending(), |_| Ok(()))
-            .await?;
+            .generate(options.generate("question"), pending(), |_| {})
+            .await?
+            .into_turn();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         assert_eq!(turn.answer, "ok");
         let (headers, body) = wire.await.unwrap();
@@ -3590,7 +3656,10 @@ async fn provider_wait_is_timing_not_credit_or_dispatch_proof() -> aw::Result<()
         let delay = Duration::from_secs(120);
         let earliest = SystemTime::now() + delay;
         let error = provider
-            .stream(&messages, "m", &mut |_| Ok(()))
+            .invoke(
+                ModelCall::direct("m", &messages, &[]),
+                &mut ModelOutput::new(&mut |_| Ok(())),
+            )
             .await
             .unwrap_err();
         assert!(matches!(&error, aw::Error::Http { status: got, .. } if *got == status));

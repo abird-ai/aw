@@ -1,8 +1,8 @@
 //! Tool-free auxiliary inference for side questions and generated metadata.
 use crate::{
-    validate_messages, CompletionMeta, Error, HarnessExecutionScope, Hook, HookContext,
-    InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message, Outcome,
-    ProviderSelection, Result, Role, TurnJournal,
+    validate_messages, CompletionMeta, Error, Finish, HarnessExecutionScope, Hook, HookContext,
+    InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message, ModelCall,
+    ModelOutput, ModelReply, Outcome, ProviderSelection, Result, Role, TurnJournal, TurnOptions,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,6 +13,38 @@ use std::{
 };
 
 pub const MAX_AUXILIARY_OUTPUT: usize = 64 * 1024;
+
+/// Buffer one tool-free candidate. Settle reported usage even if the provider
+/// ignores a rejected write; only an answer may reach the caller's result gate.
+pub(crate) async fn invoke_text<C: Future<Output = ()>, A>(
+    delivery: &mut crate::hooks::ProviderDelivery<'_, '_, C, A>,
+    provider: &dyn crate::Provider,
+    call: ModelCall<'_>,
+    max_output_bytes: usize,
+    limit_error: &'static str,
+    meta: &mut Option<CompletionMeta>,
+) -> Result<Option<String>> {
+    let mut text = String::new();
+    let reader = &mut delivery.reader;
+    let mut sink = |fragment: &str| {
+        reader.revalidate()?;
+        if text.len().saturating_add(fragment.len()) > max_output_bytes {
+            return Err(Error::Limit(limit_error));
+        }
+        text.push_str(fragment);
+        Ok(())
+    };
+    let mut out = ModelOutput::new(&mut sink);
+    let reply = delivery
+        .window
+        .run(async { provider.invoke(call, &mut out).await })
+        .await;
+    *meta = reply.as_ref().ok().map(ModelReply::meta);
+    if let (_, Some(error)) = out.finish() {
+        return Err(error);
+    }
+    Ok(matches!(reply?.finish(), Finish::Answer).then_some(text))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -405,10 +437,18 @@ impl AuxiliaryExecutor {
             ))?;
             let pin = self.harness.as_ref().map(|h| h.scope.pin());
             journal
-                .validate_admitted_context(foreground.turn, identity, foreground.prompt, pin, None)
+                .validate_context(crate::ContextCheck::Admitted {
+                    turn_id: foreground.turn,
+                    identity,
+                    prompt: foreground.prompt,
+                    harness: pin,
+                    segment: None,
+                })
                 .await?;
         } else if let Some(journal) = &self.context_journal {
-            journal.validate_context_as(identity).await?;
+            journal
+                .validate_context(crate::ContextCheck::Destination(identity))
+                .await?;
         }
         Ok(())
     }
@@ -463,8 +503,9 @@ impl AuxiliaryExecutor {
             if let Some(journal) = &self.context_journal {
                 for block in delivery
                     .window
-                    .run(async { journal.additional_context().await })
+                    .run(journal.prepare_context(crate::ContextRead::Destination(identity)))
                     .await?
+                    .blocks
                 {
                     block.validate(0)?;
                     messages.push(block.message(2 + messages.len() as u64));
@@ -659,7 +700,11 @@ impl AuxiliaryExecutor {
             AuxiliaryKind::Title => crate::extension::DecisionKind::Title,
         };
         let mut selection_reader = selected.reader()?;
-        let mut sink_reader = selected.reader()?;
+        let options = TurnOptions::default();
+        let checks = selected.preflight_turn_options(&options)?;
+        if fixed == hooks.len() {
+            checks.check_input(&input.messages, &[])?;
+        }
         selection_reader.revalidate()?;
         let prepare = async {
             self.authorize(input, selected.identity(), journal, None, foreground)
@@ -698,178 +743,133 @@ impl AuxiliaryExecutor {
             },
             reader: selection_reader,
         };
-        let mut text = String::new();
-        let mut sink_fault = None;
-        let reply = {
-            let mut sink = |fragment: &str| -> Result<()> {
-                if sink_fault.is_some() {
-                    return Err(Error::Protocol("auxiliary stream already rejected"));
+        let mut meta = None;
+        let answer = async {
+            delivery.window.check().await?;
+            delivery.reader.revalidate()?;
+            match &invocation.purpose {
+                InvocationPurpose::Auxiliary {
+                    input_sha256,
+                    auxiliary_kind,
+                    ..
+                } if input_sha256 == &digest
+                    && auxiliary_kind == input.kind.label()
+                    && &invocation.identity == selected.identity()
+                    && invocation.ordinal > 0 => {}
+                _ => {
+                    return Err(Error::Protocol(
+                        "journal supplied a mismatched auxiliary invocation",
+                    ))
                 }
-                let accepted = sink_reader.revalidate().and_then(|()| {
-                    if text.len().saturating_add(fragment.len()) > input.max_output_bytes {
-                        return Err(Error::Limit(
-                            "auxiliary output exceeded its complete-candidate budget",
-                        ));
-                    }
-                    Ok(())
-                });
-                if let Err(error) = accepted {
-                    sink_fault = Some(error);
-                    return Err(Error::Protocol("auxiliary stream callback rejected"));
-                }
-                text.push_str(fragment);
-                Ok(())
-            };
-            async {
-                delivery.window.check().await?;
-                delivery.reader.revalidate()?;
-                match &invocation.purpose {
-                    InvocationPurpose::Auxiliary {
-                        input_sha256,
-                        auxiliary_kind,
-                        ..
-                    } if input_sha256 == &digest
-                        && auxiliary_kind == input.kind.label()
-                        && &invocation.identity == selected.identity()
-                        && invocation.ordinal > 0 => {}
-                    _ => {
-                        return Err(Error::Protocol(
-                            "journal supplied a mismatched auxiliary invocation",
-                        ))
-                    }
-                }
-                if let Some(harness) = harness {
-                    let binding = harness.binding();
-                    if invocation.turn_id != 0
-                        || invocation.ordinal != 1
-                        || !invocation.scope.as_ref().is_some_and(|scope| {
-                            scope.session_id == binding.session_id()
-                                && scope.branch_id == binding.branch_id()
-                        })
-                    {
-                        return Err(Error::Denied(
-                            "auxiliary invocation differs from captured Agent",
-                        ));
-                    }
-                }
-                let prompt_hooks = &hooks[fixed..];
-                let projected_messages = if prompt_hooks.is_empty() {
-                    None
-                } else {
-                    if input
-                        .messages
-                        .iter()
-                        .any(|message| message.provider_context.is_some())
-                    {
-                        return Err(Error::Denied(
-                            "selected auxiliary Prompt requires public context",
-                        ));
-                    }
-                    let prompt = input
-                        .messages
-                        .last()
-                        .filter(|message| message.role == Role::User)
-                        .ok_or(Error::Protocol(
-                            "selected auxiliary Prompt requires a final User message",
-                        ))?;
-                    let mut prompt_context = context;
-                    if harness.is_none() {
-                        prompt_context.released_state_text =
-                            journal.released_prompt_state(input, &invocation)?;
-                    }
-                    let messages = crate::hooks::dispatch_checked(
-                        prompt_hooks,
-                        prompt_context,
-                        crate::extension::HookEvent::Prompt {
-                            input: prompt.content.clone(),
-                            messages: input.messages.clone(),
-                        },
-                        self.hook_timeout,
-                        &mut delivery,
-                    )
-                    .await?
-                    .prompt()?;
-                    validate_messages(&messages)?;
-                    Some(messages)
-                };
-                delivery
-                    .decision_step(
-                        hooks,
-                        context,
-                        self.hook_timeout,
-                        kind,
-                        crate::DecisionPhase::Before,
-                        || Ok(digest),
-                    )
-                    .await?;
-                delivery
-                    .window
-                    .run(async {
-                        selected
-                            .provider()
-                            .invoke(
-                                &invocation,
-                                projected_messages.as_deref().unwrap_or(&input.messages),
-                                &selected.identity().model,
-                                &[],
-                                &mut sink,
-                            )
-                            .await
-                    })
-                    .await
             }
+            if let Some(harness) = harness {
+                let binding = harness.binding();
+                if invocation.turn_id != 0
+                    || invocation.ordinal != 1
+                    || !invocation.scope.as_ref().is_some_and(|scope| {
+                        scope.session_id == binding.session_id()
+                            && scope.branch_id == binding.branch_id()
+                    })
+                {
+                    return Err(Error::Denied(
+                        "auxiliary invocation differs from captured Agent",
+                    ));
+                }
+            }
+            let prompt_hooks = &hooks[fixed..];
+            let projected_messages = if prompt_hooks.is_empty() {
+                None
+            } else {
+                if input
+                    .messages
+                    .iter()
+                    .any(|message| message.provider_context.is_some())
+                {
+                    return Err(Error::Denied(
+                        "selected auxiliary Prompt requires public context",
+                    ));
+                }
+                let prompt = input
+                    .messages
+                    .last()
+                    .filter(|message| message.role == Role::User)
+                    .ok_or(Error::Protocol(
+                        "selected auxiliary Prompt requires a final User message",
+                    ))?;
+                let mut prompt_context = context;
+                if harness.is_none() {
+                    prompt_context.released_state_text =
+                        journal.released_prompt_state(input, &invocation)?;
+                }
+                let messages = crate::hooks::dispatch_checked(
+                    prompt_hooks,
+                    prompt_context,
+                    crate::extension::HookEvent::Prompt {
+                        input: prompt.content.clone(),
+                        messages: input.messages.clone(),
+                    },
+                    self.hook_timeout,
+                    &mut delivery,
+                )
+                .await?
+                .prompt()?;
+                validate_messages(&messages)?;
+                checks.check_input(&messages, &[])?;
+                Some(messages)
+            };
+            delivery
+                .decision_step(
+                    hooks,
+                    context,
+                    self.hook_timeout,
+                    kind,
+                    crate::DecisionPhase::Before,
+                    || Ok(digest),
+                )
+                .await?;
+            let messages = projected_messages.as_deref().unwrap_or(&input.messages);
+            invoke_text(
+                &mut delivery,
+                selected.provider(),
+                ModelCall::bound(&invocation, messages, &[], &options),
+                input.max_output_bytes,
+                "auxiliary output exceeded its complete-candidate budget",
+                &mut meta,
+            )
             .await
-        };
-
-        let rejected_meta = reply.as_ref().ok().map(|reply| reply.meta.clone());
-        let mut result = if let Some(error) = sink_fault {
-            AuxiliaryResult {
+        }
+        .await;
+        let mut result = match answer {
+            Ok(Some(text)) if !text.trim().is_empty() => AuxiliaryResult {
                 operation_id: operation_id(&invocation)?,
                 kind: input.kind,
-                outcome: Outcome::Failed,
+                outcome: Outcome::Completed,
+                text,
+                meta,
+                error: None,
+            },
+            Ok(_) => AuxiliaryResult {
+                operation_id: operation_id(&invocation)?,
+                kind: input.kind,
+                outcome: Outcome::Incomplete,
                 text: String::new(),
-                meta: rejected_meta,
+                meta,
+                error: Some(
+                    "auxiliary inference did not finish as a nonempty tool-free answer".into(),
+                ),
+            },
+            Err(error) => AuxiliaryResult {
+                operation_id: operation_id(&invocation)?,
+                kind: input.kind,
+                outcome: if matches!(error, Error::Cancelled) {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Failed
+                },
+                text: String::new(),
+                meta,
                 error: Some(error.to_string()),
-            }
-        } else {
-            match reply {
-                Ok(reply)
-                    if reply.meta.complete()
-                        && reply.tool_calls.is_empty()
-                        && !text.trim().is_empty() =>
-                {
-                    AuxiliaryResult {
-                        operation_id: operation_id(&invocation)?,
-                        kind: input.kind,
-                        outcome: Outcome::Completed,
-                        text,
-                        meta: Some(reply.meta),
-                        error: None,
-                    }
-                }
-                Ok(reply) => AuxiliaryResult {
-                    operation_id: operation_id(&invocation)?,
-                    kind: input.kind,
-                    outcome: Outcome::Incomplete,
-                    text: String::new(),
-                    meta: Some(reply.meta),
-                    error: Some(
-                        "auxiliary inference did not finish as a nonempty tool-free answer".into(),
-                    ),
-                },
-                Err(error) => AuxiliaryResult {
-                    operation_id: operation_id(&invocation)?,
-                    kind: input.kind,
-                    outcome: if matches!(error, Error::Cancelled) {
-                        Outcome::Cancelled
-                    } else {
-                        Outcome::Failed
-                    },
-                    text: String::new(),
-                    meta: None,
-                    error: Some(error.to_string()),
-                },
-            }
+            },
         };
         if result.outcome == Outcome::Completed {
             let gate = async {

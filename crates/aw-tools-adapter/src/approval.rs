@@ -28,12 +28,7 @@ pub trait ToolApprovalResponder: Send + Sync {
         call: &'a ToolCall,
         binding: &'a ToolBindingSnapshot,
         shell: Option<ShellApprovalContext>,
-    ) -> JournalFuture<'a, ()> {
-        if shell.is_some() {
-            return Box::pin(async { Err(Error::Denied("Bash approval responder unavailable")) });
-        }
-        self.approve(root, invocation, owner, call, binding)
-    }
+    ) -> JournalFuture<'a, ()>;
 
     /// Consume the host-only preimage for this exact approved write, if any.
     /// A missing required review must fail rather than become unconditional.
@@ -43,21 +38,7 @@ pub trait ToolApprovalResponder: Send + Sync {
     ) -> aw_agent_core::Result<Option<(u64, [u8; 32])>> {
         Ok(None)
     }
-
-    /// Existing responders authorize only the original Write.
-    fn approve<'a>(
-        &'a self,
-        _root: &'a Path,
-        _invocation: &'a InvocationContext,
-        _owner: &'a AgentExecutionBinding,
-        _call: &'a ToolCall,
-        _binding: &'a ToolBindingSnapshot,
-    ) -> JournalFuture<'a, ()> {
-        Box::pin(async { Err(Error::Denied("native Write approval responder unavailable")) })
-    }
 }
-
-pub use ToolApprovalResponder as WriteApprovalResponder;
 
 tokio::task_local! {
     static RESPONDER: Arc<dyn ToolApprovalResponder>;
@@ -168,6 +149,27 @@ impl NativeToolApproval for ReviewedTool {
             self.require_local(&binding.execution_site)
         })
     }
+
+    fn execute_approved<'a>(
+        &'a self,
+        call: NativeToolCall<'a>,
+        arguments: &'a Value,
+    ) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let context = call.into_approved_context(self, arguments)?;
+            self.require_local(&context.execution_site)?;
+            context.check_cancellation()?;
+            match &self.tool {
+                Reviewed::Bash(tool, _) => tool.execute(context, arguments).await,
+                Reviewed::Write(tool) => {
+                    let base = RESPONDER
+                        .try_with(|responder| responder.take_write_base(&context))
+                        .map_err(|_| Error::Denied("native write review unavailable"))??;
+                    tool.execute_with_base(context, arguments, base).await
+                }
+            }
+        })
+    }
 }
 
 impl Tool for ReviewedTool {
@@ -190,31 +192,6 @@ impl Tool for ReviewedTool {
 
     fn native_approval(&self) -> Option<&dyn NativeToolApproval> {
         Some(self)
-    }
-
-    fn native_write_approval(&self) -> Option<&dyn NativeToolApproval> {
-        self.tool.shell().is_none().then_some(self)
-    }
-
-    fn execute_approved<'a>(
-        &'a self,
-        call: NativeToolCall<'a>,
-        arguments: &'a Value,
-    ) -> ToolFuture<'a> {
-        Box::pin(async move {
-            let context = call.into_approved_context(self, arguments)?;
-            self.require_local(&context.execution_site)?;
-            context.check_cancellation()?;
-            match &self.tool {
-                Reviewed::Bash(tool, _) => tool.execute(context, arguments).await,
-                Reviewed::Write(tool) => {
-                    let base = RESPONDER
-                        .try_with(|responder| responder.take_write_base(&context))
-                        .map_err(|_| Error::Denied("native write review unavailable"))??;
-                    tool.execute_with_base(context, arguments, base).await
-                }
-            }
-        })
     }
 
     fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {

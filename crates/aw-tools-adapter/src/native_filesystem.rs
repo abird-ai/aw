@@ -376,8 +376,8 @@ pub struct NativeNodeResult {
     pub status: aw_tools::filesystem::batch::Status,
 }
 
-pub(crate) fn graph_output(tool: Tool, output: direct::Output) -> Result<NativeNodeResult> {
-    let status = direct::graph_status(tool, &output);
+pub(crate) fn graph_output(output: direct::Output) -> Result<NativeNodeResult> {
+    let status = output.status;
     Ok(NativeNodeResult {
         output: text_output(output)?,
         status,
@@ -461,7 +461,7 @@ impl PreparedNativeRequest {
                 return Ok(NativeNodeResult { output, status });
             }
         };
-        graph_output(tool, output)
+        graph_output(output)
     }
 
     /// Blocking, no detached work. The original caller owns the worker and

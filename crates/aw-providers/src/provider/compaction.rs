@@ -344,7 +344,7 @@ impl Round<'_> {
             .and_then(|m| m.id.checked_add(1))
             .ok_or(Error::Limit("Responses message ID overflow"))?;
         let mut assistant = Message::text(id, Role::Assistant, self.capture.text);
-        assistant.tool_calls.clone_from(&reply.tool_calls);
+        assistant.tool_calls.extend_from_slice(reply.tool_calls());
         let mut public = messages.to_vec();
         public.push(assistant);
         let cut = Message::public_digest(&public)?;
@@ -366,7 +366,7 @@ impl Round<'_> {
             self.input.append(&mut output);
         }
         capture::bound(&self.input)?;
-        let phase = if reply.tool_calls.is_empty() {
+        let phase = if reply.tool_calls().is_empty() {
             self.state.next_turn = self
                 .context
                 .turn_id

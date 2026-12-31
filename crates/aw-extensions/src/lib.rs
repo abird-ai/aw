@@ -1525,16 +1525,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn known_agent_conflicts_start_no_extension_process() {
-        use aw_agent_core::{AgentOptions, CompletionFuture, DeltaSink, Message, Provider};
+        use aw_agent_core::{AgentOptions, ModelCall, ModelFuture, ModelOutput, Provider};
         use std::{fs, os::unix::fs::OpenOptionsExt};
         struct NoModel;
         impl Provider for NoModel {
-            fn stream<'a>(
+            fn invoke<'a>(
                 &'a self,
-                _: &'a [Message],
-                _: &'a str,
-                _: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
+                _: ModelCall<'a>,
+                _: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
                 panic!("attachment must not call a provider")
             }
         }

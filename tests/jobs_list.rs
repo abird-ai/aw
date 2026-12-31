@@ -107,24 +107,12 @@ impl Script {
     }
 }
 impl Provider for Script {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("tool provider required")) })
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        _: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
         Box::pin(async move {
             let step = self.step.fetch_add(1, Ordering::SeqCst);
             if (1..=self.constructors.len()).contains(&step) {
@@ -150,27 +138,17 @@ impl Provider for Script {
                 .cloned()
                 .or_else(|| self.next_call.lock().unwrap().take());
             let Some((name, arguments)) = call else {
-                sink("done")?;
-                return Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "stop".into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                });
+                out.text("done")?;
+                return Ok(ModelReply::answer(Default::default()));
             };
-            Ok(ModelReply {
-                meta: CompletionMeta {
-                    finish_reason: "tool_calls".into(),
-                    ..Default::default()
-                },
-                tool_calls: vec![ToolCall {
+            ModelReply::calls(
+                vec![ToolCall {
                     id: format!("mixed-list-{step}"),
                     name: name.into(),
                     arguments,
                 }],
-                ..Default::default()
-            })
+                Default::default(),
+            )
         })
     }
 }

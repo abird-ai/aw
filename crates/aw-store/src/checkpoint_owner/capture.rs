@@ -741,11 +741,14 @@ mod tests {
             grant_revision: 1,
         };
         handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "settle".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "settle".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         assert!(matches!(
@@ -782,21 +785,24 @@ mod tests {
             )
             .is_err());
         handle
-            .finish(Turn {
-                id: 1,
-                prompt: "settle".into(),
-                answer: "settled".into(),
-                model: identity.model,
-                profile: identity.account_id,
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(actor.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
+            .finish(
+                Turn {
+                    id: 1,
+                    prompt: "settle".into(),
+                    answer: "settled".into(),
+                    model: identity.model,
+                    profile: identity.account_id,
+                    outcome: Outcome::Completed,
+                    meta: None,
+                    error: None,
+                    actor: Some(actor.clone()),
+                    tool_records: Vec::new(),
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         // A retained hazard still owns the original layout after the Run

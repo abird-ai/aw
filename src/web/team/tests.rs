@@ -2,8 +2,8 @@
 //! browser or provider audit. Each client has a distinct cookie jar/principal.
 use super::*;
 use aw_agent_core::{
-    AccountDescriptor, AccountOwner, AgentOptions, BillingOwner, CompletionFuture, CompletionMeta,
-    CredentialCustody, DeltaSink, Message, Provider,
+    AccountDescriptor, AccountOwner, AgentOptions, BillingOwner, CredentialCustody, ModelCall,
+    ModelFuture, ModelOutput, ModelReply, Provider,
 };
 #[cfg(feature = "multiplayer")]
 use aw_collab::DraftDocument;
@@ -27,19 +27,11 @@ mod publication_http_measure {
 }
 struct Fake(Arc<AtomicUsize>);
 impl Provider for Fake {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::SeqCst);
-            sink("Explicit team fixture; no real inference.")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                ..Default::default()
-            })
+            out.text("Explicit team fixture; no real inference.")?;
+            Ok(ModelReply::answer(Default::default()))
         })
     }
 }

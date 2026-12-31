@@ -2,10 +2,13 @@
 //! Both must emit the same data-free turn transition trace from the single
 //! aw-agent-kernel machine, not two independently implemented schedulers.
 use aw_agent_core::{
-    journal::{JournalEntry, JournalFuture, TurnJournal, TurnStart},
+    journal::{
+        AdmittedInputSource, InvocationStart, JournalAppend, JournalEntry, JournalFuture,
+        TurnAdmission, TurnJournal, TurnSettlement,
+    },
     tool::{ToolContext, ToolSource},
-    Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Error, HistoryState, Message,
-    ModelFuture, ModelReply, Outcome, Provider, Result, Role, Tool, ToolCall, ToolEffect,
+    Agent, AgentOptions, Error, HistoryState, ModelCall, ModelFuture, ModelIntent, ModelOutput,
+    ModelReply, Outcome, Provider, RequestSupport, Result, Role, Tool, ToolCall, ToolEffect,
     ToolFuture, ToolOutput, ToolSpec, Usage,
 };
 use aw_agent_kernel::{capability::SourceKind, turn::Event};
@@ -31,38 +34,21 @@ impl Proof {
 }
 struct ProviderFixture(Arc<Proof>);
 impl Provider for ProviderFixture {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("unexpected text-only stream")) })
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let tools = call.request().tools();
         Box::pin(async move {
             self.0.provider_calls.fetch_add(1, Ordering::SeqCst);
             if messages.iter().any(|msg| msg.role == Role::Tool) {
                 if messages.last().is_none_or(|msg| msg.content != "ok:device") {
                     return Err(Error::Protocol("wrong tool continuation context"));
                 }
-                sink("turn finished")?;
-                return Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "stop".into(),
-                        usage: Usage::default(),
-                    },
-                    ..Default::default()
-                });
+                out.text("turn finished")?;
+                return Ok(ModelReply::answer(Usage::default()));
             }
             if tools.len() != 1
                 || tools[0].name != "device_echo"
@@ -70,18 +56,14 @@ impl Provider for ProviderFixture {
             {
                 return Err(Error::Protocol("wrong current external source grant"));
             }
-            Ok(ModelReply {
-                meta: CompletionMeta {
-                    finish_reason: "tool_calls".into(),
-                    usage: Usage::default(),
-                },
-                tool_calls: vec![ToolCall {
+            ModelReply::calls(
+                vec![ToolCall {
                     id: "call_one".into(),
                     name: "device_echo".into(),
                     arguments: json!({"payload":"device"}),
                 }],
-                ..Default::default()
-            })
+                Usage::default(),
+            )
         })
     }
 }
@@ -119,16 +101,23 @@ struct JournalFixture {
     fail_receipt: bool,
 }
 impl TurnJournal for JournalFixture {
-    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
         Box::pin(async move {
+            let (_, source) = input.into_plain()?;
             self.proof.journal.lock().unwrap().push("turn");
-            Ok(())
+            Ok(source.into())
+        })
+    }
+    fn start_invocation(&self, _: u64, _: InvocationStart) -> JournalFuture<'_, JournalAppend> {
+        Box::pin(async move {
+            self.proof.journal.lock().unwrap().push("model_intent");
+            Ok(JournalAppend::Committed)
         })
     }
     fn append<'a>(&'a self, _turn: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             let kind = match entry {
-                JournalEntry::InvocationStarted { .. } => "model_intent",
+                JournalEntry::InvocationStarted { .. } => unreachable!("typed start required"),
                 JournalEntry::InvocationFinished { .. } => "model_result",
                 JournalEntry::Assistant { .. } => "assistant",
                 JournalEntry::ToolStarted { .. } => "tool_intent",
@@ -147,7 +136,7 @@ impl TurnJournal for JournalFixture {
             Ok(())
         })
     }
-    fn finish<'a>(&'a self, _: aw_agent_core::Turn) -> JournalFuture<'a, ()> {
+    fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             self.proof.journal.lock().unwrap().push("finished");
             Ok(())

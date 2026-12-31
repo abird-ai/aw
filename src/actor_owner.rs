@@ -3959,9 +3959,9 @@ pub(crate) fn fixture_harness_definition() -> aw_control::HarnessDefinition {
 mod tests {
     use super::*;
     use aw_agent_core::{
-        AccountDescriptor, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, ModelFuture,
-        ModelReply, Provider, Role, Tool, ToolCall, ToolContext, ToolEffect, ToolFuture,
-        ToolOutput, ToolSpec, Usage,
+        AccountDescriptor, AgentOptions, ModelCall, ModelFuture, ModelIntent, ModelOutput,
+        ModelReply, Provider, RequestSupport, Role, Tool, ToolCall, ToolContext, ToolEffect,
+        ToolFuture, ToolOutput, ToolSpec, Usage,
     };
     use aw_agent_kernel::{
         actor::{ActorState, RuntimeKey},
@@ -3979,12 +3979,13 @@ mod tests {
         saw_owner_history: Arc<std::sync::atomic::AtomicBool>,
     }
     impl Provider for SharedParticipantProvider {
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            messages: &'a [aw_agent_core::Message],
-            model: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
+        ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let model = call.request().model();
             Box::pin(async move {
                 assert_eq!(model, "model");
                 assert!(messages
@@ -3998,14 +3999,11 @@ mod tests {
                 });
                 self.saw_owner_history.store(saw_owner, Ordering::SeqCst);
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                sink("bob shared answer")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(5),
-                        output_tokens: Some(3),
-                    },
-                })
+                out.text("bob shared answer")?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(5),
+                    output_tokens: Some(3),
+                }))
             })
         }
     }
@@ -4343,24 +4341,16 @@ mod tests {
         release: Arc<tokio::sync::Notify>,
     }
     impl Provider for AliceControlProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("Alice control fixture requires tool path")) })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            history: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a [ToolSpec],
-            _: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            _: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let history = call.request().messages();
             Box::pin(async move {
                 self.seen.lock().unwrap().push(history.to_vec());
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -4375,21 +4365,17 @@ mod tests {
                 }
                 self.entered.notify_one();
                 self.release.notified().await;
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "tool_calls".into(),
-                        usage: Usage {
-                            input_tokens: Some(2),
-                            output_tokens: Some(1),
-                        },
-                    },
-                    tool_calls: vec![ToolCall {
+                ModelReply::calls(
+                    vec![ToolCall {
                         id: "alice-superseded-tool".into(),
                         name: "phase_tool".into(),
                         arguments: serde_json::json!({}),
                     }],
-                    ..Default::default()
-                })
+                    Usage {
+                        input_tokens: Some(2),
+                        output_tokens: Some(1),
+                    },
+                )
             })
         }
     }
@@ -4401,24 +4387,16 @@ mod tests {
         second_release: Arc<tokio::sync::Notify>,
     }
     impl Provider for BobControlProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("Bob control fixture requires tool path")) })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            history: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a [ToolSpec],
-            _: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            _: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let history = call.request().messages();
             Box::pin(async move {
                 self.seen.lock().unwrap().push(history.to_vec());
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -4431,21 +4409,17 @@ mod tests {
                     return Err(Error::Protocol("Bob control segment text changed"));
                 }
                 match call {
-                    0 => Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            usage: Usage {
-                                input_tokens: Some(3),
-                                output_tokens: Some(1),
-                            },
-                        },
-                        tool_calls: vec![ToolCall {
+                    0 => ModelReply::calls(
+                        vec![ToolCall {
                             id: "bob-factual-tool".into(),
                             name: "phase_tool".into(),
                             arguments: serde_json::json!({}),
                         }],
-                        ..Default::default()
-                    }),
+                        Usage {
+                            input_tokens: Some(3),
+                            output_tokens: Some(1),
+                        },
+                    ),
                     1 => {
                         if !history.iter().any(|message| {
                             message.role == Role::Tool
@@ -4457,21 +4431,17 @@ mod tests {
                         }
                         self.second_entered.notify_one();
                         self.second_release.notified().await;
-                        Ok(ModelReply {
-                            meta: CompletionMeta {
-                                finish_reason: "tool_calls".into(),
-                                usage: Usage {
-                                    input_tokens: Some(4),
-                                    output_tokens: Some(1),
-                                },
-                            },
-                            tool_calls: vec![ToolCall {
+                        ModelReply::calls(
+                            vec![ToolCall {
                                 id: "bob-superseded-tool".into(),
                                 name: "phase_tool".into(),
                                 arguments: serde_json::json!({}),
                             }],
-                            ..Default::default()
-                        })
+                            Usage {
+                                input_tokens: Some(4),
+                                output_tokens: Some(1),
+                            },
+                        )
                     }
                     _ => Err(Error::Protocol("unexpected extra Bob shared-control round")),
                 }
@@ -4484,24 +4454,16 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Provider for CarolControlProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("Carol control fixture requires tool path")) })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            history: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let history = call.request().messages();
             Box::pin(async move {
                 self.seen.lock().unwrap().push(history.to_vec());
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -4514,17 +4476,11 @@ mod tests {
                 {
                     return Err(Error::Protocol("unexpected Carol shared-control round"));
                 }
-                sink("carol final")?;
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "stop".into(),
-                        usage: Usage {
-                            input_tokens: Some(3),
-                            output_tokens: Some(2),
-                        },
-                    },
-                    ..Default::default()
-                })
+                out.text("carol final")?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                }))
             })
         }
     }
@@ -4534,12 +4490,12 @@ mod tests {
         wait: Option<Arc<tokio::sync::Notify>>,
     }
     impl Provider for EchoProvider {
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            messages: &'a [aw_agent_core::Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
+        ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
             Box::pin(async move {
                 assert!(messages.iter().any(|m| m.role == Role::User));
                 self.calls.fetch_add(1, Ordering::SeqCst);
@@ -4547,14 +4503,11 @@ mod tests {
                     notify.notify_one();
                     std::future::pending::<()>().await;
                 }
-                sink("exact Agent reply")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(3),
-                        output_tokens: Some(2),
-                    },
-                })
+                out.text("exact Agent reply")?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                }))
             })
         }
     }
@@ -7677,50 +7630,29 @@ mod tests {
         seen: Arc<Mutex<Vec<String>>>,
     }
     impl Provider for ModelObserverFixtureProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async {
-                Err(Error::Protocol(
-                    "fixture expected typed original tool provider",
-                ))
-            })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [aw_agent_core::Message],
-            _: &'a str,
-            specs: &'a [aw_agent_core::ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
-        ) -> aw_agent_core::provider::ModelFuture<'a> {
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
+        ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            let specs = call.request().tools();
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.seen.lock().unwrap().push(format!("{}", specs.len()));
                 if messages.last().is_some_and(|m| m.role == Role::Tool) {
-                    sink("observed and done")?;
-                    Ok(aw_agent_core::provider::ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            usage: Usage {
-                                input_tokens: Some(3),
-                                output_tokens: Some(2),
-                            },
-                        },
-                        ..Default::default()
-                    })
+                    out.text("observed and done")?;
+                    Ok(ModelReply::answer(Usage {
+                        input_tokens: Some(3),
+                        output_tokens: Some(2),
+                    }))
                 } else {
-                    Ok(aw_agent_core::provider::ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            ..Default::default()
-                        },
-                        tool_calls: vec![
+                    ModelReply::calls(
+                        vec![
                             aw_agent_core::ToolCall {
                                 id: "agent1".into(),
                                 name: "agent".into(),
@@ -7737,8 +7669,8 @@ mod tests {
                                 arguments: serde_json::json!({"op":"status","handle":"owned_proc"}),
                             },
                         ],
-                        provider_context: None,
-                    })
+                        Default::default(),
+                    )
                 }
             })
         }
@@ -8205,42 +8137,30 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Provider for DurableSteerProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("durable steer fixture requires tool path")) })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            history: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let history = call.request().messages();
             Box::pin(async move {
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
                 if call == 0 {
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            usage: Usage {
-                                input_tokens: Some(3),
-                                output_tokens: Some(2),
-                            },
-                        },
-                        tool_calls: vec![ToolCall {
+                    return ModelReply::calls(
+                        vec![ToolCall {
                             id: "read-1".into(),
                             name: "owner_only".into(),
                             arguments: serde_json::json!({}),
                         }],
-                        ..Default::default()
-                    });
+                        Usage {
+                            input_tokens: Some(3),
+                            output_tokens: Some(2),
+                        },
+                    );
                 }
                 let steering = history
                     .iter()
@@ -8250,17 +8170,11 @@ mod tests {
                 if steering.content != "replace" {
                     return Err(Error::Protocol("same-Turn steer text changed"));
                 }
-                sink(&steering.content)?;
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "stop".into(),
-                        usage: Usage {
-                            input_tokens: Some(4),
-                            output_tokens: Some(1),
-                        },
-                    },
-                    ..Default::default()
-                })
+                out.text(&steering.content)?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(4),
+                    output_tokens: Some(1),
+                }))
             })
         }
     }
@@ -8278,11 +8192,14 @@ mod tests {
         let identity = parent.agent.default_identity()?;
         let (_, parent_journal) = store.activate(actor, session, branch)?;
         parent_journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "delegate".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "delegate".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await?;
         let (root, allocation) = store.reserve_delegation_child(
             actor,

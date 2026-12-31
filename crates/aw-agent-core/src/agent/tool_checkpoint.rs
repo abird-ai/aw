@@ -167,7 +167,10 @@ impl Agent {
         let scope = self.journal_scope()?.ok_or_else(invalid)?;
         let request = selected
             .provider()
-            .round_retry_projection(&identity.model, messages, specs)
+            .retry_projection(
+                crate::RetryKind::ToolRound,
+                &crate::ModelRequest::new(&identity.model, messages, specs),
+            )
             .ok_or(Error::Unavailable(
                 "provider cannot project this Tool round",
             ))?;

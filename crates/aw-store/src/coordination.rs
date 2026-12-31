@@ -2186,14 +2186,14 @@ mod tests {
         let ta = thread::spawn(move || {
             let rt = runtime();
             ga.wait();
-            rt.block_on(ha.begin(sa))
+            rt.block_on(ha.begin(sa.into()))
         });
         let gb = gate.clone();
         let sb = start.clone();
         let tb = thread::spawn(move || {
             let rt = runtime();
             gb.wait();
-            rt.block_on(hb.begin(sb))
+            rt.block_on(hb.begin(sb.into()))
         });
         gate.wait();
         let results = [ta.join().unwrap(), tb.join().unwrap()];
@@ -2243,11 +2243,16 @@ mod tests {
         let (_, ha) = a.activate(&actor, &session.id, &branch.id).unwrap();
         let (_, hb) = b.activate(&actor, &session.id, &branch.id).unwrap();
         runtime()
-            .block_on(ha.begin(TurnStart {
-                turn_id: 1,
-                prompt: "settle once".into(),
-                identity: identity(&actor),
-            }))
+            .block_on(
+                ha.begin(
+                    TurnStart {
+                        turn_id: 1,
+                        prompt: "settle once".into(),
+                        identity: identity(&actor),
+                    }
+                    .into(),
+                ),
+            )
             .unwrap();
 
         let final_turn = turn(&actor, "settle once");
@@ -2257,14 +2262,14 @@ mod tests {
         let ta = thread::spawn(move || {
             let rt = runtime();
             ga.wait();
-            rt.block_on(ha.finish(fa))
+            rt.block_on(ha.finish(fa.into()))
         });
         let gb = gate.clone();
         let fb = final_turn.clone();
         let tb = thread::spawn(move || {
             let rt = runtime();
             gb.wait();
-            rt.block_on(hb.finish(fb))
+            rt.block_on(hb.finish(fb.into()))
         });
         gate.wait();
         let results = [ta.join().unwrap(), tb.join().unwrap()];
@@ -2905,23 +2910,24 @@ mod tests {
         let who = identity(&actor);
         runtime().block_on(async {
             handle
-                .begin(TurnStart {
-                    turn_id: 1,
-                    prompt: "phase35 live owner".into(),
-                    identity: who.clone(),
-                })
+                .begin(
+                    TurnStart {
+                        turn_id: 1,
+                        prompt: "phase35 live owner".into(),
+                        identity: who.clone(),
+                    }
+                    .into(),
+                )
                 .await
                 .unwrap();
             handle
-                .append(
+                .start_invocation(
                     1,
-                    JournalEntry::InvocationStarted {
-                        tool_declarations: None,
-                        ordinal: 1,
-                        identity: who,
-                    },
+                    aw_agent_core::InvocationStart::new(1, who, None).unwrap(),
                 )
                 .await
+                .unwrap()
+                .require_commit()
                 .unwrap();
         });
 
@@ -3175,23 +3181,33 @@ mod tests {
         let rt = runtime();
         journal.bind_web_receipt(accepted.run_id).unwrap();
         assert!(rt
-            .block_on(journal.begin(TurnStart {
-                turn_id: 1,
-                prompt: prompt.into(),
-                identity: selected.clone(),
-            }))
+            .block_on(
+                journal.begin(
+                    TurnStart {
+                        turn_id: 1,
+                        prompt: prompt.into(),
+                        identity: selected.clone(),
+                    }
+                    .into()
+                )
+            )
             .is_err());
         let begin = |identity| {
-            rt.block_on(owner.run_web_input(
-                &session.id,
-                &branch.id,
-                accepted.run_id,
-                journal.begin(TurnStart {
-                    turn_id: 1,
-                    prompt: prompt.into(),
-                    identity,
-                }),
-            ))
+            rt.block_on(
+                owner.run_web_input(
+                    &session.id,
+                    &branch.id,
+                    accepted.run_id,
+                    journal.begin(
+                        TurnStart {
+                            turn_id: 1,
+                            prompt: prompt.into(),
+                            identity,
+                        }
+                        .into(),
+                    ),
+                ),
+            )
         };
         let mut other = selected.clone();
         other.model = "other".into();
@@ -3203,7 +3219,8 @@ mod tests {
             .turn_id
             .is_none());
         begin(selected).unwrap();
-        rt.block_on(journal.finish(turn(&actor, prompt))).unwrap();
+        rt.block_on(journal.finish(turn(&actor, prompt).into()))
+            .unwrap();
         owner
             .actor_input_transition(&actor, &input, State::Dispatching, State::Settled)
             .unwrap();
@@ -3394,23 +3411,24 @@ mod tests {
                 let who = identity(&actor);
                 runtime().block_on(async {
                     handle
-                        .begin(TurnStart {
-                            turn_id: 1,
-                            prompt: "phase35 direct crash boundary".into(),
-                            identity: who.clone(),
-                        })
+                        .begin(
+                            TurnStart {
+                                turn_id: 1,
+                                prompt: "phase35 direct crash boundary".into(),
+                                identity: who.clone(),
+                            }
+                            .into(),
+                        )
                         .await
                         .unwrap();
                     handle
-                        .append(
+                        .start_invocation(
                             1,
-                            JournalEntry::InvocationStarted {
-                                tool_declarations: None,
-                                ordinal: 1,
-                                identity: who,
-                            },
+                            aw_agent_core::InvocationStart::new(1, who, None).unwrap(),
                         )
                         .await
+                        .unwrap()
+                        .require_commit()
                         .unwrap();
                 });
                 publish_ready(&ready, b"phase35_direct_provider_started").unwrap();
@@ -3425,23 +3443,24 @@ mod tests {
                 let who = identity(&actor);
                 runtime().block_on(async {
                     handle
-                        .begin(TurnStart {
-                            turn_id: 1,
-                            prompt: "provider crash boundary".into(),
-                            identity: who.clone(),
-                        })
+                        .begin(
+                            TurnStart {
+                                turn_id: 1,
+                                prompt: "provider crash boundary".into(),
+                                identity: who.clone(),
+                            }
+                            .into(),
+                        )
                         .await
                         .unwrap();
                     handle
-                        .append(
+                        .start_invocation(
                             1,
-                            JournalEntry::InvocationStarted {
-                                tool_declarations: None,
-                                ordinal: 1,
-                                identity: who,
-                            },
+                            aw_agent_core::InvocationStart::new(1, who, None).unwrap(),
                         )
                         .await
+                        .unwrap()
+                        .require_commit()
                         .unwrap();
                 });
                 if let Ok(effect) = std::env::var("AW_PHASE34_EXTERNAL_EFFECT") {
@@ -3459,23 +3478,24 @@ mod tests {
                 let who = identity(&actor);
                 runtime().block_on(async {
                     handle
-                        .begin(TurnStart {
-                            turn_id: 1,
-                            prompt: "result commit boundary".into(),
-                            identity: who.clone(),
-                        })
+                        .begin(
+                            TurnStart {
+                                turn_id: 1,
+                                prompt: "result commit boundary".into(),
+                                identity: who.clone(),
+                            }
+                            .into(),
+                        )
                         .await
                         .unwrap();
                     handle
-                        .append(
+                        .start_invocation(
                             1,
-                            JournalEntry::InvocationStarted {
-                                tool_declarations: None,
-                                ordinal: 1,
-                                identity: who.clone(),
-                            },
+                            aw_agent_core::InvocationStart::new(1, who.clone(), None).unwrap(),
                         )
                         .await
+                        .unwrap()
+                        .require_commit()
                         .unwrap();
                     // A durable response in both the ORIGINAL immutable
                     // InvocationFinished and its final Turn projection is
@@ -3503,7 +3523,7 @@ mod tests {
                         .unwrap();
                     let mut finished = turn(&actor, "result commit boundary");
                     finished.invocations.push(received);
-                    handle.finish(finished).await.unwrap();
+                    handle.finish(finished.into()).await.unwrap();
                 });
                 panic!("result-commit crash hook unexpectedly returned");
             }

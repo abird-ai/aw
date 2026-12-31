@@ -158,21 +158,24 @@ async fn turn_timeline_retry_shares_operation_not_admission_or_branch() {
     let (_, first) = store.activate(&actor, &s.id, &main.id).unwrap();
     start_turn(&first, &actor, 1).await;
     first
-        .finish(Turn {
-            id: 1,
-            prompt: "seed".into(),
-            answer: String::new(),
-            model: "fixture".into(),
-            profile: "fixture".into(),
-            outcome: Outcome::Failed,
-            meta: None,
-            error: Some("fixture stopped before provider dispatch".into()),
-            actor: Some(actor.clone()),
-            tool_records: vec![],
-            invocations: vec![],
-            context_messages: vec![],
-            needs_reconciliation: false,
-        })
+        .finish(
+            Turn {
+                id: 1,
+                prompt: "seed".into(),
+                answer: String::new(),
+                model: "fixture".into(),
+                profile: "fixture".into(),
+                outcome: Outcome::Failed,
+                meta: None,
+                error: Some("fixture stopped before provider dispatch".into()),
+                actor: Some(actor.clone()),
+                tool_records: vec![],
+                invocations: vec![],
+                context_messages: vec![],
+                needs_reconciliation: false,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let op: String = store

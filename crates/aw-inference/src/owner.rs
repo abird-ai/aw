@@ -8,9 +8,9 @@ use crate::{
     Error, Result,
 };
 use aw_agent_core::{
-    AccountDescriptor, AccountOwner, BillingOwner, CancellationToken, CompletionFuture,
-    CredentialCustody, DelegatedBinding, DeltaSink, InvocationContext, Message, ModelFuture,
-    ModelReply, PrincipalId, Provider, ToolSpec,
+    AccountDescriptor, AccountOwner, BillingOwner, CancellationToken, CredentialCustody,
+    DelegatedBinding, InvocationContext, ModelCall, ModelFuture, ModelIntent, ModelOutput,
+    ModelReply, PrincipalId, Provider, RequestSupport,
 };
 use std::{
     sync::{Arc, Mutex},
@@ -93,31 +93,21 @@ impl Provider for Bridge {
             executor_id: self.binding.executor_id.clone(),
         })
     }
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async {
-            Err(Error::Denied(
-                "device inference needs an explicit journaled actor/session invocation",
-            ))
-        })
-    }
-    fn invoke<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
-            self.validate_identity(context, model)?;
+            let context = call.context().ok_or(Error::Denied(
+                "device inference needs an explicit journaled actor/session invocation",
+            ))?;
+            let input = call.request();
+            self.validate_identity(context, input.model())?;
+            if !input.options().is_empty() {
+                return Err(Error::Unavailable(
+                    "device inference cannot dispatch these Turn options",
+                ));
+            }
             let online = self
                 .online
                 .lock()
@@ -131,13 +121,18 @@ impl Provider for Bridge {
                 id: Request::identity(context)?,
                 epoch: online.epoch,
                 context: context.clone(),
-                messages: messages.iter().map(WireMessage::from_message).collect(),
-                tools: tools.iter().map(WireTool::from).collect(),
+                messages: input
+                    .messages()
+                    .iter()
+                    .map(WireMessage::from_message)
+                    .collect(),
+                tools: input.tools().iter().map(WireTool::from).collect(),
             };
             request.validate()?;
             let id = request.id.clone();
             let specs = request.tools.clone();
             let (result, mut incoming) = mpsc::channel(64);
+            call.revalidate()?;
             online
                 .jobs
                 .try_send(Job { request, result })
@@ -167,7 +162,7 @@ impl Provider for Bridge {
                                 "device visible response exceeded transport limit",
                             ));
                         }
-                        sink(&text)?;
+                        out.text(&text)?;
                     }
                     Event::Finished {
                         meta,
@@ -178,11 +173,7 @@ impl Provider for Bridge {
                         if let Some(token) = &continuation {
                             protocol::unhex(token)?;
                         }
-                        let reply = ModelReply {
-                            meta,
-                            tool_calls,
-                            provider_context: continuation,
-                        };
+                        let reply = ModelReply::from_parts(meta, tool_calls, continuation)?;
                         protocol::validate_reply(&reply, &specs)?;
                         return Ok(reply);
                     }
@@ -318,6 +309,8 @@ impl DeviceListener {
 mod tests {
     use super::*;
     use crate::test_support::*;
+    use aw_agent_core::{Message, Role, TurnOptions};
+
     #[tokio::test]
     async fn offline_is_not_fallback() {
         let g = grant();
@@ -326,25 +319,23 @@ mod tests {
             online: Mutex::new(None),
         };
         let r = request(&g);
-        let result = b
-            .invoke(
-                &r.context,
-                &[Message::text(1, aw_agent_core::Role::User, "one")],
-                &g.binding.model,
-                &[],
-                &mut |_| Ok(()),
-            )
-            .await;
-        assert!(result.is_err());
+        let messages = [Message::text(1, Role::User, "one")];
+        let options = TurnOptions::default();
+        let call = ModelCall::bound(&r.context, &messages, &[], &options);
+        let result = b.invoke(call, &mut ModelOutput::new(&mut |_| Ok(()))).await;
+        assert!(matches!(result, Err(Error::Transport(_))));
     }
     #[tokio::test]
-    async fn no_unscoped_legacy_call() {
+    async fn direct_call_is_denied_before_device_lookup() {
         let g = grant();
         let b = Bridge {
             binding: g.binding.clone(),
             online: Mutex::new(None),
         };
-        assert!(b.stream(&[], "m", &mut |_| Ok(())).await.is_err());
+        let messages = [Message::text(1, Role::User, "one")];
+        let call = ModelCall::direct(&g.binding.model, &messages, &[]);
+        let result = b.invoke(call, &mut ModelOutput::new(&mut |_| Ok(()))).await;
+        assert!(matches!(result, Err(Error::Denied(_))));
     }
     #[test]
     fn descriptor_is_personal_not_owner_account() {

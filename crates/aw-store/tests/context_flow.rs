@@ -17,23 +17,16 @@ struct Echo {
     seen: Arc<Mutex<Vec<Vec<Message>>>>,
 }
 impl Provider for Echo {
-    fn stream<'a>(
-        &'a self,
-        m: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.seen.lock().unwrap().push(m.to_vec());
-            sink("fixture: preserved source-qualified finding")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Usage {
-                    input_tokens: Some(7),
-                    output_tokens: Some(3),
-                },
-            })
+            self.seen.lock().unwrap().push(messages.to_vec());
+            out.text("fixture: preserved source-qualified finding")?;
+            Ok(ModelReply::answer(Usage {
+                input_tokens: Some(7),
+                output_tokens: Some(3),
+            }))
         })
     }
 }
@@ -1013,20 +1006,36 @@ async fn context_program_admission_rejects_invalid_or_changed_pending_selection(
     let second = store
         .context_manual(owner.actor(), &plan.id, "program-b", "Observation B.", None)
         .unwrap();
+    let (initial, journal) = store
+        .activate(owner.actor(), &target.id, &branch.id)
+        .unwrap();
+    let identity = owner.default_identity().unwrap();
+    let read = ContextRead::Segment(&identity, None);
+    let empty = journal.prepare_context(read).await.unwrap();
+    assert!(empty.blocks.is_empty() && empty.capture.is_some());
     store
         .context_apply(
             owner.actor(),
             apply(&first, &branch, ApplyMode::NextPrompt, "program-first"),
         )
         .unwrap();
-    let (initial, journal) = store
-        .activate(owner.actor(), &target.id, &branch.id)
-        .unwrap();
-    let identity = owner.default_identity().unwrap();
-    let prepared = journal
-        .prepare_context_for_segment(&identity, None)
-        .await
-        .unwrap();
+    let stale = TurnAdmission::from(TurnStart {
+        turn_id: initial.session.next_turn,
+        prompt: "stale empty capture".into(),
+        identity: identity.clone(),
+    })
+    .with_context(empty.capture, None)
+    .unwrap();
+    assert!(matches!(
+        journal.begin(stale).await,
+        Err(Error::Conflict(_))
+    ));
+    let prepared = journal.prepare_context(read).await.unwrap();
+    assert_eq!(prepared.blocks.len(), 1);
+    assert_eq!(
+        journal.prepare_context(read).await.unwrap().capture,
+        prepared.capture
+    );
     let original = store
         .context_pending(owner.actor(), &target.id, &branch.id)
         .unwrap();
@@ -1048,19 +1057,17 @@ async fn context_program_admission_rejects_invalid_or_changed_pending_selection(
             ContextProjection::new(vec!["cp_unknown".into()]).unwrap(),
         ),
     ] {
-        assert!(journal
-            .begin_with_context_projection(
-                TurnStart {
-                    turn_id: initial.session.next_turn,
-                    prompt: "invalid selection".into(),
-                    identity: identity.clone()
-                },
-                None,
-                capture,
-                Some(projection),
-            )
-            .await
-            .is_err());
+        let input = TurnAdmission::from(TurnStart {
+            turn_id: initial.session.next_turn,
+            prompt: "invalid selection".into(),
+            identity: identity.clone(),
+        })
+        .with_context(capture, Some(projection));
+        if capture.is_none() {
+            assert!(matches!(input, Err(Error::Denied(_))));
+        } else {
+            assert!(journal.begin(input.unwrap()).await.is_err());
+        }
         let current = store
             .read_branch_view(owner.actor(), &target.id, &branch.id)
             .unwrap();
@@ -1406,7 +1413,7 @@ async fn context_subset_disposal_is_atomic_and_preserves_selected_evidence() {
             let (initial, journal) = store.activate(&actor, &target.id, &branch.id).unwrap();
             let identity = owner.default_identity().unwrap();
             let prepared = journal
-                .prepare_context_for_segment(&identity, None)
+                .prepare_context(ContextRead::Segment(&identity, None))
                 .await
                 .unwrap();
             let mut projection =
@@ -1418,15 +1425,14 @@ async fn context_subset_disposal_is_atomic_and_preserves_selected_evidence() {
                     .unwrap();
                 assert!(matches!(
                     journal
-                        .begin_with_context_projection(
-                            TurnStart {
+                        .begin(
+                            TurnAdmission::from(TurnStart {
                                 turn_id: initial.session.next_turn,
                                 prompt: "select subset".into(),
                                 identity: identity.clone()
-                            },
-                            None,
-                            prepared.capture,
-                            Some(invalid),
+                            })
+                            .with_context(prepared.capture, Some(invalid))
+                            .unwrap()
                         )
                         .await,
                     Err(Error::Limit(_))
@@ -1444,15 +1450,14 @@ async fn context_subset_disposal_is_atomic_and_preserves_selected_evidence() {
                     .unwrap();
             }
             let failed_admission = journal
-                .begin_with_context_projection(
-                    TurnStart {
+                .begin(
+                    TurnAdmission::from(TurnStart {
                         turn_id: initial.session.next_turn,
                         prompt: "select subset".into(),
                         identity,
-                    },
-                    None,
-                    prepared.capture,
-                    Some(projection),
+                    })
+                    .with_context(prepared.capture, Some(projection))
+                    .unwrap(),
                 )
                 .await;
             assert!(
@@ -2452,14 +2457,9 @@ struct RevokeDuringOutput {
     reader: PrincipalId,
 }
 impl Provider for RevokeDuringOutput {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
-            sink("restricted derived text must remain buffered")?;
+            out.text("restricted derived text must remain buffered")?;
             self.store.context_grant_read(
                 &self.owner,
                 &self.source,
@@ -2467,10 +2467,7 @@ impl Provider for RevokeDuringOutput {
                 false,
                 vec![],
             )?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Usage::default(),
-            })
+            Ok(ModelReply::answer(Usage::default()))
         })
     }
 }

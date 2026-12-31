@@ -9,7 +9,8 @@ use crate::{
 };
 use aw_agent_core::{
     provider::{missing_tool_continuation, ToolInputLimit},
-    CancellationToken, Message, ModelReply, Provider,
+    CancellationToken, Message, ModelCall, ModelIntent, ModelOutput, ModelReply, ModelRequest,
+    Provider,
 };
 use std::{
     collections::BTreeMap,
@@ -244,6 +245,46 @@ impl DeviceWorker {
         }
         Ok(messages)
     }
+    // A revoked grant closes the link. A capability refusal rejects only this
+    // request, before reservation. Recheck consent after each provider callback.
+    fn preflight(&self, input: &ModelRequest<'_>) -> Result<Option<Failure>> {
+        let intent = ModelIntent::new(input.model(), input.options());
+        let support = self.provider.preflight(intent);
+        self.recheck()?;
+        let support = match support {
+            Ok(support) => support,
+            Err(error) => return Ok(Some(preflight_failure(&error))),
+        };
+        let messages = input.messages();
+        let tools = input.tools();
+        if ToolInputLimit::NoTools.accepts(messages, tools) {
+            return Ok(None);
+        }
+        if (!tools.is_empty() && !support.supports_tools())
+            || !support.tool_limit().accepts(messages, tools)
+        {
+            return Ok(Some(Failure::Denied));
+        }
+        let recorded;
+        let facts = if let Some(facts) = support.facts() {
+            Some(facts)
+        } else {
+            recorded = self.provider.recorded_inference(input.model());
+            self.recheck()?;
+            match &recorded {
+                Ok(facts) => facts.as_ref(),
+                Err(error) => return Ok(Some(preflight_failure(error))),
+            }
+        };
+        if facts.is_some_and(|f| {
+            f.supports_tools == Some(false)
+                || (f.requires_tool_continuation == Some(true)
+                    && missing_tool_continuation(messages, tools))
+        }) {
+            return Ok(Some(Failure::Denied));
+        }
+        Ok(None)
+    }
     async fn fail<W: AsyncWrite + Unpin>(
         tx: &mut protocol::Sender<W>,
         id: &str,
@@ -259,7 +300,7 @@ impl DeviceWorker {
     }
     async fn flush<W: AsyncWrite + Unpin>(
         &self,
-        buffer: &Arc<Mutex<TextBuffer>>,
+        buffer: &Mutex<TextBuffer>,
         tx: &mut protocol::Sender<W>,
         id: &str,
         sequence: &mut u64,
@@ -301,34 +342,11 @@ impl DeviceWorker {
             Err(error) => return Self::fail(tx, &request.id, sequence, classify(&error)).await,
         };
         let tools: Vec<_> = request.tools.iter().map(|t| t.spec()).collect();
+        let call = ModelCall::direct(&self.grant.binding.model, &messages, &tools);
         // Let begin classify existing IDs without consulting new model facts.
-        if !ToolInputLimit::NoTools.accepts(&messages, &tools)
-            && self.receipts.lookup(&request.id).is_none()
-        {
-            // Recheck local consent after each provider callback, even on refusal.
-            if !tools.is_empty() {
-                let supported = self.provider.supports_tools();
-                self.recheck()?;
-                if !supported {
-                    return Self::fail(tx, &request.id, sequence, Failure::Denied).await;
-                }
-            }
-            let facts = self.provider.recorded_inference(&self.grant.binding.model);
-            self.recheck()?;
-            match facts {
-                Ok(Some(f))
-                    if f.supports_tools == Some(false)
-                        || (f.requires_tool_continuation == Some(true)
-                            && missing_tool_continuation(&messages, &tools)) =>
-                {
-                    return Self::fail(tx, &request.id, sequence, Failure::Denied).await;
-                }
-                Ok(_) => {}
-                // A metadata conflict is not evidence of a prior invocation.
-                Err(Error::Conflict(_)) => {
-                    return Self::fail(tx, &request.id, sequence, Failure::Provider).await
-                }
-                Err(error) => return Self::fail(tx, &request.id, sequence, classify(&error)).await,
+        if self.receipts.lookup(&request.id).is_none() {
+            if let Some(code) = self.preflight(call.request())? {
+                return Self::fail(tx, &request.id, sequence, code).await;
             }
         }
         if let Err(error) = self.receipts.begin(request, &self.grant, grant::now()?) {
@@ -337,29 +355,28 @@ impl DeviceWorker {
             }
             return Self::fail(tx, &request.id, sequence, classify(&error)).await;
         }
-        let buffer = Arc::new(Mutex::new(TextBuffer::default()));
-        let notify = Arc::new(Notify::new());
-        let view = buffer.clone();
-        let signal = notify.clone();
+        let buffer = Mutex::new(TextBuffer::default());
+        let notify = Notify::new();
         let max_output = self.grant.max_output_bytes;
-        let mut sink = move |text: &str| -> Result<()> {
+        let mut over_limit = false;
+        let mut sink = |text: &str| -> Result<()> {
             if text.is_empty() {
                 return Ok(());
             }
-            let mut state = view
+            let mut state = buffer
                 .lock()
                 .map_err(|_| Error::Transport("device text buffer unavailable"))?;
             if state.full.len().saturating_add(text.len()) > max_output {
+                over_limit = true;
                 return Err(Error::Limit("local response budget exhausted"));
             }
             state.full.push_str(text);
             state.pending.push_str(text);
-            signal.notify_one();
+            notify.notify_one();
             Ok(())
         };
-        let provider = self.provider.clone();
-        let mut inference =
-            provider.stream_tools(&messages, &self.grant.binding.model, &tools, &mut sink);
+        let mut out = ModelOutput::new(&mut sink);
+        let mut inference = self.provider.invoke(call, &mut out);
         let deadline = tokio::time::Instant::now()
             + Duration::from_secs(self.grant.remaining_seconds(grant::now()?));
         let result: Result<ModelReply> = loop {
@@ -381,19 +398,30 @@ impl DeviceWorker {
             }
         };
         drop(inference); // cooperative provider cancellation before settling local receipt
-        drop(sink);
-        let text = buffer
-            .lock()
-            .map_err(|_| Error::Transport("device text buffer unavailable"))?
-            .full
-            .clone();
+        let output = out.check();
+        let receipt_meta = result.as_ref().ok().map(ModelReply::meta);
+        // The writer masks callback errors. Preserve the local failure category
+        // without replacing cancellation or a broken connection with a limit.
+        let result = match result {
+            Ok(_) | Err(Error::Protocol(_)) if over_limit => {
+                Err(Error::Limit("local response budget exhausted"))
+            }
+            other => other,
+        };
+        let text = std::mem::take(
+            &mut buffer
+                .lock()
+                .map_err(|_| Error::Transport("device text buffer unavailable"))?
+                .full,
+        );
         let result = result.and_then(|reply| {
             self.recheck()?;
+            output?;
             protocol::validate_reply(&reply, &request.tools)?;
-            let bytes = text.len().saturating_add(if reply.tool_calls.is_empty() {
+            let bytes = text.len().saturating_add(if reply.tool_calls().is_empty() {
                 0
             } else {
-                serde_json::to_vec(&reply.tool_calls)
+                serde_json::to_vec(reply.tool_calls())
                     .map_err(|_| Error::Protocol("invalid tool response"))?
                     .len()
             });
@@ -402,39 +430,40 @@ impl DeviceWorker {
                     "text and completed tool proposals exceed local output budget",
                 ));
             }
-            Ok((reply, bytes))
+            let (meta, tool_calls, provider_context) = reply.into_parts();
+            // Private reasoning/continuation remains in this process. Only
+            // a random, turn/block-bound lookup handle crosses to the owner.
+            let continuation = if let Some(value) = provider_context {
+                if self.continuations.len() >= 32 {
+                    return Err(Error::Limit("private continuation cache full"));
+                }
+                let token = protocol::random_id()?;
+                let scope = request
+                    .context
+                    .scope
+                    .as_ref()
+                    .ok_or(Error::Denied("scope lost"))?;
+                self.continuations.insert(
+                    token.clone(),
+                    Continuation {
+                        family: (scope.session_id.clone(), request.context.turn_id),
+                        public_digest: protocol::digest(&(&text, &tool_calls))?,
+                        private_value: value,
+                    },
+                );
+                Some(token)
+            } else {
+                None
+            };
+            Ok((meta, tool_calls, continuation, bytes))
         });
         match result {
-            Ok((reply, bytes)) => {
-                // Private reasoning/continuation remains in this process. Only
-                // a random, turn/block-bound lookup handle crosses to the owner.
-                let continuation = if let Some(value) = &reply.provider_context {
-                    if self.continuations.len() >= 32 {
-                        return Err(Error::Limit("private continuation cache full"));
-                    }
-                    let token = protocol::random_id()?;
-                    let scope = request
-                        .context
-                        .scope
-                        .as_ref()
-                        .ok_or(Error::Denied("scope lost"))?;
-                    self.continuations.insert(
-                        token.clone(),
-                        Continuation {
-                            family: (scope.session_id.clone(), request.context.turn_id),
-                            public_digest: protocol::digest(&(&text, &reply.tool_calls))?,
-                            private_value: value.clone(),
-                        },
-                    );
-                    Some(token)
-                } else {
-                    None
-                };
+            Ok((meta, tool_calls, continuation, bytes)) => {
                 self.receipts.finish(
                     &request.id,
                     State::Finished,
                     bytes,
-                    Some(reply.meta.clone()),
+                    receipt_meta,
                     grant::now()?,
                 )?;
                 self.flush(&buffer, tx, &request.id, &mut sequence).await?;
@@ -442,8 +471,8 @@ impl DeviceWorker {
                 tx.send(&Event::Finished {
                     id: request.id.clone(),
                     sequence,
-                    meta: reply.meta,
-                    tool_calls: reply.tool_calls,
+                    meta,
+                    tool_calls,
                     continuation,
                 })
                 .await
@@ -457,8 +486,13 @@ impl DeviceWorker {
                 } else {
                     State::Failed
                 };
-                self.receipts
-                    .finish(&request.id, state, text.len(), None, grant::now()?)?;
+                self.receipts.finish(
+                    &request.id,
+                    state,
+                    text.len(),
+                    receipt_meta,
+                    grant::now()?,
+                )?;
                 // A partially sent frame, lost connection, cancellation or
                 // revoked grant must close the stream; do not reuse it for errors.
                 if matches!(
@@ -475,6 +509,14 @@ impl DeviceWorker {
                 Self::fail(tx, &request.id, sequence, classify(&error)).await
             }
         }
+    }
+}
+fn preflight_failure(error: &Error) -> Failure {
+    match error {
+        // A metadata conflict is not evidence of a prior invocation.
+        Error::Conflict(_) => Failure::Provider,
+        Error::Unavailable(_) => Failure::Denied,
+        _ => classify(error),
     }
 }
 fn classify(error: &Error) -> Failure {

@@ -1,8 +1,8 @@
 #![cfg(unix)]
 use aw_agent_core::{
-    Agent, AgentOptions, AsyncView, CancellationToken, CompletionFuture, CompletionMeta, DeltaSink,
-    Error, ExtensionRegistry, Message, ModelFuture, ModelReply, Provider, Result, Role, ToolCall,
-    ToolEffect, ToolSource, ToolSpec, ToolStatus, ViewFailure,
+    Agent, AgentOptions, AsyncView, CancellationToken, Error, ExtensionRegistry, ModelCall,
+    ModelFuture, ModelIntent, ModelOutput, ModelReply, Provider, RequestSupport, Result, Role,
+    ToolCall, ToolEffect, ToolSource, ToolStatus, ViewFailure,
 };
 use aw_agent_kernel::capability::SourceKind;
 use aw_control::process_extension::{Body, DefinitionRef, Role as Member, Token};
@@ -16,54 +16,39 @@ use tokio::time::Instant;
 const NAME: &str = "ext__scribe__count";
 struct Propose;
 impl Provider for Propose {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        panic!("unexpected text-only call")
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let tools = call.request().tools();
         Box::pin(async move {
-            let mut reply = ModelReply::default();
             if messages.last().unwrap().content == "quiet" {
                 assert!(tools.is_empty());
-                sink("quiet")?;
-                reply.meta.finish_reason = "stop".into();
-                return Ok(reply);
+                out.text("quiet")?;
+                return Ok(ModelReply::answer(Default::default()));
             }
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0].name, NAME);
             if messages.last().unwrap().role == Role::Tool {
-                sink("done")?;
-                reply.meta.finish_reason = "stop".into();
+                out.text("done")?;
+                Ok(ModelReply::answer(Default::default()))
             } else {
-                reply.meta = CompletionMeta {
-                    finish_reason: "tool_calls".into(),
-                    ..Default::default()
-                };
                 let prompt = &messages.last().unwrap().content;
-                reply.tool_calls.push(ToolCall {
-                    id: prompt.clone(),
-                    name: NAME.into(),
-                    arguments: if prompt == "malformed" {
-                        json!({"text":7})
-                    } else {
-                        json!({"text":"Aλ"})
-                    },
-                });
+                ModelReply::calls(
+                    vec![ToolCall {
+                        id: prompt.clone(),
+                        name: NAME.into(),
+                        arguments: if prompt == "malformed" {
+                            json!({"text":7})
+                        } else {
+                            json!({"text":"Aλ"})
+                        },
+                    }],
+                    Default::default(),
+                )
             }
-            Ok(reply)
         })
     }
 }

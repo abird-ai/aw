@@ -15,69 +15,29 @@ struct Script {
     requests: Arc<Mutex<Vec<Vec<Message>>>>,
 }
 impl Provider for Script {
-    fn validate_model_request(&self, _: &str, options: &TurnOptions) -> Result<Option<ModelFacts>> {
-        Ok(options
-            .generation::<ScriptOptions>()?
-            .map(|&(_, required)| ModelFacts {
-                requires_tool_continuation: required.then_some(true),
-                ..Default::default()
-            }))
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        let Some(&(limit, required)) = intent.options().generation::<ScriptOptions>()? else {
+            return intent.text(true);
+        };
+        let facts = ModelFacts {
+            requires_tool_continuation: required.then_some(true),
+            ..Default::default()
+        };
+        Ok(RequestSupport::text(true).with_facts(facts, limit))
     }
-    fn request_tool_limit(&self, options: &TurnOptions, _: &ModelFacts) -> ToolInputLimit {
-        options.generation::<ScriptOptions>().unwrap().unwrap().0
-    }
-    fn invoke_with_options<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-        _: &'a TurnOptions,
-    ) -> ModelFuture<'a> {
-        self.invoke(context, messages, model, tools, sink)
-    }
-    fn supports_tools(&self) -> bool {
-        true
-    }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("wrong adapter path")) })
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        m: &'a [Message],
-        _: &'a str,
-        _: &'a [ToolSpec],
-        s: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
         Box::pin(async move {
-            self.requests.lock().unwrap().push(m.to_vec());
-            if m.last().is_some_and(|m| m.role == Role::Tool) {
-                s("done")?;
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "stop".into(),
-                        usage: Usage {
-                            input_tokens: Some(3),
-                            output_tokens: Some(2),
-                        },
-                    },
-                    ..Default::default()
-                })
+            self.requests.lock().unwrap().push(messages.to_vec());
+            if messages.last().is_some_and(|m| m.role == Role::Tool) {
+                out.text("done")?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                }))
             } else {
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "tool_calls".into(),
-                        ..Default::default()
-                    },
-                    tool_calls: self.calls.clone(),
-                    provider_context: None,
-                })
+                ModelReply::calls(self.calls.clone(), Default::default())
             }
         })
     }
@@ -205,8 +165,9 @@ async fn denied_proposal_cannot_introduce_forbidden_tool_history() -> Result<()>
         let mut agent = Agent::builder(Arc::new(provider), AgentOptions::new("p", "m")).build()?;
         let options = TurnOptions::default().with_generation((limit, required));
         let turn = agent
-            .prompt_with_options("hello", &options, pending(), |_| Ok(()))
-            .await?;
+            .generate(options.generate("hello"), pending(), |_| {})
+            .await?
+            .into_turn();
         assert_eq!(requests.lock().unwrap().len(), rounds);
         assert_eq!(turn.invocations.len(), rounds);
         assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);

@@ -1194,7 +1194,7 @@ fn exhausted_error(scope: ChatScope) -> Error {
 mod tests {
     use super::*;
     use crate::harness_binding::tests::{create, turn_start};
-    use aw_agent_core::{JournalEntry, TurnJournal};
+    use aw_agent_core::{InvocationStart, TurnJournal};
     use ChatBudgetView::{Balance, Blocked};
 
     fn rule(scope: ChatScope, limit: ChatLimit) -> ChatBudget {
@@ -1208,12 +1208,8 @@ mod tests {
         }
     }
 
-    fn intent(actor: &PrincipalId) -> JournalEntry {
-        JournalEntry::InvocationStarted {
-            ordinal: 1,
-            identity: turn_start(actor).identity,
-            tool_declarations: None,
-        }
+    fn intent(actor: &PrincipalId) -> InvocationStart {
+        InvocationStart::new(1, turn_start(actor).identity, None).unwrap()
     }
 
     #[tokio::test]
@@ -1246,7 +1242,7 @@ mod tests {
             usd_micros: None,
         };
         let owner = store.install_bounded_chat_budgets(&rules, maximum)?;
-        handle.begin(turn_start(&actor)).await?;
+        handle.begin(turn_start(&actor).into()).await?;
         let pending = handle.chat_budget_status()?;
         let [session, agent, block] = pending.as_slice() else {
             panic!("unexpected private status: {pending:?}");
@@ -1274,7 +1270,10 @@ mod tests {
                 "kind": "blocked", "reason": "Store chat attempt budget exhausted", "renews_at": null
             })
         );
-        handle.append(1, intent(&actor)).await?;
+        handle
+            .start_invocation(1, intent(&actor))
+            .await?
+            .require_commit()?;
         rules[2].limit = ChatLimit::Tokens(19);
         rules[3].limit = ChatLimit::Attempts(5);
         owner.update_limits(&owner.rules()?, &rules)?;
@@ -1322,7 +1321,7 @@ mod tests {
             rule(ChatScope::Agent, ChatLimit::Attempts(3)),
         ];
         let owner = store.install_bounded_chat_budgets(&rules, ChatSpend::default())?;
-        main.begin(turn_start(&actor)).await?;
+        main.begin(turn_start(&actor).into()).await?;
         let block = Blocked {
             reason: "Session chat attempt budget exhausted",
             renews_at: None,
@@ -1340,7 +1339,9 @@ mod tests {
             block,
         ];
         assert_eq!(other.chat_budget_status()?, visible);
-        main.append(1, intent(&actor)).await?;
+        main.start_invocation(1, intent(&actor))
+            .await?
+            .require_commit()?;
         assert_eq!(other.chat_budget_status()?, visible);
         assert_eq!(owner.status(&other)?.balances[0].spent, 1);
         let reader = PrincipalId::new("reader")?;
@@ -1366,9 +1367,12 @@ mod tests {
             },
         )?;
         assert_eq!(original.chat_budget_status()?.len(), 1);
-        linked.begin(turn_start(&alias)).await?;
+        linked.begin(turn_start(&alias).into()).await?;
         assert!(original.chat_budget_status()?.is_empty());
-        linked.append(1, intent(&alias)).await?;
+        linked
+            .start_invocation(1, intent(&alias))
+            .await?
+            .require_commit()?;
         assert!(original.chat_budget_status()?.is_empty());
         assert_eq!(owner.status(&original)?.balances[0].held, 30);
         Ok(())

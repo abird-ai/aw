@@ -1,8 +1,6 @@
 //! Local HP-7 qualification: the fixture admits ordinary Inputs, not experiment Jobs.
 use super::*;
-use aw_agent_core::{
-    provider::InvocationContext, ComponentVersion, ExtensionRegistry, ModelFuture, Role, ToolSpec,
-};
+use aw_agent_core::{ComponentVersion, ExtensionRegistry, Role};
 use aw_control::{inference::InferenceTargetRef, ComponentRef, ComponentRole};
 use aw_host::harness::evaluation::{
     paired::{provisional_report, trial_send_key, RecordedTrial},
@@ -41,26 +39,22 @@ struct Offline {
     entries: AtomicUsize,
 }
 impl Provider for Offline {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(
+        &self,
+        intent: aw_agent_core::ModelIntent<'_>,
+    ) -> aw_agent_core::Result<aw_agent_core::RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { panic!("bypassed identity-aware invocation") })
-    }
+
     fn invoke<'a>(
         &'a self,
-        ctx: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+        call: aw_agent_core::ModelCall<'a>,
+        out: &'a mut aw_agent_core::ModelOutput<'_>,
+    ) -> aw_agent_core::ModelFuture<'a> {
+        let messages = call.request().messages();
+        let model = call.request().model();
         Box::pin(async move {
+            let ctx = call.context().expect("bypassed identity-aware invocation");
             self.entries.fetch_add(1, Ordering::Relaxed);
             let who = &ctx.identity;
             assert_eq!(model, self.expected.model);
@@ -80,15 +74,15 @@ impl Provider for Offline {
                     .iter()
                     .any(|m| m.role == Role::System && m.content.contains(VARIANT))
             {
-                sink("receipt: ")?;
+                out.text("receipt: ")?;
             }
-            let mut reply = native::CounterProvider
-                .stream_tools(messages, model, tools, sink)
-                .await?;
-            if last.role == Role::Tool {
-                reply.meta.usage.output_tokens = None;
+            let reply = native::CounterProvider.invoke(call, out).await?;
+            if last.role != Role::Tool {
+                return Ok(reply);
             }
-            Ok(reply)
+            let (mut meta, calls, context) = reply.into_parts();
+            meta.usage.output_tokens = None;
+            aw_agent_core::ModelReply::from_parts(meta, calls, context)
         })
     }
 }

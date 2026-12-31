@@ -17,23 +17,16 @@ struct Echo {
     seen: Arc<Mutex<Vec<Vec<Message>>>>,
 }
 impl Provider for Echo {
-    fn stream<'a>(
-        &'a self,
-        m: &'a [Message],
-        _: &'a str,
-        s: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.seen.lock().unwrap().push(m.to_vec());
-            s("fixture reply")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Usage {
-                    input_tokens: Some(3),
-                    output_tokens: Some(2),
-                },
-            })
+            self.seen.lock().unwrap().push(messages.to_vec());
+            out.text("fixture reply")?;
+            Ok(ModelReply::answer(Usage {
+                input_tokens: Some(3),
+                output_tokens: Some(2),
+            }))
         })
     }
 }
@@ -675,11 +668,14 @@ async fn auxiliary_journal_commits_start_before_settlement_without_history_mutat
     other.revalidate_started(&input, &next, None).await.unwrap();
     let (_, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "advance".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "advance".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let check_withheld = async |journal: &AuxiliaryJournalHandle, invocation: InvocationContext| {
@@ -752,11 +748,14 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
     let identity = agent.default_identity().unwrap();
     let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "delegate".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "delegate".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let (root, allocation) = reserve_child(&store, &actor, &parent, &branch);
@@ -983,7 +982,9 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
             binding_revision: 1,
         };
         assert!(matches!(
-            journal.begin_with_harness(start.clone(), unselected).await,
+            journal
+                .begin(TurnAdmission::from(start.clone()).with_harness(Some(unselected)))
+                .await,
             Err(Error::Conflict("operation has no exact harness selection"))
         ));
         let fact = store
@@ -997,7 +998,7 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
                 "participant reservation requires an active child Turn"
             ))
         ));
-        journal.begin(start).await.unwrap();
+        journal.begin(start.into()).await.unwrap();
         assert!(matches!(reserve(1), Err(Error::Denied(_))));
         journal
             .append(
@@ -1008,6 +1009,21 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
             )
             .await
             .unwrap();
+        let check = |segment| ContextCheck::Admitted {
+            turn_id: 1,
+            identity: &participant_identity,
+            prompt: "participant policy task",
+            harness: None,
+            segment,
+        };
+        journal
+            .validate_context(check(Some(&segment)))
+            .await
+            .unwrap();
+        assert!(journal.validate_context(check(None)).await.is_err());
+        let mut stale = segment.clone();
+        stale.evidence.as_mut().unwrap().membership_epoch += 1;
+        assert!(journal.validate_context(check(Some(&stale))).await.is_err());
         let admit = |ordinal| JournalEntry::ModelInvocationAdmitted {
             admission: ModelInvocationAdmission {
                 ordinal,
@@ -1029,15 +1045,13 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
             "a reservation is not dispatch permission on retry"
         );
         journal
-            .append(
+            .start_invocation(
                 1,
-                JournalEntry::InvocationStarted {
-                    ordinal: 1,
-                    identity: participant_identity.clone(),
-                    tool_declarations: None,
-                },
+                InvocationStart::new(1, participant_identity.clone(), None).unwrap(),
             )
             .await
+            .unwrap()
+            .require_commit()
             .unwrap();
         let record = InvocationRecord {
             ordinal: 1,
@@ -1070,6 +1084,10 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
                 rev,
             )
             .unwrap();
+        assert!(journal
+            .validate_context(check(Some(&segment)))
+            .await
+            .is_err());
         assert!(
             matches!(reserve(2), Err(Error::Denied(_))),
             "revoked child Submit cannot spend an admitted ordinal"
@@ -1083,12 +1101,15 @@ async fn subagent_relation_is_bound_to_active_parent_turn_and_child_session() {
         );
         // Revocation cannot erase the first receipt or prevent factual closure.
         journal
-            .finish(delegated_turn(
-                "participant policy task",
-                &participant_identity,
-                Outcome::Cancelled,
-                vec![record],
-            ))
+            .finish(
+                delegated_turn(
+                    "participant policy task",
+                    &participant_identity,
+                    Outcome::Cancelled,
+                    vec![record],
+                )
+                .into(),
+            )
             .await
             .unwrap();
         assert!(matches!(
@@ -1188,11 +1209,14 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
     let identity = agent.default_identity().unwrap();
     let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "delegate bounded work".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "delegate bounded work".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let limits = DelegationLimits {
@@ -1253,15 +1277,23 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
     let (_, journal) = store
         .activate(&actor, &first_child.id, &first_branch.id)
         .unwrap();
-    let start =
-        |ordinal| journal.start_delegated_invocation(&root.id, 1, ordinal, identity.clone(), None);
+    let journal = journal.with_delegation_budget(root.id.clone());
+    let start = |ordinal| {
+        journal.start_invocation(
+            1,
+            InvocationStart::new(ordinal, identity.clone(), None).unwrap(),
+        )
+    };
     assert!(start(1).await.is_err(), "a live allocation has no Turn yet");
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "first".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "first".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     assert!(
@@ -1275,8 +1307,36 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
             .model_attempts_started,
         0
     );
-    start(1).await.unwrap();
+    // Generic append must not dispatch without the delegated reservation.
+    assert!(matches!(
+        journal
+            .append(
+                1,
+                JournalEntry::InvocationStarted {
+                    ordinal: 1,
+                    identity: identity.clone(),
+                    tool_declarations: None,
+                }
+            )
+            .await,
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(
+        store
+            .delegation_root(&actor, &root.id)
+            .unwrap()
+            .model_attempts_started,
+        0
+    );
+    start(1).await.unwrap().require_commit().unwrap();
     assert!(start(1).await.is_err());
+    assert_eq!(
+        store
+            .delegation_root(&actor, &root.id)
+            .unwrap()
+            .model_attempts_started,
+        1
+    );
     // A budget receipt can be replayed idempotently without issuing a dispatch.
     store
         .reserve_delegation_model_attempt(&actor, &root.id, &first_child.id, 1, 1, &identity)
@@ -1316,9 +1376,7 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
         )
         .await
         .unwrap();
-    store
-        .finish_delegation_model_attempt(&actor, &root.id, &first_child.id, 1, &first_record)
-        .unwrap();
+    // The original receipt also settled the exact delegation attempt.
     store
         .reserve_delegation_model_attempt(&actor, &root.id, &first_child.id, 1, 2, &identity)
         .unwrap();
@@ -1350,12 +1408,7 @@ async fn delegation_root_enforces_created_active_and_model_attempt_budgets() {
     // Only the first attempt entered this Run. The second allocation is
     // budget evidence, not an additional invocation receipt.
     journal
-        .finish(delegated_turn(
-            "first",
-            &identity,
-            Outcome::Cancelled,
-            vec![first_record],
-        ))
+        .finish(delegated_turn("first", &identity, Outcome::Cancelled, vec![first_record]).into())
         .await
         .unwrap();
     store
@@ -1390,11 +1443,14 @@ async fn delegation_deadline_blocks_new_child_admission() {
     let identity = agent.default_identity().unwrap();
     let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "deadline".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "deadline".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let limits = DelegationLimits {
@@ -1427,11 +1483,14 @@ async fn delegation_deadline_blocks_new_child_admission() {
     store.mark_subagent_running(&actor, &relation.id).unwrap();
     let (_, journal) = store.activate(&actor, &child.id, &child_branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "task".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "task".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let (_, pending) = store
@@ -1456,7 +1515,8 @@ async fn delegation_deadline_blocks_new_child_admission() {
     ));
     assert!(matches!(
         journal
-            .start_delegated_invocation(&root.id, 1, 1, identity, None)
+            .with_delegation_budget(root.id.clone())
+            .start_invocation(1, InvocationStart::new(1, identity, None).unwrap())
             .await,
         Err(Error::Limit(_))
     ));
@@ -1480,11 +1540,14 @@ async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identi
     let identity = agent.default_identity().unwrap();
     let (_, parent_handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
     parent_handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "root delegation".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "root delegation".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let limits = DelegationLimits {
@@ -1543,11 +1606,14 @@ async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identi
         .activate(&actor, &first_child.id, &first_branch.id)
         .unwrap();
     first_handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "delegate deeper".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "delegate deeper".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
 
@@ -1631,11 +1697,14 @@ async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identi
         .activate(&actor, &second_child.id, &second_branch.id)
         .unwrap();
     second_handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "too deep".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "too deep".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     assert!(store
@@ -1699,12 +1768,7 @@ async fn recursive_descendant_reuses_root_and_enforces_exact_parent_depth_identi
         (&first_handle, "delegate deeper"),
     ] {
         handle
-            .finish(delegated_turn(
-                prompt,
-                &identity,
-                Outcome::Completed,
-                Vec::new(),
-            ))
+            .finish(delegated_turn(prompt, &identity, Outcome::Completed, Vec::new()).into())
             .await
             .unwrap();
     }
@@ -1752,11 +1816,14 @@ async fn retired_workflows_reopen_as_history_under_original_authority() {
         let (session, branch) = store.create(owner, "workflow archive", binding()).unwrap();
         let (_, journal) = store.activate(owner, &session.id, &branch.id).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "parent".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "parent".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let (root, _) = reserve_child(&store, owner, &session, &branch);
@@ -1907,11 +1974,14 @@ async fn subagent_execution_binding_remaps_child_root_and_cleanup_keeps_session(
     let (parent, branch) = store.create(&actor, "parent", parent_binding).unwrap();
     let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "delegate".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "delegate".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let (root, allocation) = reserve_child(&store, &actor, &parent, &branch);
@@ -2191,7 +2261,11 @@ async fn retained_journal_rechecks_agent_admission_before_starting_a_turn() {
         identity: a.default_identity().unwrap(),
     };
     handle
-        .validate_harness(&start.identity, &start.prompt, None)
+        .validate_context(ContextCheck::Proposed {
+            identity: &start.identity,
+            prompt: &start.prompt,
+            harness: None,
+        })
         .await
         .unwrap();
     let rev = store.agent_get(&actor, reference).unwrap().rev;
@@ -2205,7 +2279,7 @@ async fn retained_journal_rechecks_agent_admission_before_starting_a_turn() {
         )
         .unwrap();
     assert!(matches!(
-        handle.begin(start).await,
+        handle.begin(start.into()).await,
         Err(Error::Denied("Agent admission is held"))
     ));
     assert_eq!(store.agent_get(&actor, reference).unwrap(), held);
@@ -3164,11 +3238,14 @@ async fn agent_children_interleave_original_publications_and_recheck_exact_views
     let identity = agent.default_identity().unwrap();
     let (_, handle) = store.activate(actor, &parent.id, &branch.id).unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 2,
-            prompt: "second turn".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 2,
+                prompt: "second turn".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let middle = reserve(2, "middle");
@@ -3208,21 +3285,24 @@ async fn agent_children_interleave_original_publications_and_recheck_exact_views
     );
     publish(&newest);
     handle
-        .finish(Turn {
-            id: 2,
-            prompt: "second turn".into(),
-            answer: "done".into(),
-            model: identity.model.clone(),
-            profile: identity.account_id.clone(),
-            outcome: Outcome::Completed,
-            meta: None,
-            error: None,
-            actor: Some(actor.clone()),
-            tool_records: Vec::new(),
-            invocations: Vec::new(),
-            context_messages: Vec::new(),
-            needs_reconciliation: false,
-        })
+        .finish(
+            Turn {
+                id: 2,
+                prompt: "second turn".into(),
+                answer: "done".into(),
+                model: identity.model.clone(),
+                profile: identity.account_id.clone(),
+                outcome: Outcome::Completed,
+                meta: None,
+                error: None,
+                actor: Some(actor.clone()),
+                tool_records: Vec::new(),
+                invocations: Vec::new(),
+                context_messages: Vec::new(),
+                needs_reconciliation: false,
+            }
+            .into(),
+        )
         .await
         .unwrap();
 
@@ -4209,11 +4289,14 @@ async fn routed_agent_children_prove_target_lookahead_with_viewers_own_access() 
     let identity = agent.default_identity().unwrap();
     let (_, handle) = store.activate(owner, &parent.id, &branch.id).unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "delegate".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "delegate".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let (root, allocation) = reserve_child(&store, owner, &parent, &branch);
@@ -4366,11 +4449,14 @@ mod agent_tree_tests {
                 .activate(&self.identity.actor, agent.session_id(), agent.branch_id())
                 .unwrap();
             journal
-                .begin(TurnStart {
-                    turn_id: 1,
-                    prompt: "delegate".into(),
-                    identity: self.identity.clone(),
-                })
+                .begin(
+                    TurnStart {
+                        turn_id: 1,
+                        prompt: "delegate".into(),
+                        identity: self.identity.clone(),
+                    }
+                    .into(),
+                )
                 .await
                 .unwrap();
         }
@@ -4928,11 +5014,14 @@ mod agent_tree_tests {
             .unwrap();
         journal.bind_event_input(&inputs[0]).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "delegate".into(),
-                identity: tree.identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "delegate".into(),
+                    identity: tree.identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let edge = tree.delegate(None, "child");
@@ -6687,11 +6776,14 @@ async fn host_and_turn_typed_events_commit_only_the_original_live_registration()
     assert!(fresh);
     let (_, journal) = store.activate(actor, &session.id, &branch.id)?;
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "typed Events".into(),
-            identity: agent.default_identity()?,
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "typed Events".into(),
+                identity: agent.default_identity()?,
+            }
+            .into(),
+        )
         .await?;
     // Replay is disclosure, not authority for a fresh publication during a Turn.
     assert_eq!(publish(&stable, &operation, None, None)?, (id, false));
@@ -7034,11 +7126,14 @@ async fn policy_admission_preserves_replay_human_approval_and_archived_model_rec
         .unwrap();
     let identity = agent.default_identity().unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "policy gated operation".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "policy gated operation".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let (subject, writer_epoch) = store
@@ -7447,11 +7542,14 @@ async fn policy_admission_participant_replay_keeps_owner_and_current_disclosure_
         .unwrap();
     let identity = agent.default_identity().unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "participant-policy admission".into(),
-            identity,
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "participant-policy admission".into(),
+                identity,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let writer_epoch = store
@@ -7597,11 +7695,14 @@ async fn interrupted_delegation(child_delegates: bool) {
         let (parent, branch) = store.create(&actor, "parent", binding()).unwrap();
         let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
         handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "delegate".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "delegate".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let delegate = || ToolCall {
@@ -7656,11 +7757,14 @@ async fn interrupted_delegation(child_delegates: bool) {
             .configure_next_retry(autonomous_retry_policy())
             .unwrap();
         child
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "waiting".into(),
-                identity,
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "waiting".into(),
+                    identity,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         if child_delegates {
@@ -7806,11 +7910,14 @@ async fn restart_marks_planned_subagent_worktree_unknown_without_replay() {
         let (parent, branch) = store.create(&actor, "parent", parent_binding).unwrap();
         let (_, handle) = store.activate(&actor, &parent.id, &branch.id).unwrap();
         handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "delegate".into(),
-                identity,
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "delegate".into(),
+                    identity,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let (root, allocation) = reserve_child(&store, &actor, &parent, &branch);
@@ -7861,11 +7968,14 @@ async fn aw_p6_10j_completed_turn_cannot_inject_system_or_forged_assistant_trace
     let identity = a.default_identity().unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "original user input".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "original user input".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let assistant = Message::text(1025, Role::Assistant, "original model-approved reply");
@@ -7906,16 +8016,16 @@ async fn aw_p6_10j_completed_turn_cannot_inject_system_or_forged_assistant_trace
         ),
     );
     assert!(
-        journal.finish(fake).await.is_err(),
+        journal.finish(fake.into()).await.is_err(),
         "a final Turn cannot inject unjournaled System instructions into next-model context"
     );
     let mut fake = base.clone();
     fake.context_messages[1].content = "fabricated unjournaled model answer".into();
     assert!(
-        journal.finish(fake).await.is_err(),
+        journal.finish(fake.into()).await.is_err(),
         "assistant trace must match original immutable provider Assistant event"
     );
-    journal.finish(base).await.unwrap();
+    journal.finish(base.into()).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let restored = store
         .activate(&owner, &session.id, &branch.id)
@@ -7939,11 +8049,14 @@ async fn aw_p6_10j_original_tool_receipt_and_hook_visible_projection_remain_dist
     let identity = a.default_identity().unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "project original Tool privately".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "project original Tool privately".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let call = ToolCall {
@@ -8025,7 +8138,7 @@ async fn aw_p6_10j_original_tool_receipt_and_hook_visible_projection_remain_dist
         ],
         needs_reconciliation: false,
     };
-    journal.finish(turn).await.unwrap();
+    journal.finish(turn.into()).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let actual = store
         .activate(&owner, &session.id, &branch.id)
@@ -8057,11 +8170,14 @@ async fn aw_p6_10j_completed_turn_cannot_forge_unexecuted_tool_result_context() 
     let identity = a.default_identity().unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "original Tool decision".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "original Tool decision".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let call = ToolCall {
@@ -8118,7 +8234,7 @@ async fn aw_p6_10j_completed_turn_cannot_forge_unexecuted_tool_result_context() 
         needs_reconciliation: false,
     };
     assert!(
-        journal.finish(forged).await.is_err(),
+        journal.finish(forged.into()).await.is_err(),
         "unexecuted ToolCall cannot be laundered into a successful Tool result context"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -8139,23 +8255,21 @@ async fn aw_p6_10i_final_turn_cannot_forge_original_provider_receipt() {
     let identity = a.default_identity().unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "original provider receipt custody".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "original provider receipt custody".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     journal
-        .append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: None,
-                ordinal: 1,
-                identity: identity.clone(),
-            },
-        )
+        .start_invocation(1, InvocationStart::new(1, identity.clone(), None).unwrap())
         .await
+        .unwrap()
+        .require_commit()
         .unwrap();
     let actual = InvocationRecord {
         tool_declarations: None,
@@ -8198,7 +8312,7 @@ async fn aw_p6_10i_final_turn_cannot_forge_original_provider_receipt() {
     let mut forged = legitimate.clone();
     forged.invocations.clear();
     assert!(
-        journal.finish(forged).await.is_err(),
+        journal.finish(forged.into()).await.is_err(),
         "final Turn may not silently erase completed immutable paid invocation"
     );
     let mut forged = legitimate.clone();
@@ -8210,13 +8324,13 @@ async fn aw_p6_10i_final_turn_cannot_forge_original_provider_receipt() {
         },
     });
     assert!(
-        journal.finish(forged).await.is_err(),
+        journal.finish(forged.into()).await.is_err(),
         "final Turn may not inflate original provider tokens/metadata"
     );
     let mut forged = legitimate.clone();
     forged.invocations[0].identity.model = "a-different-paid-model".into();
     assert!(
-        journal.finish(forged).await.is_err(),
+        journal.finish(forged.into()).await.is_err(),
         "final Turn may not reroute paid provider identity"
     );
     let mut forged = legitimate.clone();
@@ -8228,10 +8342,10 @@ async fn aw_p6_10i_final_turn_cannot_forge_original_provider_receipt() {
         },
     });
     assert!(
-        journal.finish(forged).await.is_err(),
+        journal.finish(forged.into()).await.is_err(),
         "final Turn top-level meta cannot invent unrelated provider billing usage"
     );
-    journal.finish(legitimate).await.unwrap();
+    journal.finish(legitimate.into()).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let recorded = store
         .activate(&owner, &session.id, &branch.id)
@@ -8255,11 +8369,14 @@ async fn aw_p6_10i_completed_turn_cannot_hide_unknown_provider_or_unfinished_too
         let identity = a.default_identity().unwrap();
         let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "original incomplete external attempt".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "original incomplete external attempt".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let mut turn = Turn {
@@ -8279,15 +8396,10 @@ async fn aw_p6_10i_completed_turn_cannot_hide_unknown_provider_or_unfinished_too
         };
         if scenario == "unknown_provider" {
             journal
-                .append(
-                    1,
-                    JournalEntry::InvocationStarted {
-                        tool_declarations: None,
-                        ordinal: 1,
-                        identity: identity.clone(),
-                    },
-                )
+                .start_invocation(1, InvocationStart::new(1, identity.clone(), None).unwrap())
                 .await
+                .unwrap()
+                .require_commit()
                 .unwrap();
             let receipt = InvocationRecord {
                 tool_declarations: None,
@@ -8343,13 +8455,13 @@ async fn aw_p6_10i_completed_turn_cannot_hide_unknown_provider_or_unfinished_too
             });
         }
         assert!(
-            journal.finish(turn.clone()).await.is_err(),
+            journal.finish(turn.clone().into()).await.is_err(),
             "{scenario} must not allow original Turn to claim Completed"
         );
         turn.outcome = Outcome::Failed;
         turn.error = Some("original external outcome requires inspection".into());
         turn.needs_reconciliation = true;
-        journal.finish(turn).await.unwrap();
+        journal.finish(turn.into()).await.unwrap();
         if scenario == "unknown_provider" {
             let hints = store.recovery_hints(&owner, Some(&session.id)).unwrap();
             assert!(hints
@@ -8375,11 +8487,14 @@ async fn aw_p6_10i_final_turn_cannot_forge_or_erase_original_tool_receipt() {
     let identity = a.default_identity().unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "original external Tool receipt custody".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "original external Tool receipt custody".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let call = ToolCall {
@@ -8441,17 +8556,17 @@ async fn aw_p6_10i_final_turn_cannot_forge_or_erase_original_tool_receipt() {
     let mut forged = legitimate.clone();
     forged.tool_records.clear();
     assert!(
-        journal.finish(forged).await.is_err(),
+        journal.finish(forged.into()).await.is_err(),
         "final Turn may not erase the immutable failed original Tool receipt"
     );
     let mut forged = legitimate.clone();
     forged.tool_records[0].status = ToolStatus::Succeeded;
     forged.tool_records[0].output = Some(ToolOutput::text("fabricated success"));
     assert!(
-        journal.finish(forged).await.is_err(),
+        journal.finish(forged.into()).await.is_err(),
         "final Turn may not launder failed external Tool into successful receipt"
     );
-    journal.finish(legitimate).await.unwrap();
+    journal.finish(legitimate.into()).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let recorded = store
         .activate(&owner, &session.id, &branch.id)
@@ -8474,48 +8589,32 @@ async fn aw_p6_10h_original_provider_invocation_ordinals_are_sequential_and_seri
     let identity = agent.default_identity().unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "serial paid invocation evidence".into(),
-            identity: identity.clone(),
-        })
-        .await
-        .unwrap();
-    assert!(
-        journal
-            .append(
-                1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal: 2,
-                    identity: identity.clone(),
-                }
-            )
-            .await
-            .is_err(),
-        "first original provider ordinal must be 1, not 2"
-    );
-    journal
-        .append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: None,
-                ordinal: 1,
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "serial paid invocation evidence".into(),
                 identity: identity.clone(),
-            },
+            }
+            .into(),
         )
         .await
         .unwrap();
     assert!(
         journal
-            .append(
-                1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal: 2,
-                    identity: identity.clone(),
-                }
-            )
+            .start_invocation(1, InvocationStart::new(2, identity.clone(), None).unwrap())
+            .await
+            .is_err(),
+        "first original provider ordinal must be 1, not 2"
+    );
+    journal
+        .start_invocation(1, InvocationStart::new(1, identity.clone(), None).unwrap())
+        .await
+        .unwrap()
+        .require_commit()
+        .unwrap();
+    assert!(
+        journal
+            .start_invocation(1, InvocationStart::new(2, identity.clone(), None).unwrap())
             .await
             .is_err(),
         "another paid provider cannot start while first is in flight"
@@ -8541,39 +8640,20 @@ async fn aw_p6_10h_original_provider_invocation_ordinals_are_sequential_and_seri
         .unwrap();
     assert!(
         journal
-            .append(
-                1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal: 3,
-                    identity: identity.clone(),
-                }
-            )
+            .start_invocation(1, InvocationStart::new(3, identity.clone(), None).unwrap())
             .await
             .is_err(),
         "after ordinal1 only ordinal2 may start; no gaps"
     );
     journal
-        .append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: None,
-                ordinal: 2,
-                identity: identity.clone(),
-            },
-        )
+        .start_invocation(1, InvocationStart::new(2, identity.clone(), None).unwrap())
         .await
+        .unwrap()
+        .require_commit()
         .unwrap();
     assert!(
         journal
-            .append(
-                1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal: 3,
-                    identity: identity.clone(),
-                }
-            )
+            .start_invocation(1, InvocationStart::new(3, identity.clone(), None).unwrap())
             .await
             .is_err(),
         "second invocation must finish before third can begin"
@@ -8623,11 +8703,14 @@ async fn tool_declarations_remain_exact_through_admission_settlement_and_readbac
     .unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "exact declarations".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "exact declarations".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let segment = AuthoritySegment {
@@ -8664,27 +8747,21 @@ async fn tool_declarations_remain_exact_through_admission_settlement_and_readbac
         .unwrap();
     for tool_declarations in [None, Some(different)] {
         assert!(journal
-            .append(
+            .start_invocation(
                 1,
-                JournalEntry::InvocationStarted {
-                    ordinal: 1,
-                    identity: identity.clone(),
-                    tool_declarations
-                }
+                InvocationStart::new(1, identity.clone(), tool_declarations).unwrap()
             )
             .await
             .is_err());
     }
     journal
-        .append(
+        .start_invocation(
             1,
-            JournalEntry::InvocationStarted {
-                ordinal: 1,
-                identity: identity.clone(),
-                tool_declarations: Some(empty),
-            },
+            InvocationStart::new(1, identity.clone(), Some(empty)).unwrap(),
         )
         .await
+        .unwrap()
+        .require_commit()
         .unwrap();
     let record = InvocationRecord {
         ordinal: 1,
@@ -8731,8 +8808,8 @@ async fn tool_declarations_remain_exact_through_admission_settlement_and_readbac
     };
     let mut changed = turn.clone();
     changed.invocations[0].tool_declarations = None;
-    assert!(journal.finish(changed).await.is_err());
-    journal.finish(turn).await.unwrap();
+    assert!(journal.finish(changed.into()).await.is_err());
+    journal.finish(turn.into()).await.unwrap();
     let (view, _) = store.activate(&owner, &session.id, &branch.id).unwrap();
     assert_eq!(
         view.history.turns[0].invocations[0].tool_declarations,
@@ -8748,11 +8825,14 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
     let identity = agent.default_identity().unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "segment ordering".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "segment ordering".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
 
@@ -8787,14 +8867,7 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
     );
     assert!(
         journal
-            .append(
-                1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal: 1,
-                    identity: identity.clone(),
-                },
-            )
+            .start_invocation(1, InvocationStart::new(1, identity.clone(), None).unwrap())
             .await
             .is_err(),
         "segmented paid invocation requires ModelInvocationAdmission first"
@@ -8851,15 +8924,10 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
         "paid admission ordinal/id is single-use"
     );
     journal
-        .append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: None,
-                ordinal: 1,
-                identity: identity.clone(),
-            },
-        )
+        .start_invocation(1, InvocationStart::new(1, identity.clone(), None).unwrap())
         .await
+        .unwrap()
+        .require_commit()
         .unwrap();
 
     let second = AuthoritySegment {
@@ -8989,15 +9057,10 @@ async fn authority_segments_and_paid_admissions_are_strictly_ordered_and_fenced(
         .await
         .unwrap();
     journal
-        .append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: None,
-                ordinal: 2,
-                identity,
-            },
-        )
+        .start_invocation(1, InvocationStart::new(2, identity, None).unwrap())
         .await
+        .unwrap()
+        .require_commit()
         .unwrap();
 
     assert_eq!(
@@ -9028,24 +9091,25 @@ async fn aw_p6_10h_provider_receipt_checks_are_index_bounded_at_32_ordinals() {
         .unwrap();
     let (_, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "at most 32 original provider attempts".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "at most 32 original provider attempts".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     for ordinal in 1..=32 {
         journal
-            .append(
+            .start_invocation(
                 1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal,
-                    identity: identity.clone(),
-                },
+                InvocationStart::new(ordinal, identity.clone(), None).unwrap(),
             )
             .await
+            .unwrap()
+            .require_commit()
             .unwrap();
         journal
             .append(
@@ -9065,17 +9129,7 @@ async fn aw_p6_10h_provider_receipt_checks_are_index_bounded_at_32_ordinals() {
             .unwrap();
     }
     assert!(
-        journal
-            .append(
-                1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal: 33,
-                    identity,
-                }
-            )
-            .await
-            .is_err(),
+        InvocationStart::new(33, identity, None).is_err(),
         "provider attempt 33 must be rejected before any new paid effect"
     );
     let db = rusqlite::Connection::open(temp.0.join("sessions.sqlite3")).unwrap();
@@ -9113,23 +9167,21 @@ async fn aw_p6_10h_original_provider_terminal_metadata_must_match_outcome() {
     let identity = agent.default_identity().unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "typed terminal model receipt consistency".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "typed terminal model receipt consistency".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     journal
-        .append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: None,
-                ordinal: 1,
-                identity: identity.clone(),
-            },
-        )
+        .start_invocation(1, InvocationStart::new(1, identity.clone(), None).unwrap())
         .await
+        .unwrap()
+        .require_commit()
         .unwrap();
     for (outcome, meta) in [
         ("response_received", None),
@@ -9186,15 +9238,10 @@ async fn aw_p6_10h_original_provider_terminal_metadata_must_match_outcome() {
         .await
         .unwrap();
     journal
-        .append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: None,
-                ordinal: 2,
-                identity: identity.clone(),
-            },
-        )
+        .start_invocation(1, InvocationStart::new(2, identity.clone(), None).unwrap())
         .await
+        .unwrap()
+        .require_commit()
         .unwrap();
     journal
         .append(
@@ -9226,12 +9273,7 @@ async fn aw_p6_10h_original_provider_terminal_metadata_must_match_outcome() {
 async fn aw_p6_10g_proven_before_dispatch_original_agent_retry_is_not_unknown_billing() {
     struct SafePreDispatchOnce(Arc<AtomicUsize>);
     impl Provider for SafePreDispatchOnce {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
                 let attempt = self.0.fetch_add(1, Ordering::SeqCst);
                 if attempt == 0 {
@@ -9239,14 +9281,11 @@ async fn aw_p6_10g_proven_before_dispatch_original_agent_retry_is_not_unknown_bi
                         "trusted adapter never sent first provider request",
                     ));
                 }
-                sink("one genuinely received provider response")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(3),
-                        output_tokens: Some(2),
-                    },
-                })
+                out.text("one genuinely received provider response")?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                }))
             })
         }
     }
@@ -9319,11 +9358,14 @@ async fn aw_p6_10g_tool_receipt_restart_preserves_known_success_or_unknown_witho
                 .unwrap();
             let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
             journal
-                .begin(TurnStart {
-                    turn_id: 1,
-                    prompt: "original may-have-written external file".into(),
-                    identity,
-                })
+                .begin(
+                    TurnStart {
+                        turn_id: 1,
+                        prompt: "original may-have-written external file".into(),
+                        identity,
+                    }
+                    .into(),
+                )
                 .await
                 .unwrap();
             let call = ToolCall {
@@ -9448,11 +9490,14 @@ async fn authored_tool_recovery_retains_child_origin_and_factual_receipt() {
                 .unwrap();
             let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
             journal
-                .begin(TurnStart {
-                    turn_id: 1,
-                    prompt: "parent".into(),
-                    identity: a.default_identity().unwrap(),
-                })
+                .begin(
+                    TurnStart {
+                        turn_id: 1,
+                        prompt: "parent".into(),
+                        identity: a.default_identity().unwrap(),
+                    }
+                    .into(),
+                )
                 .await
                 .unwrap();
             let parent = ToolRecord {
@@ -9559,23 +9604,21 @@ async fn check_terminal_unknown_restart(outcome: &str, policy: RetryPolicy) {
         let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
         journal.configure_next_retry(policy).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "externally attempted provider call".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "externally attempted provider call".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         journal
-            .append(
-                1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal: 1,
-                    identity: identity.clone(),
-                },
-            )
+            .start_invocation(1, InvocationStart::new(1, identity.clone(), None).unwrap())
             .await
+            .unwrap()
+            .require_commit()
             .unwrap();
         journal
             .append(
@@ -9655,23 +9698,21 @@ async fn aw_p6_10g_unknown_invocation_terminal_receipt_stays_unknown_after_run_f
     let identity = a.default_identity().unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "provider possibly billed but receipt unknown".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "provider possibly billed but receipt unknown".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     journal
-        .append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: None,
-                ordinal: 1,
-                identity: identity.clone(),
-            },
-        )
+        .start_invocation(1, InvocationStart::new(1, identity.clone(), None).unwrap())
         .await
+        .unwrap()
+        .require_commit()
         .unwrap();
     let terminal = InvocationRecord {
         tool_declarations: None,
@@ -9692,34 +9733,30 @@ async fn aw_p6_10g_unknown_invocation_terminal_receipt_stays_unknown_after_run_f
         .unwrap();
     assert!(
         journal
-            .append(
-                1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal: 2,
-                    identity: identity.clone(),
-                }
-            )
+            .start_invocation(1, InvocationStart::new(2, identity.clone(), None).unwrap())
             .await
             .is_err(),
         "original ambiguous vendor charge cannot permit a second paid provider invocation"
     );
     journal
-        .finish(Turn {
-            id: 1,
-            prompt: "provider possibly billed but receipt unknown".into(),
-            answer: String::new(),
-            model: identity.model.clone(),
-            profile: identity.account_id.clone(),
-            outcome: Outcome::Failed,
-            meta: None,
-            error: Some("original model transport ended with uncertain charge".into()),
-            actor: Some(identity.actor),
-            tool_records: Vec::new(),
-            invocations: vec![terminal],
-            context_messages: Vec::new(),
-            needs_reconciliation: false,
-        })
+        .finish(
+            Turn {
+                id: 1,
+                prompt: "provider possibly billed but receipt unknown".into(),
+                answer: String::new(),
+                model: identity.model.clone(),
+                profile: identity.account_id.clone(),
+                outcome: Outcome::Failed,
+                meta: None,
+                error: Some("original model transport ended with uncertain charge".into()),
+                actor: Some(identity.actor),
+                tool_records: Vec::new(),
+                invocations: vec![terminal],
+                context_messages: Vec::new(),
+                needs_reconciliation: false,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -9755,24 +9792,28 @@ async fn restart_recovers_unknown_model_receipt_without_replay() {
         let actor = a.actor().clone();
         let (s, b) = store.create(&actor, "restart", binding()).unwrap();
         let (_, h) = store.activate(&actor, &s.id, &b.id).unwrap();
-        h.begin(TurnStart {
-            turn_id: 1,
-            prompt: "unfinished".into(),
-            identity: a.default_identity().unwrap(),
-        })
-        .await
-        .unwrap();
-        h.append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: Some(
-                    aw_agent_core::ToolDeclarationEvidence::from_specs(&[]).unwrap(),
-                ),
-                ordinal: 1,
+        h.begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "unfinished".into(),
                 identity: a.default_identity().unwrap(),
-            },
+            }
+            .into(),
         )
         .await
+        .unwrap();
+        h.start_invocation(
+            1,
+            InvocationStart::new(
+                1,
+                a.default_identity().unwrap(),
+                Some(aw_agent_core::ToolDeclarationEvidence::from_specs(&[]).unwrap()),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .require_commit()
         .unwrap();
         (s.id, b.id, actor)
     };
@@ -9807,11 +9848,14 @@ async fn restart_recovers_unknown_model_receipt_without_replay() {
 
 #[cfg(unix)]
 async fn journal_write_intent(h: &SessionHandle, identity: InvocationIdentity) {
-    h.begin(TurnStart {
-        turn_id: 1,
-        prompt: "write".into(),
-        identity,
-    })
+    h.begin(
+        TurnStart {
+            turn_id: 1,
+            prompt: "write".into(),
+            identity,
+        }
+        .into(),
+    )
     .await
     .unwrap();
     journal_tool_intent(
@@ -9869,11 +9913,14 @@ async fn settled_post_tool_refusal_keeps_the_result_without_an_opening_retry() -
         journal.configure_next_retry(policy)?;
         let mut turn = delegated_turn("use the tool", &identity, Outcome::Failed, vec![]);
         journal
-            .begin(TurnStart {
-                turn_id: turn.id,
-                prompt: turn.prompt.clone(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: turn.id,
+                    prompt: turn.prompt.clone(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await?;
         for (ordinal, outcome) in [(1, "response_received"), (2, "not_dispatched")] {
             let record = InvocationRecord {
@@ -9887,18 +9934,18 @@ async fn settled_post_tool_refusal_keeps_the_result_without_an_opening_retry() -
                 outcome: outcome.into(),
                 usage_verified: false,
             };
-            for entry in [
-                JournalEntry::InvocationStarted {
-                    ordinal,
-                    identity: identity.clone(),
-                    tool_declarations: None,
-                },
-                JournalEntry::InvocationFinished {
-                    record: record.clone(),
-                },
-            ] {
-                journal.append(1, entry).await?;
-            }
+            journal
+                .start_invocation(1, InvocationStart::new(ordinal, identity.clone(), None)?)
+                .await?
+                .require_commit()?;
+            journal
+                .append(
+                    1,
+                    JournalEntry::InvocationFinished {
+                        record: record.clone(),
+                    },
+                )
+                .await?;
             turn.invocations.push(record);
             if ordinal == 1 {
                 let call = ToolCall {
@@ -9924,7 +9971,9 @@ async fn settled_post_tool_refusal_keeps_the_result_without_an_opening_retry() -
         let failure = aw_agent_core::retry::FailureEvidence::from_error(&Error::BeforeDispatch(
             "last request not sent",
         ));
-        journal.finish_with_failure(turn, Some(failure)).await?;
+        journal
+            .finish(TurnSettlement::new(turn, Some(failure), &[]))
+            .await?;
         drop(journal);
         drop(store);
 
@@ -10031,7 +10080,7 @@ async fn cold_inspection_settles_only_a_terminal_web_input_without_a_successor()
                 status: ToolStatus::Interrupted,
                 output: None,
             });
-            journal.finish(cancelled).await?;
+            journal.finish(cancelled.into()).await?;
         }
         drop(journal);
         drop(store);
@@ -10177,11 +10226,14 @@ async fn possible_write_recovery_blocks_other_sessions_at_same_root() {
         let (view, sibling) = store.activate(&actor, &other.id, &branch.id).unwrap();
         assert!(!view.history.needs_reconciliation);
         assert!(sibling
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "wait for the root".into(),
-                identity: a.default_identity().unwrap(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "wait for the root".into(),
+                    identity: a.default_identity().unwrap(),
+                }
+                .into()
+            )
             .await
             .is_err());
         (s.id, b.id, actor, other, branch)
@@ -10643,11 +10695,14 @@ async fn aw_p6_10k_private_tool_receipt_and_owner_only_export_backup_characteriz
         .unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "project private output".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "project private output".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let call = ToolCall {
@@ -10712,26 +10767,29 @@ async fn aw_p6_10k_private_tool_receipt_and_owner_only_export_backup_characteriz
     projected.tool_call_id = Some(call.id);
     projected.name = Some(call.name);
     journal
-        .finish(Turn {
-            id: 1,
-            prompt: "project private output".into(),
-            answer: "safe response".into(),
-            model: identity.model,
-            profile: identity.account_id,
-            outcome: Outcome::Completed,
-            meta: None,
-            error: None,
-            actor: Some(owner.clone()),
-            invocations: vec![],
-            tool_records: vec![factual],
-            context_messages: vec![
-                Message::text(1024, Role::User, "project private output"),
-                proposed,
-                projected,
-                final_assistant,
-            ],
-            needs_reconciliation: false,
-        })
+        .finish(
+            Turn {
+                id: 1,
+                prompt: "project private output".into(),
+                answer: "safe response".into(),
+                model: identity.model,
+                profile: identity.account_id,
+                outcome: Outcome::Completed,
+                meta: None,
+                error: None,
+                actor: Some(owner.clone()),
+                invocations: vec![],
+                tool_records: vec![factual],
+                context_messages: vec![
+                    Message::text(1024, Role::User, "project private output"),
+                    proposed,
+                    projected,
+                    final_assistant,
+                ],
+                needs_reconciliation: false,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     assert_eq!(paid_calls.load(Ordering::SeqCst), 0);
@@ -10930,11 +10988,14 @@ async fn foreground_turn_cancel_rechecks_control_and_original_writer_before_sign
     )?;
     journal.bind_web_receipt(web.run_id)?;
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "Wait for an exact cancellation".into(),
-            identity: agent.default_identity()?,
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "Wait for an exact cancellation".into(),
+                identity: agent.default_identity()?,
+            }
+            .into(),
+        )
         .await?;
     let epoch = store
         .workspace_writer(&owner, None, &session.workspace_id)?
@@ -11074,22 +11135,23 @@ async fn recover_unknown_attempt(
         let (s, b) = store.create(&actor, "retry policy", binding()).unwrap();
         let (_, h) = store.activate(&actor, &s.id, &b.id).unwrap();
         h.configure_next_retry(policy).unwrap();
-        h.begin(TurnStart {
-            turn_id: 1,
-            prompt: "unfinished".into(),
-            identity: a.default_identity().unwrap(),
-        })
-        .await
-        .unwrap();
-        h.append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: None,
-                ordinal: 1,
+        h.begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "unfinished".into(),
                 identity: a.default_identity().unwrap(),
-            },
+            }
+            .into(),
         )
         .await
+        .unwrap();
+        h.start_invocation(
+            1,
+            InvocationStart::new(1, a.default_identity().unwrap(), None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .require_commit()
         .unwrap();
         (s.id, actor)
     };
@@ -11142,7 +11204,7 @@ async fn interactive_retry_requires_the_original_actor_before_authorization() ->
     // A recovery offer is not evidence of explicit confirmation.
     handle.bind_retry_operation(id)?;
     assert!(matches!(
-        handle.begin(start.clone()).await,
+        handle.begin(start.clone().into()).await,
         Err(Error::Denied(_))
     ));
     let op = store.authorize_retry(&actor, id)?;
@@ -11183,14 +11245,14 @@ async fn interactive_retry_requires_the_original_actor_before_authorization() ->
     )?;
     handle.bind_retry_operation(id)?;
     assert!(matches!(
-        handle.begin(start.clone()).await,
+        handle.begin(start.clone().into()).await,
         Err(Error::Denied(_))
     ));
     assert_eq!(store.context_pending(&actor, session, &branch.id)?.len(), 1);
 
     // A fresh submission consumes it. Recovery must not offer the bare text.
     let turn = start.turn_id;
-    handle.begin(start).await?;
+    handle.begin(start.into()).await?;
     drop(handle);
     drop(store);
     let store = SessionStore::open(&temp.0)?;
@@ -11217,11 +11279,14 @@ async fn interactive_retry_requires_the_original_actor_before_authorization() ->
     let (view, handle) = store.activate(&actor, session, &clean.id)?;
     let _binding = handle.bind_retry_operation_scoped(op.id)?;
     handle
-        .begin(TurnStart {
-            turn_id: view.session.next_turn,
-            prompt: op.prompt,
-            identity: op.identity,
-        })
+        .begin(
+            TurnStart {
+                turn_id: view.session.next_turn,
+                prompt: op.prompt,
+                identity: op.identity,
+            }
+            .into(),
+        )
         .await?;
     let started = store.durable_operation(&actor, id)?;
     assert_eq!((started.attempts, started.unknown_attempts), (2, 1));
@@ -11260,16 +11325,20 @@ async fn interactive_retry_ceilings_follow_binding_and_latest_attempt() -> Resul
         let _binding = limited.bind_retry_operation_scoped(id)?;
         assert!(matches!(
             journal
-                .validate_harness(&start.identity, &start.prompt, None)
+                .validate_context(ContextCheck::Proposed {
+                    identity: &start.identity,
+                    prompt: &start.prompt,
+                    harness: None
+                })
                 .await,
             Err(Error::Limit(_))
         ));
         assert!(matches!(
-            journal.begin(start.clone()).await,
+            journal.begin(start.clone().into()).await,
             Err(Error::Limit(_))
         ));
         let _binding = handle.bind_retry_operation_scoped(id)?;
-        journal.begin(start).await?;
+        journal.begin(start.into()).await?;
         view.session.next_turn
     };
     drop(store);
@@ -11438,7 +11507,10 @@ async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
     };
     // Operation IDs are not claimant credentials.
     handle.bind_retry_operation(&opid).unwrap();
-    assert!(matches!(handle.begin(start()).await, Err(Error::Denied(_))));
+    assert!(matches!(
+        handle.begin(start().into()).await,
+        Err(Error::Denied(_))
+    ));
     let _old = handle.bind_claimed_retry(&claimed).unwrap();
     store.abandon_retry_claim(&actor, &claimed).unwrap();
     let restored = store.durable_operation(&actor, &opid).unwrap();
@@ -11461,9 +11533,12 @@ async fn autonomous_unknown_attempt_persists_retry_schedule_and_claim() {
         store.abandon_retry_claim(&actor, &claimed),
         Err(Error::Conflict(_))
     ));
-    assert!(matches!(handle.begin(start()).await, Err(Error::Denied(_))));
+    assert!(matches!(
+        handle.begin(start().into()).await,
+        Err(Error::Denied(_))
+    ));
     let _current = handle.bind_claimed_retry(&reclaimed).unwrap();
-    handle.begin(start()).await.unwrap();
+    handle.begin(start().into()).await.unwrap();
     let admitted = store.durable_operation(&actor, &opid).unwrap();
     assert_eq!((admitted.attempts, admitted.unknown_attempts), (2, 1));
     assert!(store.abandon_retry_claim(&actor, &reclaimed).is_err());
@@ -11510,7 +11585,11 @@ async fn current_ceilings_block_due_claim_and_recheck_before_admission() -> Resu
     let (view, handle) = store.activate(&actor, session, &fork.id)?;
     let _binding = handle.bind_claimed_retry(&claim)?;
     handle
-        .validate_harness(&op.identity, &op.prompt, None)
+        .validate_context(ContextCheck::Proposed {
+            identity: &op.identity,
+            prompt: &op.prompt,
+            harness: None,
+        })
         .await?;
     let journal = handle.with_retry_ceilings(disabled)?;
     let start = TurnStart {
@@ -11518,7 +11597,10 @@ async fn current_ceilings_block_due_claim_and_recheck_before_admission() -> Resu
         prompt: op.prompt.clone(),
         identity: op.identity.clone(),
     };
-    assert!(matches!(journal.begin(start).await, Err(Error::Denied(_))));
+    assert!(matches!(
+        journal.begin(start.into()).await,
+        Err(Error::Denied(_))
+    ));
     store.abandon_retry_claim(&actor, &claim)?;
     let unchanged = store.durable_operation(&actor, &op.id)?;
     assert_eq!((unchanged.attempts, unchanged.retry_policy), (1, policy));
@@ -11535,17 +11617,17 @@ enum Rejected {
 
 #[cfg(unix)]
 impl Provider for Rejected {
-    fn retry_projection(&self, _: &str, messages: &[Message]) -> Option<[u8; 32]> {
-        let [prompt] = messages else { return None };
+    fn retry_projection(&self, kind: RetryKind, request: &ModelRequest<'_>) -> Option<[u8; 32]> {
+        if kind != RetryKind::Opening {
+            return None;
+        }
+        let [prompt] = request.messages() else {
+            return None;
+        };
         Some(Sha256::digest(prompt.content.as_bytes()).into())
     }
 
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
             Err(match *self {
                 Self::BeforeDispatch => Error::BeforeDispatch("request not sent"),
@@ -11694,13 +11776,13 @@ async fn startup_claim_requires_original_consent_request_proof_and_live_ceiling(
     };
     // Neither a competing clone nor a cleared slot can silently start a fresh Turn.
     assert!(matches!(
-        source.clone().begin(start()).await,
+        source.clone().begin(start().into()).await,
         Err(Error::Denied(_))
     ));
     source.clear_retry_operation()?;
     assert!(matches!(
         source
-            .record_opening_retry(Some(&guard), source.begin(start()))
+            .record_opening_retry(Some(&guard), source.begin(start().into()))
             .await,
         Err(Error::Denied(_))
     ));
@@ -12024,11 +12106,14 @@ async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Res
         let _binding = handle.bind_claimed_retry(&claim)?;
         assert!(matches!(
             handle
-                .begin(TurnStart {
-                    turn_id: view.session.next_turn,
-                    prompt: scheduled.prompt.clone(),
-                    identity: scheduled.identity.clone(),
-                })
+                .begin(
+                    TurnStart {
+                        turn_id: view.session.next_turn,
+                        prompt: scheduled.prompt.clone(),
+                        identity: scheduled.identity.clone(),
+                    }
+                    .into()
+                )
                 .await,
             Err(Error::Denied(_))
         ));
@@ -12369,26 +12454,24 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
     let (_, handle) = store.activate(&actor, &s.id, &b.id).unwrap();
     let identity = a.default_identity().unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "paid result".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "paid result".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     // 10H extends the original 10G WriterEpoch race: ordinal1 is proven
     // not-dispatched, then ordinal2 actually STARTS under epoch1. Only the
     // original second ordinal's truthful result arrives after failback3.
     handle
-        .append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: None,
-                ordinal: 1,
-                identity: identity.clone(),
-            },
-        )
+        .start_invocation(1, InvocationStart::new(1, identity.clone(), None).unwrap())
         .await
+        .unwrap()
+        .require_commit()
         .unwrap();
     let safe = InvocationRecord {
         tool_declarations: None,
@@ -12408,15 +12491,10 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
         .await
         .unwrap();
     handle
-        .append(
-            1,
-            JournalEntry::InvocationStarted {
-                tool_declarations: None,
-                ordinal: 2,
-                identity: identity.clone(),
-            },
-        )
+        .start_invocation(1, InvocationStart::new(2, identity.clone(), None).unwrap())
         .await
+        .unwrap()
+        .require_commit()
         .unwrap();
     let admitted = store.branches(&actor, &s.id).unwrap()[0].clone();
     assert_eq!(admitted.revision, 1);
@@ -12453,14 +12531,7 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
         .is_err());
     assert!(
         handle
-            .append(
-                1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal: 3,
-                    identity: identity.clone(),
-                },
-            )
+            .start_invocation(1, InvocationStart::new(3, identity.clone(), None).unwrap())
             .await
             .is_err(),
         "stale original WriterEpoch must not mint a new paid ordinal after failback"
@@ -12545,10 +12616,10 @@ async fn paid_result_crossing_workspace_writer_epoch_is_preserved_unattached() {
         ),
     );
     assert!(
-        handle.finish(forged).await.is_err(),
+        handle.finish(forged.into()).await.is_err(),
         "a stale original WriterEpoch cannot attach fabricated System instructions"
     );
-    handle.finish(final_turn).await.unwrap();
+    handle.finish(final_turn.into()).await.unwrap();
 
     let observation = store
         .agent_turn_get(&actor, &agent_ref, &turn_ref)
@@ -12648,11 +12719,14 @@ async fn aw_p6_10f_stale_writer_cannot_append_new_original_tool_or_provider_inte
     let identity = a.default_identity().unwrap();
     let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "old writer original run".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "old writer original run".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let before = ToolCall {
@@ -12750,14 +12824,7 @@ async fn aw_p6_10f_stale_writer_cannot_append_new_original_tool_or_provider_inte
     );
     assert!(
         journal
-            .append(
-                1,
-                JournalEntry::InvocationStarted {
-                    tool_declarations: None,
-                    ordinal: 1,
-                    identity: identity.clone(),
-                }
-            )
+            .start_invocation(1, InvocationStart::new(1, identity.clone(), None).unwrap())
             .await
             .is_err(),
         "stale original WriterEpoch cannot start a new paid model invocation"
@@ -12782,11 +12849,14 @@ async fn v33_denied_and_revised_tool_events_are_effect_free_and_source_pinned() 
     let identity = agent.default_identity().unwrap();
     let (_, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "denied proposal".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "denied proposal".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let original = ToolCall {
@@ -12840,21 +12910,24 @@ async fn v33_denied_and_revised_tool_events_are_effect_free_and_source_pinned() 
         .await
         .is_err());
     handle
-        .finish(Turn {
-            id: 1,
-            prompt: "denied proposal".into(),
-            answer: "denied".into(),
-            model: identity.model.clone(),
-            profile: identity.account_id.clone(),
-            outcome: Outcome::Completed,
-            meta: None,
-            error: None,
-            actor: Some(actor.clone()),
-            tool_records: vec![denied],
-            invocations: vec![],
-            context_messages: vec![],
-            needs_reconciliation: false,
-        })
+        .finish(
+            Turn {
+                id: 1,
+                prompt: "denied proposal".into(),
+                answer: "denied".into(),
+                model: identity.model.clone(),
+                profile: identity.account_id.clone(),
+                outcome: Outcome::Completed,
+                meta: None,
+                error: None,
+                actor: Some(actor.clone()),
+                tool_records: vec![denied],
+                invocations: vec![],
+                context_messages: vec![],
+                needs_reconciliation: false,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let (view, _) = store.activate(&actor, &session.id, &branch.id).unwrap();
@@ -12867,11 +12940,14 @@ async fn v33_denied_and_revised_tool_events_are_effect_free_and_source_pinned() 
     // A second Turn may revise a proposal only BEFORE a started effect.
     let (_, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
     handle
-        .begin(TurnStart {
-            turn_id: 2,
-            prompt: "approved revision".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 2,
+                prompt: "approved revision".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let original = ToolCall {
@@ -13082,8 +13158,8 @@ async fn v33_denied_and_revised_tool_events_are_effect_free_and_source_pinned() 
     };
     let mut stripped = turn.clone();
     stripped.tool_records[1].authored = None;
-    assert!(handle.finish(stripped).await.is_err());
-    handle.finish(turn).await.unwrap();
+    assert!(handle.finish(stripped.into()).await.is_err());
+    handle.finish(turn.into()).await.unwrap();
     let (view, _) = store.activate(&actor, &session.id, &branch.id).unwrap();
     assert_eq!(view.history.turns[1].tool_records[1], child);
     let exported = store.export_jsonl(&actor, &session.id).unwrap();
@@ -13413,11 +13489,14 @@ async fn guarded_cancel_requires_exact_input_intent_and_store_scope() -> Result<
     store.actor_input_transition(owner, &input, Accepted, Dispatching)?;
     let (_, journal) = store.activate(owner, &s.id, &b.id)?;
     journal
-        .begin(TurnStart {
-            turn_id: input.turn_id,
-            prompt: "test input".into(),
-            identity: agent.default_identity()?,
-        })
+        .begin(
+            TurnStart {
+                turn_id: input.turn_id,
+                prompt: "test input".into(),
+                identity: agent.default_identity()?,
+            }
+            .into(),
+        )
         .await?;
     let control = ActorControlAdmission {
         request_id: right.request_id().into(),
@@ -13699,11 +13778,14 @@ async fn sqlite_control_intent_survives_restart_but_cannot_claim_applied_or_repl
             .unwrap();
         let (_, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "control-future-crash".into(),
-                identity,
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "control-future-crash".into(),
+                    identity,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let queued = store
@@ -16208,11 +16290,14 @@ async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Re
     let (_, journal) = store.activate(owner, &session.id, &branch.id)?;
     let identity = agent.default_identity()?;
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "settle control".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "settle control".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await?;
     let finalize = || store.authority_steer_finalize_turn(owner, &session.id, &branch.id, epoch, 1);
     let mut unknown = None;
@@ -16301,21 +16386,24 @@ async fn finalizing_steer_preserves_unknown_and_writes_applied_only_once() -> Re
         },
     )?;
     journal
-        .finish(Turn {
-            id: 1,
-            prompt: "settle control".into(),
-            answer: String::new(),
-            model: identity.model,
-            profile: identity.account_id,
-            outcome: Outcome::Cancelled,
-            meta: None,
-            error: None,
-            actor: Some(identity.actor),
-            tool_records: vec![],
-            invocations: vec![],
-            context_messages: vec![],
-            needs_reconciliation: false,
-        })
+        .finish(
+            Turn {
+                id: 1,
+                prompt: "settle control".into(),
+                answer: String::new(),
+                model: identity.model,
+                profile: identity.account_id,
+                outcome: Outcome::Cancelled,
+                meta: None,
+                error: None,
+                actor: Some(identity.actor),
+                tool_records: vec![],
+                invocations: vec![],
+                context_messages: vec![],
+                needs_reconciliation: false,
+            }
+            .into(),
+        )
         .await?;
     // An accepted control that never reached the journal and one that
     // reached a boundary without a model start both remain unanswered.
@@ -16375,11 +16463,14 @@ async fn interrupted_steer_recovers_only_the_original_writer_segment_after_failb
     let writer = store.workspace_writer(owner, None, &session.workspace_id)?;
     let (_, journal) = store.activate(owner, &session.id, &branch.id)?;
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "recover control".into(),
-            identity: agent.default_identity()?,
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "recover control".into(),
+                identity: agent.default_identity()?,
+            }
+            .into(),
+        )
         .await?;
     let mut segment = AuthoritySegment {
         ordinal: 1,
@@ -16842,11 +16933,14 @@ async fn seed_legacy_model_process(
     let identity = agent().0.default_identity().unwrap();
     let (_, journal) = store.activate(owner, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: input.turn_id,
-            prompt: "original Process intent".into(),
-            identity,
-        })
+        .begin(
+            TurnStart {
+                turn_id: input.turn_id,
+                prompt: "original Process intent".into(),
+                identity,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let incarnation = store.local_process_info().unwrap();
@@ -17091,11 +17185,14 @@ async fn aw_p6_9d2b2b2_model_agent_legacy_pause_holds_input_and_queue_until_exac
     let identity = agent().0.default_identity().unwrap();
     let (_, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: 1,
-            prompt: "pause future not current".into(),
-            identity: identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: 1,
+                prompt: "pause future not current".into(),
+                identity: identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let armed = seed_legacy_agent_pause(&temp.0, &actor, &active);
@@ -17139,21 +17236,24 @@ async fn aw_p6_9d2b2b2_model_agent_legacy_pause_holds_input_and_queue_until_exac
         .unwrap();
     assert_eq!(queued.state, QueueState::Pending);
     journal
-        .finish(Turn {
-            id: 1,
-            prompt: "pause future not current".into(),
-            answer: "original current paid Turn completed normally".into(),
-            model: identity.model.clone(),
-            profile: identity.account_id.clone(),
-            outcome: Outcome::Completed,
-            meta: None,
-            error: None,
-            actor: Some(identity.actor.clone()),
-            tool_records: Vec::new(),
-            invocations: Vec::new(),
-            context_messages: Vec::new(),
-            needs_reconciliation: false,
-        })
+        .finish(
+            Turn {
+                id: 1,
+                prompt: "pause future not current".into(),
+                answer: "original current paid Turn completed normally".into(),
+                model: identity.model.clone(),
+                profile: identity.account_id.clone(),
+                outcome: Outcome::Completed,
+                meta: None,
+                error: None,
+                actor: Some(identity.actor.clone()),
+                tool_records: Vec::new(),
+                invocations: Vec::new(),
+                context_messages: Vec::new(),
+                needs_reconciliation: false,
+            }
+            .into(),
+        )
         .await
         .unwrap();
     store
@@ -17360,11 +17460,14 @@ async fn aw_p6_9d2b2b2_model_agent_pause_survives_crash_and_unknown_turn_cannot_
             .unwrap();
         let (_, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "current paid provider interrupted".into(),
-                identity: agent().0.default_identity().unwrap(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "current paid provider interrupted".into(),
+                    identity: agent().0.default_identity().unwrap(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let armed = seed_legacy_agent_pause(&temp.0, &actor, &input);
@@ -17459,11 +17562,14 @@ async fn aw_p6_9d2b2b2_model_agent_settled_future_pause_persists_restart_until_e
         let identity = agent().0.default_identity().unwrap();
         let (_, journal) = store.activate(&owner, &session.id, &branch.id).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "pause future only".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "pause future only".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         seed_legacy_agent_pause(&temp.0, &owner, &original);
@@ -17488,21 +17594,24 @@ async fn aw_p6_9d2b2b2_model_agent_settled_future_pause_persists_restart_until_e
             (AgentAdmission::Held, Some(1))
         );
         journal
-            .finish(Turn {
-                id: 1,
-                prompt: "pause future only".into(),
-                answer: "current original Turn completed".into(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(identity.actor),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
+            .finish(
+                Turn {
+                    id: 1,
+                    prompt: "pause future only".into(),
+                    answer: "current original Turn completed".into(),
+                    model: identity.model.clone(),
+                    profile: identity.account_id.clone(),
+                    outcome: Outcome::Completed,
+                    meta: None,
+                    error: None,
+                    actor: Some(identity.actor),
+                    tool_records: Vec::new(),
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         store
@@ -17608,35 +17717,20 @@ mod native_tool_ports {
 
     struct Script(Arc<AtomicUsize>, ToolCall);
     impl Provider for Script {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+            intent.text(true)
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
-            Box::pin(async { Err(Error::Protocol("expected tool provider")) })
-        }
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [Message],
-            _: &'a str,
-            _: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
         ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
             Box::pin(async move {
                 let round = self.0.fetch_add(1, Ordering::SeqCst);
                 if round == 0 {
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "tool_calls".into(),
-                            ..Default::default()
-                        },
-                        tool_calls: vec![self.1.clone()],
-                        provider_context: None,
-                    });
+                    return ModelReply::calls(vec![self.1.clone()], Default::default());
                 }
                 let results = messages
                     .iter()
@@ -17644,14 +17738,8 @@ mod native_tool_ports {
                     .collect::<Vec<_>>();
                 assert_eq!(results.len(), 1, "child must not become a provider result");
                 assert_eq!(results[0].tool_call_id.as_deref(), Some(self.1.id.as_str()));
-                sink("done")?;
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "stop".into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })
+                out.text("done")?;
+                Ok(ModelReply::answer(Default::default()))
             })
         }
     }
@@ -17662,6 +17750,190 @@ mod native_tool_ports {
             description: "native fixture".into(),
             parameters: json!({"type":"object"}),
             effect: ToolEffect::Read,
+        }
+    }
+
+    #[tokio::test]
+    async fn native_review_pairs_approval_and_dispatch_without_fallback() {
+        use aw_store_api::SessionBackend as _;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case {
+            Ordinary,
+            Approved,
+            Declined,
+            Missing,
+            WrongArguments,
+            WrongTool,
+            Withdrawn,
+            MissingChildPort,
+        }
+        struct Probe {
+            effect: ToolEffect,
+            case: Case,
+            step: AtomicUsize,
+            scope: OnceLock<Arc<AuthoredReadScope>>,
+        }
+        impl Tool for Probe {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    effect: self.effect.clone(),
+                    ..spec("probe")
+                }
+            }
+            fn validate(&self, _: &Value) -> aw_agent_core::Result<()> {
+                Ok(())
+            }
+            fn is_available(&self) -> bool {
+                self.case != Case::Withdrawn || self.step.load(Ordering::SeqCst) != 4
+            }
+            fn native_approval(&self) -> Option<&dyn NativeToolApproval> {
+                match self.case {
+                    Case::Ordinary | Case::MissingChildPort => None,
+                    Case::Missing if self.step.load(Ordering::SeqCst) != 0 => None,
+                    _ => Some(self),
+                }
+            }
+            fn authored_read_scope(&self) -> Option<Arc<AuthoredReadScope>> {
+                self.scope.get().cloned()
+            }
+            fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+                assert_eq!(self.case, Case::Ordinary, "unexpected ordinary dispatch");
+                assert_eq!(self.step.swap(3, Ordering::SeqCst), 2);
+                Box::pin(async { Ok(ToolOutput::text("ordinary")) })
+            }
+        }
+        impl NativeToolApproval for Probe {
+            fn approve<'a>(
+                &'a self,
+                _: &'a InvocationContext,
+                _: &'a AgentExecutionBinding,
+                _: &'a ToolCall,
+                binding: &'a aw_agent_core::tool::ToolBindingSnapshot,
+            ) -> JournalFuture<'a, ()> {
+                Box::pin(async move {
+                    assert_eq!(binding.effect, self.effect);
+                    assert_eq!(self.step.swap(1, Ordering::SeqCst), 0);
+                    if self.case == Case::Declined {
+                        return Err(Error::Denied("declined"));
+                    }
+                    Ok(())
+                })
+            }
+            fn execute_approved<'a>(
+                &'a self,
+                call: NativeToolCall<'a>,
+                args: &'a Value,
+            ) -> ToolFuture<'a> {
+                Box::pin(async move {
+                    assert_eq!(
+                        self.step.load(Ordering::SeqCst),
+                        2,
+                        "intent must be acknowledged"
+                    );
+                    if self.case == Case::Withdrawn {
+                        self.step.store(4, Ordering::SeqCst);
+                    }
+                    let other = Probe {
+                        effect: self.effect.clone(),
+                        case: self.case,
+                        step: AtomicUsize::new(0),
+                        scope: OnceLock::new(),
+                    };
+                    let ctx = match self.case {
+                        Case::WrongArguments => call.into_approved_context(self, &args.clone()),
+                        Case::WrongTool => call.into_approved_context(&other, args),
+                        _ => call.into_approved_context(self, args),
+                    }?;
+                    assert_eq!(ctx.effect, self.effect);
+                    self.step.store(3, Ordering::SeqCst);
+                    Ok(ToolOutput::text("approved"))
+                })
+            }
+        }
+
+        for (effect, case) in [
+            (ToolEffect::Write, Case::Ordinary),
+            (ToolEffect::Write, Case::Approved),
+            (ToolEffect::Process, Case::Approved),
+            (ToolEffect::Write, Case::Declined),
+            (ToolEffect::Process, Case::Missing),
+            (ToolEffect::Write, Case::WrongArguments),
+            (ToolEffect::Process, Case::WrongTool),
+            (ToolEffect::Write, Case::Withdrawn),
+            (ToolEffect::Read, Case::MissingChildPort),
+        ] {
+            let probe = Arc::new(Probe {
+                effect,
+                case,
+                step: AtomicUsize::new(0),
+                scope: OnceLock::new(),
+            });
+            let call = ToolCall {
+                id: "probe-1".into(),
+                name: "probe".into(),
+                arguments: json!({"value":42}),
+            };
+            let mut agent = Agent::builder(
+                Arc::new(Script(Arc::default(), call)),
+                AgentOptions::new("fixture", "m"),
+            )
+            .build()
+            .unwrap();
+            agent.register_host_tool(probe.clone()).unwrap();
+            agent
+                .register_host_tool(Arc::new(Leaf {
+                    count: Arc::default(),
+                    entered: Arc::new(Notify::new()),
+                    slow_on: None,
+                }))
+                .unwrap();
+            let reviewed = agent.requires_native_approval("probe");
+            let scope = agent
+                .tool_binding_authority()
+                .authorize_authored_read("probe", "leaf_read");
+            if reviewed {
+                assert!(scope.is_err(), "review and child Read are exclusive");
+            } else if case == Case::MissingChildPort {
+                assert!(probe.scope.set(scope.unwrap()).is_ok());
+            }
+            let store = SessionStore::in_memory().unwrap();
+            let actor = agent.actor();
+            let (session, branch) = store.create(actor, "review", binding()).unwrap();
+            let owner = store.agent_binding(actor, &session.id, &branch.id).unwrap();
+            let (view, journal) = store.activate(actor, &session.id, &branch.id).unwrap();
+            agent
+                .load_history(view.history, Some(Arc::new(journal)))
+                .unwrap();
+            agent
+                .bind_execution_owner(turn_children_owner(&owner))
+                .unwrap();
+            if case == Case::Missing {
+                probe.step.store(1, Ordering::SeqCst);
+            }
+            let turn = agent
+                .prompt("probe", pending::<()>(), |event| {
+                    if matches!(event, AgentEvent::ToolStarted { .. }) {
+                        assert_eq!(probe.step.swap(2, Ordering::SeqCst), usize::from(reviewed));
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                turn.outcome == Outcome::Completed,
+                matches!(case, Case::Ordinary | Case::Approved),
+                "{case:?}: {:?}",
+                turn.error
+            );
+            match case {
+                Case::Declined | Case::Missing => assert!(turn.tool_records.is_empty()),
+                Case::Ordinary | Case::Approved => assert_eq!(probe.step.load(Ordering::SeqCst), 3),
+                _ => {
+                    assert_eq!(turn.tool_records[0].status, ToolStatus::Interrupted);
+                    assert_ne!(probe.step.load(Ordering::SeqCst), 3);
+                }
+            }
         }
     }
 
@@ -17706,7 +17978,7 @@ mod native_tool_ports {
             }
             fn execute_write<'a>(
                 &'a self,
-                mut call: NativeToolWrite<'a>,
+                mut call: NativeToolCall<'a>,
                 args: &'a Value,
             ) -> ToolFuture<'a> {
                 Box::pin(async move {
@@ -17935,32 +18207,60 @@ mod native_tool_ports {
         acknowledgements: AtomicUsize,
     }
     impl TurnJournal for DelayedAck {
-        fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
-            self.inner.begin(start)
+        fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
+            self.inner.begin(input)
         }
-        fn begin_with_context_projection<'a>(
-            &'a self,
-            start: TurnStart,
-            harness: Option<HarnessExecutionPin>,
-            capture: Option<PendingContextCapture>,
-            projection: Option<ContextProjection>,
-        ) -> JournalFuture<'a, ()> {
-            self.inner
-                .begin_with_context_projection(start, harness, capture, projection)
+        fn start_invocation(
+            &self,
+            turn: u64,
+            start: InvocationStart,
+        ) -> JournalFuture<'_, JournalAppend> {
+            self.inner.start_invocation(turn, start)
         }
-        fn validate_context_for_segment<'a>(
-            &'a self,
-            identity: &'a InvocationIdentity,
-            segment: Option<&'a AuthoritySegment>,
-        ) -> JournalFuture<'a, ()> {
-            self.inner.validate_context_for_segment(identity, segment)
+        fn validate_context<'a>(&'a self, check: ContextCheck<'a>) -> JournalFuture<'a, ()> {
+            self.inner.validate_context(check)
         }
-        fn prepare_context_for_segment<'a>(
+        fn prepare_context<'a>(
             &'a self,
-            identity: &'a InvocationIdentity,
-            segment: Option<&'a AuthoritySegment>,
+            read: ContextRead<'a>,
         ) -> JournalFuture<'a, PreparedContextBlocks> {
-            self.inner.prepare_context_for_segment(identity, segment)
+            self.inner.prepare_context(read)
+        }
+        fn owner_incarnation(&self) -> Option<&str> {
+            self.inner.owner_incarnation()
+        }
+        fn requires_output_gate(&self) -> JournalFuture<'_, bool> {
+            self.inner.requires_output_gate()
+        }
+        fn wants_retry_projection(&self) -> bool {
+            self.inner.wants_retry_projection()
+        }
+        fn confirm_settled_tools(&self, turn: u64) -> JournalFuture<'_, bool> {
+            self.inner.confirm_settled_tools(turn)
+        }
+        fn retry_tool_turn(&self) -> Option<u64> {
+            self.inner.retry_tool_turn()
+        }
+        fn bind_event_input(&self, id: &str) -> aw_agent_core::Result<()> {
+            self.inner.bind_event_input(id)
+        }
+        fn clear_event_input(&self, id: &str) -> aw_agent_core::Result<()> {
+            self.inner.clear_event_input(id)
+        }
+        fn restore_input_sources(
+            &self,
+            history: &HistoryState,
+        ) -> aw_agent_core::Result<Option<input_history::RestoredInputs>> {
+            self.inner.restore_input_sources(history)
+        }
+        #[cfg(any(feature = "prompt-image", feature = "structured-output"))]
+        fn original_turn_options<'a>(
+            &'a self,
+            turn: u64,
+            identity: &'a InvocationIdentity,
+            prompt: &'a str,
+        ) -> Option<JournalFuture<'a, TurnOptions>> {
+            self.inner.original_turn_options(turn, identity, prompt)
         }
         fn invocation_scope(&self) -> aw_agent_core::Result<Option<InvocationScope>> {
             self.inner.invocation_scope()
@@ -17997,8 +18297,8 @@ mod native_tool_ports {
                 Ok(record)
             })
         }
-        fn finish<'a>(&'a self, turn: Turn) -> JournalFuture<'a, ()> {
-            self.inner.finish(turn)
+        fn finish<'a>(&'a self, end: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
+            self.inner.finish(end)
         }
         fn acknowledge<'a>(&'a self, note: String) -> JournalFuture<'a, ()> {
             self.inner.acknowledge(note)

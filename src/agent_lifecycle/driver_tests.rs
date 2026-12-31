@@ -1,9 +1,8 @@
 use super::*;
 use aw_agent_core::{
-    provider::{CompletionFuture, DeltaSink, Provider},
-    AccountDescriptor, CompletionMeta, ContextFuture, ContextInput, ContextProgram,
-    ContextProjection, ExtensionRegistry, Hook, HookContext, HookEvent, HookFlow, HookFuture,
-    HookStage, Message, Role, Usage,
+    AccountDescriptor, ContextFuture, ContextInput, ContextProgram, ContextProjection,
+    ExtensionRegistry, Hook, HookContext, HookEvent, HookFlow, HookFuture, HookStage, Message,
+    ModelCall, ModelFuture, ModelOutput, ModelReply, Provider, Role, Usage,
 };
 use aw_agent_kernel::hook_contract::Continuation;
 use rmcp::{
@@ -127,12 +126,9 @@ struct GatedProvider {
 }
 
 impl Provider for GatedProvider {
-    fn stream<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let model = call.request().model();
         Box::pin(async move {
             self.prompts.lock().unwrap().push(messages.to_vec());
             self.models.lock().unwrap().push(model.to_owned());
@@ -141,14 +137,11 @@ impl Provider for GatedProvider {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
-            sink("root task complete")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Usage {
-                    input_tokens: Some(3),
-                    output_tokens: Some(2),
-                },
-            })
+            out.text("root task complete")?;
+            Ok(ModelReply::answer(Usage {
+                input_tokens: Some(3),
+                output_tokens: Some(2),
+            }))
         })
     }
 }

@@ -2586,10 +2586,10 @@ async fn revoke_browser_invite(
         return Err(ApiError(StatusCode::UNAUTHORIZED, "owner pairing expired"));
     }
     if cmd.trust
-        && !auth
+        && auth
             .invite
             .as_ref()
-            .is_some_and(|i| Some(i.id.to_string()) == cmd.invite_id)
+            .is_none_or(|i| Some(i.id.to_string()) != cmd.invite_id)
     {
         return Err(ApiError(StatusCode::CONFLICT, "invitation already changed"));
     }
@@ -4456,7 +4456,7 @@ async fn admit_prompt(
             } else {
                 None
             };
-            let publish = |event: &AgentEvent| {
+            let mut publish = |event: &AgentEvent| {
                 match event {
                     AgentEvent::Started { turn_id, .. } if actor_input.is_some() => {
                         #[cfg(target_os = "linux")]
@@ -4487,6 +4487,8 @@ async fn admit_prompt(
                     .owner
                     .run_web_input(&mut agent, &selected, run_id, token, publish);
                 #[cfg(target_os = "linux")]
+                let drive = std::pin::pin!(drive);
+                #[cfg(target_os = "linux")]
                 let drive = composer_input::question::drive(responder, drive);
                 #[cfg(target_os = "linux")]
                 let drive = approval::drive(approval, drive);
@@ -4495,25 +4497,31 @@ async fn admit_prompt(
                     .ok_or(Error::Storage("accepted web Input produced no Turn"))
             } else {
                 agent
-                    .prompt_from(
-                        &selected,
-                        command.prompt,
+                    .generate_from(
                         source,
-                        &aw_agent_core::TurnOptions::default(),
+                        aw_agent_core::Generate::text(&command.prompt)
+                            .using(&selected)
+                            .deliver(&mut publish),
                         token.cancelled(),
-                        publish,
+                        |_| {},
                     )
                     .await
+                    .map(aw_agent_core::Generation::into_turn)
             }
         };
-        #[cfg(all(feature = "surfaces", target_os = "linux"))]
-        let run = workspace::files::observe(&driver_app, run_id, run);
-        let result = std::panic::AssertUnwindSafe(run)
-            .catch_unwind()
-            .await
-            .unwrap_or(Err(Error::Storage(
-                "native execution panicked; restart and inspect durable receipt",
-            )));
+        // The Actor driver is large. Move only a pinned borrow through the
+        // task-local and panic wrappers, then drop the driver before settlement.
+        let result = {
+            let run = std::pin::pin!(run);
+            #[cfg(all(feature = "surfaces", target_os = "linux"))]
+            let run = workspace::files::observe(&driver_app, run_id, run);
+            std::panic::AssertUnwindSafe(run)
+                .catch_unwind()
+                .await
+                .unwrap_or(Err(Error::Storage(
+                    "native execution panicked; restart and inspect durable receipt",
+                )))
+        };
         let mut result = match (result, &actor_input, &persistence) {
             (Err(error), Some(input), Some(p)) => {
                 let (input, p, request) = (input.clone(), p.clone(), command.request_id);
@@ -5211,7 +5219,8 @@ mod tests {
         include!("web/publication_http_measure.rs");
     }
     use aw_agent_core::{
-        AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Message, Provider,
+        AgentOptions, ModelCall, ModelFuture, ModelIntent, ModelOutput, ModelReply, Provider,
+        RequestSupport,
     };
     use axum::body::{to_bytes, Body};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5304,19 +5313,11 @@ mod tests {
 
     struct Echo(Arc<AtomicUsize>);
     impl Provider for Echo {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                sink("hi <script> nope")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    ..Default::default()
-                })
+                out.text("hi <script> nope")?;
+                Ok(ModelReply::answer(Default::default()))
             })
         }
     }
@@ -7130,24 +7131,16 @@ mod tests {
 
         struct Script;
         impl Provider for Script {
-            fn supports_tools(&self) -> bool {
-                true
+            fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+                intent.text(true)
             }
-            fn stream<'a>(
+
+            fn invoke<'a>(
                 &'a self,
-                _: &'a [Message],
-                _: &'a str,
-                _: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
-                Box::pin(async { Err(Error::Protocol("expected Tool provider")) })
-            }
-            fn stream_tools<'a>(
-                &'a self,
-                messages: &'a [Message],
-                _: &'a str,
-                _: &'a [ToolSpec],
-                sink: &'a mut DeltaSink<'_>,
+                call: ModelCall<'a>,
+                out: &'a mut ModelOutput<'_>,
             ) -> ModelFuture<'a> {
+                let messages = call.request().messages();
                 Box::pin(async move {
                     if messages
                         .last()
@@ -7164,27 +7157,17 @@ mod tests {
                                 .count(),
                             1
                         );
-                        sink("done")?;
-                        Ok(ModelReply {
-                            meta: CompletionMeta {
-                                finish_reason: "stop".into(),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        })
+                        out.text("done")?;
+                        Ok(ModelReply::answer(Default::default()))
                     } else {
-                        Ok(ModelReply {
-                            meta: CompletionMeta {
-                                finish_reason: "tool_calls".into(),
-                                ..Default::default()
-                            },
-                            tool_calls: vec![ToolCall {
+                        ModelReply::calls(
+                            vec![ToolCall {
                                 id: "parent-1".into(),
                                 name: "parent_read".into(),
                                 arguments: json!({}),
                             }],
-                            provider_context: None,
-                        })
+                            Default::default(),
+                        )
                     }
                 })
             }

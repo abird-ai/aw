@@ -1,0 +1,439 @@
+//! Finite generation. Media stays with the caller, never the text transcript.
+use crate::{AgentEvent, DeltaSink, Error, Outcome, ProviderSelection, Result, Turn, TurnOptions};
+#[cfg(feature = "prompt-image")]
+use crate::{PromptMedia, PromptPart};
+pub use aw_agent_kernel::message::ContentType;
+use std::{borrow::Cow, ops::Range};
+
+/// A borrowed, validated in-memory payload. No implicit fetch or replay.
+#[cfg(feature = "prompt-image")]
+#[derive(Clone, Copy, Debug)]
+pub struct MediaRef<'a>(&'a PromptMedia);
+
+#[cfg(feature = "prompt-image")]
+impl<'a> MediaRef<'a> {
+    pub fn kind(self) -> ContentType {
+        // PromptMedia already checked the container tracks, not just the signature.
+        match self.0.mime_type().split_once('/') {
+            Some(("image", _)) => ContentType::Image,
+            Some(("audio", _)) => ContentType::Audio,
+            Some(("video", _)) => ContentType::Video,
+            _ => ContentType::Binary,
+        }
+    }
+
+    pub fn descriptor(self) -> &'a aw_tools::media::MediaDescriptor {
+        self.0.descriptor()
+    }
+
+    pub fn bytes(self) -> &'a [u8] {
+        self.0.bytes()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Part<'a> {
+    Text(&'a str),
+    #[cfg(feature = "prompt-image")]
+    Media(MediaRef<'a>),
+}
+
+impl<'a> Part<'a> {
+    #[cfg(feature = "prompt-image")]
+    pub fn media(media: &'a PromptMedia) -> Self {
+        Self::Media(MediaRef(media))
+    }
+
+    pub fn kind(self) -> ContentType {
+        match self {
+            Self::Text(_) => ContentType::Text,
+            #[cfg(feature = "prompt-image")]
+            Self::Media(media) => media.kind(),
+        }
+    }
+}
+
+/// Allowed and required kinds, not a part count or an ordering constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputSpec {
+    allowed: u8,
+    required: u8,
+}
+
+fn bit(kind: ContentType) -> u8 {
+    1 << kind as u8
+}
+
+fn kinds(types: impl IntoIterator<Item = ContentType>) -> u8 {
+    types.into_iter().fold(0, |set, kind| set | bit(kind))
+}
+
+impl Default for OutputSpec {
+    fn default() -> Self {
+        Self::allow([ContentType::Text])
+    }
+}
+
+impl OutputSpec {
+    /// An empty set is rejected before admission, as is an unsupported format.
+    pub fn allow(types: impl IntoIterator<Item = ContentType>) -> Self {
+        Self {
+            allowed: kinds(types),
+            required: 0,
+        }
+    }
+
+    pub fn require(mut self, types: impl IntoIterator<Item = ContentType>) -> Result<Self> {
+        self.required = kinds(types);
+        if self.allowed == 0 || self.required & !self.allowed != 0 {
+            return Err(Error::Config("invalid required output kinds".into()));
+        }
+        Ok(self)
+    }
+
+    pub fn allows(self, kind: ContentType) -> bool {
+        self.allowed & bit(kind) != 0
+    }
+
+    pub fn requires(self, kind: ContentType) -> bool {
+        self.required & bit(kind) != 0
+    }
+
+    pub fn is_text(self) -> bool {
+        self.allowed == bit(ContentType::Text)
+    }
+
+    pub fn validate(self) -> Result<()> {
+        if self.allowed == 0 {
+            return Err(Error::Config("at least one output kind is required".into()));
+        }
+        if self.allows(ContentType::Binary)
+            || (!cfg!(feature = "prompt-image") && self.allows(ContentType::Image))
+            || (!cfg!(feature = "prompt-media")
+                && (self.allows(ContentType::Audio) || self.allows(ContentType::Video)))
+        {
+            return Err(Error::Unavailable("unsupported output format"));
+        }
+        Ok(())
+    }
+}
+
+enum Input<'a> {
+    Text(&'a str),
+    Parts(&'a [Part<'a>]),
+}
+
+pub(crate) type Delivery<'a> = dyn FnMut(&AgentEvent) -> Result<()> + Send + 'a;
+
+/// One submission. Provider selection and delivery are not model settings.
+pub struct Generate<'a> {
+    input: Input<'a>,
+    options: Cow<'a, TurnOptions>,
+    pub(crate) selected: Option<&'a ProviderSelection>,
+    pub(crate) delivery: Option<&'a mut Delivery<'a>>,
+}
+
+impl TurnOptions {
+    /// SDK ingress for an existing options value. A nonempty prompt precedes its parts.
+    pub fn generate<'a>(&'a self, prompt: &'a str) -> Generate<'a> {
+        Generate {
+            options: Cow::Borrowed(self),
+            ..Generate::text(prompt)
+        }
+    }
+}
+
+impl<'a> Generate<'a> {
+    pub fn text(text: &'a str) -> Self {
+        Self {
+            input: Input::Text(text),
+            options: Cow::Owned(TurnOptions::default()),
+            selected: None,
+            delivery: None,
+        }
+    }
+
+    pub fn new(parts: &'a [Part<'a>]) -> Self {
+        Self {
+            input: Input::Parts(parts),
+            ..Self::text("")
+        }
+    }
+
+    pub fn using(mut self, selected: &'a ProviderSelection) -> Self {
+        self.selected = Some(selected);
+        self
+    }
+
+    /// Provider-specific controls, checked against the selected model at preflight.
+    pub fn settings(mut self, settings: impl Into<crate::GenerationSettings>) -> Self {
+        self.options.to_mut().generation = Some(settings.into());
+        self
+    }
+
+    pub fn output(mut self, spec: OutputSpec) -> Self {
+        self.options.to_mut().output = spec;
+        self
+    }
+
+    #[cfg(feature = "structured-output")]
+    pub fn schema(mut self, schema: &crate::OutputSchema) -> Self {
+        self.options.to_mut().output_schema = Some(schema.clone());
+        self
+    }
+
+    /// Opt into the existing fallible text event port, including provisional deltas.
+    /// This port cannot carry a non-text answer.
+    pub fn deliver(mut self, callback: &'a mut Delivery<'a>) -> Self {
+        self.delivery = Some(callback);
+        self
+    }
+
+    pub(crate) fn prepare(self) -> Result<(String, Cow<'a, TurnOptions>)> {
+        let prompt = match self.input {
+            Input::Text(text) => text,
+            Input::Parts([] | [Part::Text("")]) => {
+                return Err(Error::Config("empty generation input".into()));
+            }
+            Input::Parts([Part::Text(text)]) => *text,
+            #[cfg(feature = "prompt-image")]
+            Input::Parts(parts) => {
+                if parts.len() > TurnOptions::MAX_INPUT_PARTS {
+                    return Err(Error::Limit("at most 32 input parts per Turn"));
+                }
+                let mut remaining = crate::limits::MAX_PROMPT_BYTES;
+                let mut options = self.options;
+                options.to_mut().parts = parts
+                    .iter()
+                    .map(|part| match *part {
+                        Part::Text(text) => {
+                            remaining = remaining
+                                .checked_sub(text.len())
+                                .ok_or(Error::Limit("prompt exceeds 128 KiB"))?;
+                            Ok(PromptPart::Text(text.into()))
+                        }
+                        Part::Media(media) => Ok(PromptPart::Media(media.0.clone())),
+                    })
+                    .collect::<Result<_>>()?;
+                return Ok((String::new(), options));
+            }
+            #[cfg(not(feature = "prompt-image"))]
+            Input::Parts(_) => return Err(Error::Unavailable("ordered input is not enabled")),
+        };
+        if prompt.len() > crate::limits::MAX_PROMPT_BYTES {
+            return Err(Error::Limit("prompt exceeds 128 KiB"));
+        }
+        Ok((prompt.to_owned(), self.options))
+    }
+}
+
+#[derive(Debug)]
+enum StoredPart {
+    Text(Range<usize>),
+    #[cfg(feature = "prompt-image")]
+    Media(PromptMedia),
+}
+
+/// A Turn and, only on acceptance, the final round's ordered answer.
+#[derive(Debug)]
+pub struct Generation {
+    turn: Turn,
+    parts: Vec<StoredPart>,
+}
+
+impl Generation {
+    pub(crate) fn new(turn: Turn, content: Content) -> Self {
+        Self {
+            turn,
+            parts: content.parts,
+        }
+    }
+
+    pub fn turn(&self) -> &Turn {
+        &self.turn
+    }
+
+    /// Keep the text transcript and receipts, dropping any generated media.
+    pub fn into_turn(self) -> Turn {
+        self.turn
+    }
+
+    pub fn answer(&self) -> Option<Answer<'_>> {
+        if self.turn.outcome != Outcome::Completed {
+            return None;
+        }
+        Some(Answer {
+            text: &self.turn.context_messages.last()?.content,
+            parts: &self.parts,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Answer<'a> {
+    text: &'a str,
+    parts: &'a [StoredPart],
+}
+
+impl<'a> Answer<'a> {
+    pub fn parts(self) -> impl Iterator<Item = Part<'a>> {
+        let text = self.text;
+        self.parts
+            .is_empty()
+            .then_some(Part::Text(text))
+            .into_iter()
+            .chain(self.parts.iter().map(move |part| match part {
+                StoredPart::Text(range) => Part::Text(&text[range.clone()]),
+                #[cfg(feature = "prompt-image")]
+                StoredPart::Media(media) => Part::media(media),
+            }))
+    }
+}
+
+/// Ranges refer to the final assistant message, never accumulated progress.
+#[derive(Default)]
+pub(crate) struct Content {
+    parts: Vec<StoredPart>,
+    seen: u8,
+    text_bytes: usize,
+    split: bool,
+}
+
+impl Content {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.seen == 0
+    }
+
+    pub(crate) fn has_media(&self) -> bool {
+        self.seen & !bit(ContentType::Text) != 0
+    }
+
+    pub(crate) fn satisfies(&self, spec: OutputSpec) -> bool {
+        !self.is_empty() && self.seen & spec.required == spec.required
+    }
+
+    fn push(&mut self, part: StoredPart) -> Result<()> {
+        if self.parts.is_empty() && self.text_bytes != 0 {
+            self.parts.push(StoredPart::Text(0..self.text_bytes));
+        }
+        if self.parts.len() >= ModelOutput::MAX_PARTS {
+            return Err(Error::Limit("too many output parts"));
+        }
+        self.parts.push(part);
+        Ok(())
+    }
+
+    fn text(&mut self, bytes: usize) -> Result<()> {
+        let end = self.text_bytes + bytes;
+        if self.split {
+            self.push(StoredPart::Text(self.text_bytes..end))?;
+        } else if let Some(StoredPart::Text(range)) = self.parts.last_mut() {
+            range.end = end;
+        }
+        self.split = false;
+        self.text_bytes = end;
+        self.seen |= bit(ContentType::Text);
+        Ok(())
+    }
+}
+
+/// Synchronous bounded writer for exactly one provider attempt. A failed write
+/// poisons the attempt even if the provider ignores the returned error.
+pub struct ModelOutput<'s> {
+    sink: &'s mut DeltaSink<'s>,
+    spec: OutputSpec,
+    remaining: usize,
+    content: Content,
+    failure: Option<Error>,
+}
+
+impl<'s> ModelOutput<'s> {
+    pub const MAX_PARTS: usize = 32;
+
+    /// Direct callers have only a text destination.
+    pub fn new(sink: &'s mut crate::DeltaSink<'_>) -> Self {
+        Self::for_agent(sink, OutputSpec::default(), crate::limits::MAX_OUTPUT_BYTES)
+    }
+
+    pub(crate) fn for_agent(
+        sink: &'s mut DeltaSink<'_>,
+        spec: OutputSpec,
+        remaining: usize,
+    ) -> Self {
+        Self {
+            sink,
+            spec,
+            remaining,
+            content: Content::default(),
+            failure: None,
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.failure.is_some() {
+            Err(Error::Protocol("stream already rejected"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write(
+        &mut self,
+        kind: ContentType,
+        bytes: usize,
+        add: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        self.check()?;
+        let result = if !self.spec.allows(kind) {
+            Err(Error::Protocol("unexpected output kind"))
+        } else if bytes > self.remaining {
+            Err(Error::Limit(if kind == ContentType::Text {
+                "response text limit reached"
+            } else {
+                "response media limit reached"
+            }))
+        } else {
+            self.remaining -= bytes;
+            add(self)
+        };
+        if let Err(error) = result {
+            self.failure = Some(error);
+            return Err(Error::Protocol("stream callback rejected"));
+        }
+        Ok(())
+    }
+
+    /// Consecutive deltas extend the current text part.
+    pub fn text(&mut self, s: &str) -> Result<()> {
+        if s.is_empty() {
+            return self.check();
+        }
+        self.write(ContentType::Text, s.len(), |out| {
+            out.content.text(s.len())?;
+            (out.sink)(s)
+        })
+    }
+
+    /// Separate adjacent text parts without creating an empty part.
+    pub fn text_boundary(&mut self) -> Result<()> {
+        self.check()?;
+        self.content.split = !self.content.is_empty();
+        Ok(())
+    }
+
+    /// A complete, validated payload. No bytes pass through the text event port.
+    #[cfg(feature = "prompt-image")]
+    pub fn media(&mut self, media: aw_tools::media::PromptMedia) -> Result<()> {
+        let kind = MediaRef(&media).kind();
+        self.write(kind, media.bytes().len(), |out| {
+            out.content.push(StoredPart::Media(media))?;
+            out.content.seen |= bit(kind);
+            out.content.split = true;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn finish(self) -> (Content, Option<Error>) {
+        (self.content, self.failure)
+    }
+}

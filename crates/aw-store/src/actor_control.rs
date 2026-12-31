@@ -580,7 +580,7 @@ mod tests {
         store.actor_input_transition(&owner, &input, Input::Prepared, Input::Accepted)?;
         store.actor_input_transition(&owner, &input, Input::Accepted, Input::Dispatching)?;
         let (_, journal) = store.activate(&owner, &input.session_id, &input.branch_id)?;
-        journal.begin(turn_start(&owner)).await?;
+        journal.begin(turn_start(&owner).into()).await?;
         let prepare = |seq, limit| {
             store.actor_control_prepare_inner(
                 &owner,

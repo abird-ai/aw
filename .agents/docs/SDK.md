@@ -2,25 +2,49 @@
 
 ## Submit ordered text and media in Rust
 
-Enable `prompt-media` on `aw-agent-core` and `aw-providers` for stock HTTP delivery. Construct each `PromptMedia` from original file bytes. Cloning it shares the same immutable payload. For a PNG-only build, the `prompt-image` feature and the original `TurnOptions.image` field remain available without the extra image and container readers.
+Keep `agent.prompt(text, cancel, on_event)` for ordinary text. Use `generate`
+for explicit selection, schema, provider settings or ordered content.
+Enable `prompt-media` on `aw-agent-core` and `aw-providers` for the full set
+of accepted input formats. A `prompt-image` build supports the smaller image
+path. Validate original bytes once; cloned media share immutable storage.
 
 ```rust
-use aw_agent_core::{PromptMedia, PromptPart, TurnOptions};
+use aw_agent_core::{Generate, Part, PromptMedia};
 
-let options = TurnOptions {
-    parts: vec![
-        PromptPart::Media(PromptMedia::from_bytes(before_jpeg)?),
-        PromptPart::Text("Here is the updated screen.".into()),
-        PromptPart::Media(PromptMedia::from_bytes(after_webp)?),
-    ],
-    ..Default::default()
-};
-let turn = agent.prompt_with_options(
-    "Compare the two screenshots.", &options, std::future::pending(), |_| Ok(())
-).await?;
+let before = PromptMedia::from_bytes(before_jpeg)?;
+let after = PromptMedia::from_bytes(after_webp)?;
+let parts = [
+    Part::Text("Compare the two screenshots."),
+    Part::media(&before),
+    Part::Text("Here is the updated screen."),
+    Part::media(&after),
+];
+let request = Generate::new(&parts).using(&selection);
+let result = agent.generate(request, std::future::pending(), |_| {}).await?;
+if let Some(answer) = result.answer() {
+    for part in answer.parts() {
+        // Final content only, in logical order.
+    }
+}
 ```
 
-A nonempty ordinary prompt precedes the explicit parts. Pass `""` for a media-first message. The provider receives those parts on the original user message on each model round of the Turn. A custom provider can locate it with `options.projected_user_message(context.turn_id, messages)` after context hooks have run. Text history contains the explicit text and a MIME label for each media part. The original bytes are scoped to this Turn. Supply them again to give a later Turn access. SDK callers using exhaustive struct literals should add the new fields or use `..Default::default()` for `TurnOptions` and `ModelFacts`. For durable input, the private browser owner pins the bytes to an Actor Input and the journal resolves them for the original Turn. The direct SDK options above apply to in-memory submissions. [Durable browser input](BROWSER-WORKSPACE.md#attach-media-to-a-private-prompt)
+- Default output is text. For an explicitly capable in-memory provider, use
+  `request.output(OutputSpec::allow([Text, Audio]).require([Audio])?)`
+  with `aw_agent_core::{OutputSpec, ContentType::{Text, Audio}}`. This permits
+  audio alone or audio with text; neither a caption nor progress counts as
+  audio. A stock text codec does not acquire mixed output support just
+  because it accepts media input. No automatic storage or remote transfer.
+- `result.turn()` retains the outcome and receipts even on a returned failure.
+  `answer()` is absent unless the final round completed successfully. A
+  successful API return is not proof of acceptance. Never assemble a final
+  answer from previews or treat a text projection as the complete mixed result.
+- `TurnOptions::generate(prompt)` converts existing SDK options at ingress.
+  A nonempty ordinary prompt precedes the explicit parts. Begin with a media
+  part directly in `Generate::new` for media-first input. The provider locates
+  the original user message with `options.projected_user_message(context.turn_id,
+  messages)`, including on follow-ups. History carries text and MIME labels,
+  not authority to send those bytes on a later Turn. Durable media input
+  requires the [original private Actor Input](BROWSER-WORKSPACE.md#attach-media-to-a-private-prompt).
 
 For [OpenRouter inline audio and video](../../crates/aw-providers/README.md#send-inline-media-to-openrouter),
 use `openrouter` or `openrouter-responses`. A generic OpenAI-compatible
@@ -33,7 +57,7 @@ JPEG parts, or send the images alone. The interleaved example above needs
 a different adapter. Text after an image, extra text parts, audio and
 video are rejected, not flattened. The Ollama Cloud preset stays text-only.
 
-`selection.validate_turn_options(&options)` checks the adapter and its recorded model facts without a network request. An application can use this to decide whether to offer transcription, frame sampling or another model. `agent.prompt_as_with_options` submits through the explicitly selected provider and repeats admission against its current grant. Unknown model capabilities can still produce a refusal from the endpoint. The [CLI matrix](CLI.md#r12--machine-readable-stdout-and-stdio-rpc) lists the supported media for each stock adapter.
+`selection.validate_turn_options(&options)` checks the adapter and its recorded model facts without a network request. An application can use this to decide whether to offer transcription, frame sampling or another model. `agent.generate(request.using(&selection), cancel, observe)` submits through the explicitly selected provider and repeats admission against its current grant. Unknown model capabilities can still produce a refusal from the endpoint. The [CLI matrix](CLI.md#r12--machine-readable-stdout-and-stdio-rpc) lists the supported media for each stock adapter.
 
 With the optional `structured-output` feature and a compatible Responses target, set `TurnOptions.output_schema` using `OutputSchema::from_slice(schema_bytes)`. Keep the selected schema and call `schema.answer(&turn)` to read the validated JSON or distinguish a refusal, incomplete response or validation failure. The invocation records retain reported usage.
 
@@ -41,6 +65,7 @@ For [one live HTTP Turn](#resolve-a-session-model-policy) on other compatible
 HTTP adapters, use the same schema plus a generation override:
 
 ```rust
+use aw_agent_core::TurnOptions;
 use aw_providers::config::{Protocol, RequestOptions};
 
 let mut options = TurnOptions::default().with_generation(RequestOptions {
@@ -259,15 +284,15 @@ For native direct-parent controls, `SessionStore::subagent_for_child_branch` che
 ## Filter private inputs in a live Agent
 
 Use `aw::input_history::{Origin, Source, View}` on a **trusted host**.
-Call `agent.prompt_from(&selection, prompt, source, &options, cancel, on_event)`
-instead of `prompt_as_with_options` when the host knows the submission path.
+Use `generate_from` with explicit selection when the host knows the submission path.
 For Actor Inputs, steer and interrupt, `AgentSessionController::with_input_sources`
 resolves the exact Turn and authority segment. Return the default for missing
 evidence. Never infer human origin from the role, principal or text.
 
 ```rust,ignore
 let source = Source::new(Origin::Automation).with_tags(["plugin:ralph".into()])?;
-agent.prompt_from(&selection, "continue", source, &options, cancel, on_event).await?;
+let request = options.generate("continue").using(&selection);
+agent.generate_from(source, request, cancel, observe).await?;
 let history = agent.input_history();
 let prompts = history.recall(agent.turns(), View::UserMessages, 128);
 for input in history.select(agent.turns(), View::Tag("plugin:ralph")) {
@@ -1678,7 +1703,7 @@ Use the profile constructors rather than struct literals. New optional fields
 `profile.resolve_capabilities(model)` performs no I/O. A false limit wins;
 positive local declarations never implement an absent encoder. Use
 `selection.supports_tools()?` for the authorized **selected** model, not
-`Provider::supports_tools()` (protocol only). A stale grant or failed
+the protocol capability alone. A stale grant or failed
 metadata callback is an error. Revocation during the protocol check stops
 the subsequent metadata lookup. HTTP adapters report alias-only resolution;
 no exact model pin or remote cancellation is inferred. Catalog reads overlay
@@ -1749,21 +1774,88 @@ let restored = session.with_session_policy(None)?;
   Use `profile.selected_compaction()` for the selected model's defaults
   before installing a live menu.
 
+### Port a Rust host
+
+The Rust source changes below do not change stored Turn, SQLite, JSONL
+or delegated wire formats. Migrate trait implementations and callers together.
+
+- Replace `prompt_as` and `prompt_*with_options` with `generate` using
+  `Generate::text` or `Generate::new`. Use `.using(&selection)` to pin the
+  caller's selection. Trusted hosts use `generate_from` with provenance and
+  explicit selection. Use `.deliver(&mut callback)` for fallible text delivery;
+  the ordinary observer cannot veto acceptance.
+- Replace `stream`, `stream_tools` and `invoke*` with one `Provider::invoke`.
+  Forward `ModelCall` without rebuilding authority from its context. Recheck
+  `call.revalidate()?` after waits and immediately before each send. Direct
+  execution carries no Agent authority; bound identity is not admission.
+- A text provider needs just the execution method. Override `preflight` to
+  accept additional requirements. A successful preflight does not grant
+  access to credentials, tools or private continuations.
+
+```rust
+use aw_agent_core::{ModelCall, ModelFuture, ModelOutput, ModelReply, Provider, Usage};
+
+struct Local;
+impl Provider for Local {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        Box::pin(async move {
+            call.revalidate()?;
+            out.text("Ready.")?;
+            Ok(ModelReply::answer(Usage::default()))
+        })
+    }
+}
+```
+
+- Use `out.text` for deltas, `text_boundary` for adjacent distinct text
+  parts and, with media enabled, `out.media` for a complete validated part.
+  Propagate writer errors. Return `Finish` via `ModelReply`, not an answer
+  body plus a second copy in the stream. `ModelReply::calls` checks a
+  nonempty batch; only Agent admission can authorise execution.
+- Return one `retry_projection` by `RetryKind` or `None`. Do not infer
+  opening eligibility from empty declarations. An exact projection is not
+  permission to retry.
+- `TurnJournal` takes `TurnAdmission`, `InvocationStart` and `TurnSettlement`
+  at separate transaction boundaries. Check `into_plain()?` before using a
+  plain journal. A prepared context read never consumes attachments. A
+  captured empty selection is not an uncaptured read. Reject unsupported
+  evidence before an effect, and preserve payment even if attachment fails.
+- Use `RoundPolicy` to shrink the eligible offer and check `Proposal::Calls`
+  or `Proposal::Final`. Enroll both approval and execution through
+  `NativeToolApproval`. A reviewed tool cannot fall back to ordinary execution.
+
+### Use a restricted sender
+
+- Build `aw_providers::PreparedRequest::new(profile, request, evidence)?`
+  from a borrowed `ModelRequest` with public text history and function
+  declarations. No credentials, private replay or dispatch authority. Use
+  `OrderedMessages::new(messages)?.groups()` to trim whole proposal/result
+  groups. Retain the original IDs and independently verify prior receipts.
+- Authorize the exact destination and body. After validating the HTTP
+  envelope, call `prepared.decoder(&mut observation, out)?`, then
+  `decoder.push(chunk)?` for each chunk and `decoder.finish()?` only on
+  clean EOF. Drop on cancellation or transport failure. Use a fresh
+  observation for each send, even for rejected or unconfirmed responses.
+- `ResponseEvidence::Protocol` uses native framing and finish rules.
+  `MeteredTokens` requires streamed Chat with usage. Stage text privately
+  if a correction is possible. `DecodedResponse::Rejected` carries a count
+  and fault, not executable calls. Discard rejected text, settle the send
+  separately and never infer retry permission from the fault.
+
 ### Override one request
 
 Use the selected HTTP profile and a memory-only Agent. No new client,
 catalog refresh or Session edit:
 
 ```rust
-use aw_agent_core::TurnOptions;
+use aw_agent_core::Generate;
 use aw_providers::config::RequestOptions;
 
 let request = RequestOptions { max_tokens: Some(768), ..Default::default() };
 let contract = session.resolve_request("writer", &request)?;
 let sources = session.explain_request("writer", &request)?;
-let options = TurnOptions::default().with_generation(request);
-let turn = agent.prompt_with_options("Review the diff", &options,
-    std::future::pending(), |_| Ok(())).await?;
+let request = Generate::text("Review the diff").settings(request);
+let result = agent.generate(request, std::future::pending(), |_| {}).await?;
 ```
 
 - Request settings: `max_tokens`, `temperature`, `reasoning_effort`,
@@ -1795,16 +1887,14 @@ let turn = agent.prompt_with_options("Review the diff", &options,
 - The original Turn retains these options across tool calls and explicitly
   allowed pre-dispatch retries. Later Turns and auxiliary calls do not.
   No durable Input, frozen harness, delegated transport or OAuth support.
-- Custom providers opt in via `Provider::validate_model_options` and
-  `invoke_with_options`. Read `options.generation::<YourSettings>()?`;
-  a type mismatch is an error. Never serialize arbitrary settings into
-  provider payloads or the journal.
-- For generation-bearing Turns, `Provider::validate_model_request` defaults
-  to `validate_model_options` and the usual recorded facts when needed.
-  An adapter can instead validate and return `Some(ModelFacts)` for this
-  request. Include all applicable limits: these facts replace the record
-  for media and tool checks. They are not an authorization grant.
-- With those facts, `Provider::request_tool_limit` can further restrict
+- Custom providers can define `From<YourSettings> for GenerationSettings`
+  using `GenerationSettings::new`, then accept `.settings(your_settings)`.
+  Inspect `intent.options().generation::<YourSettings>()?`
+  in `Provider::preflight` and use `call.request().options()` in `invoke`.
+  A mismatch is an error. Keep settings out of messages and journal records.
+  Preflight exposes only input descriptors, never the prompt or media bytes.
+- `RequestSupport::text(supports_tools).with_facts(facts, limit)` replaces
+  recorded facts for this request. Use `ToolInputLimit` to restrict
   projected input to history only (no declarations) or no tools (no
   declarations, calls or results). Independently, setting
   `ModelFacts::requires_tool_continuation` to `Some(true)` requires private
@@ -1824,7 +1914,7 @@ use aw_providers::catalog::Cache;
 let admitted = Cache::default_user()?.admit_request(&session, "writer", request)?;
 let observed_at = admitted.fetched_at();
 let caps = admitted.contract().capabilities;
-let options = TurnOptions::default().with_generation(admitted);
+let request = Generate::text("Review the diff").settings(admitted);
 ```
 
 - Offline selection may resolve the configured key. Requires discovery
@@ -2217,7 +2307,7 @@ Two independently bound Agents can share a counter in one process. Register the
 (owner, namespace, key, `SharedService` scope, schema and semantics). Declare the
 State as a direct dependency of each selected Toolset. Each Agent needs its own
 Write grant and `PreparedHarness::bind_state_writer`; never copy a writer from
-one Agent to the other. Inside the admitted Tool, `NativeToolWrite::snapshot`
+one Agent to the other. Inside `Tool::execute_write`, `NativeToolCall::snapshot`
 then `replace` publishes only against that exact base. A stale base conflicts.
 If another writer holds the publisher, either operation returns
 `Conflict("publication is busy")` instead of waiting under the Tool and Actor
@@ -4091,7 +4181,7 @@ No SQLite, HTTP, filesystem, IPC, browser, new model loop or credentials are add
 
 Core context dependencies provide SHA-256 utilities, not a database/HTTP/UI implementation.
 
-`ContextBlock` identifies Import or Compaction and its insertion index, source node/artifact, text and exact dependency refs. `HistoryState` version2 retains completed/unsuccessful attempts and ordered blocks; legacy version1 must contain no blocks. The host obtains an authorized projection from the store, never from client-authored grant metadata. `TurnJournal` adds defaultable `validate_context`, `validate_context_as`, `additional_context` and `requires_output_gate` hooks; the SQLite journal implements source/account checks, one-shot consumption and derived-output fencing.
+`ContextBlock` identifies Import or Compaction and its insertion index, source node/artifact, text and exact dependency refs. `HistoryState` version2 retains completed/unsuccessful attempts and ordered blocks; legacy version1 must contain no blocks. The host obtains an authorized projection from the store, never from client-authored grant metadata. `TurnJournal` adds defaultable `validate_context`, `prepare_context` and `requires_output_gate` hooks; the SQLite journal implements source/account checks, one-shot consumption and derived-output fencing.
 
 `SummaryInput` describes an immutable store plan, focus, materialized evidence, complete dependency manifest and bounds. `SummaryExecutor::execute(selection, input, journal, cancellation)` uses the **requester's** permitted account; it invokes no tools and no main Agent prompt. `Agent::summary_executor()` carries the existing trusted extensions. `Extension::before_summary` defaults to the before-prompt gate on the focus; `after_summary` can deny candidate publication. Native hooks are trusted and cooperative, not isolated arbitrary plugins.
 
@@ -4133,11 +4223,12 @@ use aw_agent_core::{InvocationContext, DelegatedBinding};
 // DelegatedBinding { account_id, executor_id }
 ```
 
-`Provider::invoke(context, messages, model, tools, sink)` defaults to the prior `stream_tools` implementation. Local providers need not implement a new transport. A delegated Bridge overrides it and refuses unscoped legacy `stream` calls. The actual session journal's `invocation_scope()` defaults to None for old/custom memory hosts; the SQLite handle returns its stable session and branch. The Agent records the existing model-start intent before polling the provider.
+The delegated Bridge requires the original invocation identity through
+`Provider::invoke(call, out)`. It refuses a direct call. The actual session journal's `invocation_scope()` defaults to None for old/custom memory hosts; the SQLite handle returns its stable session and branch. The Agent records the existing model-start intent before polling the provider.
 
 `ProviderAccounts::register_delegated(descriptor, adapter)` is a trusted host API: it validates a personal/user-device descriptor, verifies the adapter's declared account/executor match and refuses local-executor labels or replacement accounts. `Provider::delegated_binding()` is a declared native contract, not cryptographic proof. The ordinary register path rejects remote or delegated handles rather than silently treating them as locally held secrets.
 
-Each submitted prompt still uses `ProviderAccounts::select(actor, account, model)` and `Agent::prompt_as`. A host must authenticate and authorize the actor/session/context first. Shared history and peer co-editing confer no provider authority. Existing normal registration/revocation and before-prompt/tool hooks remain.
+Each submitted prompt still uses `ProviderAccounts::select(actor, account, model)` and `Agent::generate` with `.using(&selection)`. A host must authenticate and authorize the actor/session/context first. Shared history and peer co-editing confer no provider authority. Existing normal registration/revocation and before-prompt/tool hooks remain.
 
 ## Owner embedding
 

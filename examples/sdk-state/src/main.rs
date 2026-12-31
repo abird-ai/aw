@@ -1,27 +1,20 @@
 //! Separate consumer of the headless SDK + storage. Fixture output, not inference.
 use aw_agent_core::{
-    Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Message, PrincipalId,
-    Provider, Result,
+    Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput, ModelReply, PrincipalId, Provider,
+    Result,
 };
 use aw_store::{SessionBinding, SessionStore};
 use std::{future::pending, sync::Arc};
 struct Fixture;
 impl Provider for Fixture {
-    fn stream<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
         Box::pin(async move {
-            sink(&format!(
+            out.text(&format!(
                 "[SDK fixture, not an LLM] {} context messages.",
                 messages.len()
             ))?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                ..Default::default()
-            })
+            Ok(ModelReply::answer(Default::default()))
         })
     }
 }

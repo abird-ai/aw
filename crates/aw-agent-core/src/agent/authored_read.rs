@@ -297,17 +297,17 @@ impl<'a> NativeReadPort<'a> {
         arguments: serde_json::Value,
     ) -> Result<&ToolRecord> {
         let name = binding.name.as_str();
-        let (tool, spec) = self
+        let registered = self
             .access
             .agent
             .tools
             .get(name)
             .ok_or(Error::Denied("authored target is unavailable"))?;
         // Do not reenter a scoped Tool through its ordinary callback.
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tool.authored_read_scope()))
-            .map_err(|_| Error::Denied("authored target scope panicked"))?
-            .is_some()
-        {
+        if !matches!(
+            registered.native_dispatch()?,
+            tool::NativeDispatch::Ordinary
+        ) {
             return Err(Error::Denied(
                 "recursive authored dispatch is not supported",
             ));
@@ -318,9 +318,10 @@ impl<'a> NativeReadPort<'a> {
                 self.parent.turn_id,
                 self.machine.calls_used()
             ),
-            name: spec.name.clone(),
+            name: registered.spec.name.clone(),
             arguments,
         };
+        let tool = &registered.tool;
         let argument_bytes = call.validated_argument_bytes()?;
         tool.validate(&call.arguments)?;
         let ceiling = self
@@ -400,7 +401,7 @@ impl<'a> NativeReadPort<'a> {
         drop(guard);
         let output = result?;
         output.validate_with_limit(ceiling)?;
-        let output = bounded_tool_output(output, budget);
+        let output = output.bounded(budget)?;
         self.trace
             .push(portable_step(self.machine.settle_effect())?);
         let record = &mut self.records[index];

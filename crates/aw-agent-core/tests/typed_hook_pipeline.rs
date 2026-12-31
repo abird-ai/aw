@@ -15,49 +15,27 @@ struct FixtureProvider {
     contexts: Arc<Mutex<Vec<Vec<Message>>>>,
 }
 impl Provider for FixtureProvider {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("tool-capable provider expected")) })
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        _: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.contexts.lock().unwrap().push(messages.to_vec());
             if messages.last().is_some_and(|m| m.role == Role::Tool) {
-                sink("completed")?;
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "stop".into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })
+                out.text("completed")?;
+                Ok(ModelReply::answer(Default::default()))
             } else {
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "tool_calls".into(),
-                        ..Default::default()
-                    },
-                    tool_calls: vec![ToolCall {
+                ModelReply::calls(
+                    vec![ToolCall {
                         id: "call1".into(),
                         name: "read".into(),
                         arguments: json!({}),
                     }],
-                    ..Default::default()
-                })
+                    Default::default(),
+                )
             }
         })
     }
@@ -505,47 +483,25 @@ impl Tool for RevisedTool {
 }
 struct RevisedProvider;
 impl Provider for RevisedProvider {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("expected typed tool invocation")) })
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        history: &'a [Message],
-        _: &'a str,
-        _: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let history = call.request().messages();
         Box::pin(async move {
             if history.last().is_some_and(|m| m.role == Role::Tool) {
-                sink("recognized tool response")?;
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "stop".into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })
+                out.text("recognized tool response")?;
+                Ok(ModelReply::answer(Default::default()))
             } else {
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "tool_calls".into(),
-                        ..Default::default()
-                    },
-                    tool_calls: vec![ToolCall {
+                ModelReply::calls(
+                    vec![ToolCall {
                         id: "candidate-1".into(),
                         name: "read".into(),
                         arguments: json!({"unsafe":true}),
                     }],
-                    ..Default::default()
-                })
+                    Default::default(),
+                )
             }
         })
     }
@@ -553,8 +509,14 @@ impl Provider for RevisedProvider {
 #[derive(Default)]
 struct RevisionAudit(Mutex<Vec<JournalEntry>>);
 impl TurnJournal for RevisionAudit {
-    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
+        Box::pin(async move { Ok(input.into_plain()?.1.into()) })
+    }
+    fn start_invocation(&self, _: u64, start: InvocationStart) -> JournalFuture<'_, JournalAppend> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(start.into_entry());
+            Ok(JournalAppend::Committed)
+        })
     }
     fn append<'a>(&'a self, _: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async move {
@@ -562,7 +524,7 @@ impl TurnJournal for RevisionAudit {
             Ok(())
         })
     }
-    fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+    fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
     fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {
@@ -696,4 +658,204 @@ async fn panicking_revision_policy_denies_without_started_effect() {
         event,
         JournalEntry::ToolStarted { .. } | JournalEntry::ToolRevised { .. }
     )));
+}
+
+struct PairedReads {
+    duplicate: bool,
+}
+impl Provider for PairedReads {
+    fn preflight(&self, _: ModelIntent<'_>) -> Result<RequestSupport> {
+        Ok(RequestSupport::text(true))
+    }
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        Box::pin(async move {
+            let request = call.request();
+            if request.messages().last().unwrap().role == Role::Tool {
+                assert!(request.tools().is_empty());
+                let results = request.messages().iter().filter(|m| m.role == Role::Tool);
+                assert!(results
+                    .map(|m| m.tool_call_id.as_deref())
+                    .eq([Some("first"), Some("second")]));
+                out.text("candidate answer")?;
+                return Ok(ModelReply::answer(Usage::default()));
+            }
+            assert!(matches!(request.tools(), [spec] if spec.name == "read"));
+            let read = |id: &str, arguments| ToolCall {
+                id: id.into(),
+                name: "read".into(),
+                arguments,
+            };
+            let second = if self.duplicate {
+                json!({"unsafe":true})
+            } else {
+                json!({})
+            };
+            ModelReply::calls(
+                vec![
+                    read("first", json!({"unsafe":true})),
+                    read("second", second),
+                ],
+                Usage::default(),
+            )
+        })
+    }
+}
+
+#[derive(Default)]
+struct IndependentReads(Mutex<Vec<&'static str>>);
+impl RoundPolicy for IndependentReads {
+    fn narrow(&self, round: Round<'_>, visible: NativeToolVisibility<'_>) -> Result<()> {
+        assert_eq!(round.identity.actor.as_str(), "local");
+        assert_eq!(round.turn_id, 1);
+        if round.number == 1 {
+            self.0.lock().unwrap().push("offer");
+            return visible.restrict_visible(&["read"]);
+        }
+        assert_eq!((round.number, round.remaining_calls), (2, 0));
+        assert!(matches!(round.declarations, [spec] if spec.name == "read"));
+        self.0.lock().unwrap().push("hide");
+        visible.restrict_visible(&[])?;
+        assert!(visible.restrict_visible(&["read"]).is_err());
+        Ok(())
+    }
+
+    fn check(&self, round: Round<'_>, proposal: Proposal<'_>) -> Result<()> {
+        match proposal {
+            Proposal::Calls(batch) => {
+                assert_eq!((round.number, round.remaining_calls), (1, 2));
+                assert!(matches!(round.declarations, [spec] if spec.name == "read"));
+                let [a, b] = batch.as_slice() else {
+                    panic!("missing sibling")
+                };
+                assert_eq!((a.id.as_str(), b.id.as_str()), ("first", "second"));
+                let phase = if a.arguments == json!({}) {
+                    "revised"
+                } else {
+                    "original"
+                };
+                self.0.lock().unwrap().push(phase);
+                if a.arguments == b.arguments {
+                    return Err(Error::Denied("dependent reads"));
+                }
+                Ok(())
+            }
+            Proposal::Final => {
+                assert_eq!((round.number, round.remaining_calls), (2, 0));
+                assert!(round.declarations.is_empty());
+                self.0.lock().unwrap().push("final");
+                Err(Error::Denied("final veto"))
+            }
+        }
+    }
+}
+
+fn paired_builder(duplicate: bool, policy: Arc<IndependentReads>) -> AgentBuilder {
+    Agent::builder(
+        Arc::new(PairedReads { duplicate }),
+        AgentOptions::new("p", "m"),
+    )
+    .tool_policy(ToolPolicy {
+        max_tool_calls: 2,
+        ..Default::default()
+    })
+    .round_policy(policy)
+}
+
+#[tokio::test]
+async fn round_policy_veto_receipts_original_group_before_any_revision_or_intent() -> Result<()> {
+    for duplicate in [true, false] {
+        // With distinct arguments, RemoveFlag makes the effective pair dependent.
+        let policy = Arc::new(IndependentReads::default());
+        let revisions = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let audit = Arc::new(RevisionAudit::default());
+        let mut agent = paired_builder(duplicate, policy.clone())
+            .hook(RemoveFlag)
+            .tool_revision_policy(Arc::new(RemoveUnsafe(
+                revisions.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            )))
+            .build()?;
+        agent.register_host_tool(Arc::new(RevisedTool(ran.clone())))?;
+        agent.load_history(HistoryState::default(), Some(audit.clone()))?;
+        let turn = agent.prompt("read both", pending(), |_| Ok(())).await?;
+        assert_eq!(turn.outcome, Outcome::Failed);
+        assert!(turn.error.as_deref().unwrap().contains("dependent reads"));
+        assert_eq!(turn.invocations.len(), 1);
+        assert!(ran.lock().unwrap().is_empty());
+        assert_eq!(revisions.load(Ordering::SeqCst), usize::from(!duplicate));
+        let checks = policy.0.lock().unwrap();
+        if duplicate {
+            assert_eq!(checks.as_slice(), ["offer", "original"]);
+        } else {
+            assert_eq!(checks.as_slice(), ["offer", "original", "revised"]);
+        }
+        let original = &turn.context_messages[1].tool_calls;
+        assert_eq!(original.len(), 2);
+        assert_eq!(original[0].arguments, json!({"unsafe":true}));
+        assert_eq!(turn.tool_records.len(), 2);
+        let entries = audit.0.lock().unwrap();
+        let denials = entries.iter().filter_map(|entry| match entry {
+            JournalEntry::ToolDenied { record } => Some(&record.call),
+            JournalEntry::ToolStarted { .. } | JournalEntry::ToolRevised { .. } => panic!("vetoed"),
+            _ => None,
+        });
+        assert!(denials.eq(original.iter()));
+        assert!(turn
+            .tool_records
+            .iter()
+            .zip(original)
+            .all(|(r, call)| r.status == ToolStatus::Denied && &r.call == call));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn round_policy_freezes_empty_follow_up_and_vetoes_only_the_valid_answer() -> Result<()> {
+    let policy = Arc::new(IndependentReads::default());
+    let mut agent = paired_builder(false, policy.clone()).build()?;
+    agent.register_host_tool(Arc::new(RevisedTool(Default::default())))?;
+    let result = agent
+        .generate(Generate::text("read"), pending(), |_| {})
+        .await?;
+    let turn = result.turn();
+    assert!(result.answer().is_none());
+    assert_eq!(turn.outcome, Outcome::Failed);
+    assert!(turn.error.as_deref().unwrap().contains("final veto"));
+    assert_eq!(
+        policy.0.lock().unwrap().as_slice(),
+        ["offer", "original", "hide", "final"]
+    );
+    assert_eq!(turn.invocations.len(), 2);
+    assert_eq!(
+        turn.invocations[0].tool_declarations,
+        Some(ToolDeclarationEvidence::from_specs(&agent.tool_specs())?)
+    );
+    assert_eq!(
+        turn.invocations[1].tool_declarations,
+        Some(ToolDeclarationEvidence::from_specs(&[])?)
+    );
+    assert_eq!(turn.tool_records.len(), 2);
+    assert!(turn
+        .tool_records
+        .iter()
+        .all(|r| r.status == ToolStatus::Succeeded));
+    Ok(())
+}
+
+#[tokio::test]
+async fn round_policy_cannot_offer_an_ungranted_tool_before_admission() -> Result<()> {
+    let policy = Arc::new(IndependentReads::default());
+    let mut agent = paired_builder(false, policy.clone())
+        .tool(RevisedTool(Default::default()))
+        .build()?;
+    let error = agent
+        .prompt("read", pending(), |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Denied(_)));
+    assert_eq!(policy.0.lock().unwrap().as_slice(), ["offer"]);
+    assert!(agent.turns().is_empty());
+    Ok(())
 }

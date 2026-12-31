@@ -1,6 +1,6 @@
 use super::*;
 use crate::agent_lifecycle::{HostAgentClose, RootAgentClose};
-use aw_agent_core::{provider::ModelFuture, ModelReply, TurnJournal, TurnStart};
+use aw_agent_core::{TurnJournal, TurnStart};
 use aw_tools_adapter::events::{EventRouter, EventRouterSlot};
 
 /// The bound driver must pick up a normal EventInput with no manual scan or poll.
@@ -14,30 +14,19 @@ async fn general_subscription_wakes_a_live_recipient() {
     }
     struct Recipient(tokio::sync::mpsc::UnboundedSender<String>);
     impl Provider for Recipient {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(
+            &self,
+            intent: aw_agent_core::ModelIntent<'_>,
+        ) -> aw_agent_core::Result<aw_agent_core::RequestSupport> {
+            intent.text(true)
         }
-        fn stream_tools<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            messages: &'a [Message],
-            model: &'a str,
-            _: &'a [ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
-        ) -> ModelFuture<'a> {
-            Box::pin(async move {
-                Ok(ModelReply {
-                    meta: self.stream(messages, model, sink).await?,
-                    tool_calls: vec![],
-                    provider_context: None,
-                })
-            })
-        }
-        fn stream<'a>(
-            &'a self,
-            messages: &'a [Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+            call: aw_agent_core::ModelCall<'a>,
+            out: &'a mut aw_agent_core::ModelOutput<'_>,
+        ) -> aw_agent_core::ModelFuture<'a> {
+            let messages = call.request().messages();
             Box::pin(async move {
                 let prompt = messages
                     .iter()
@@ -45,11 +34,8 @@ async fn general_subscription_wakes_a_live_recipient() {
                     .find(|m| m.role == aw_agent_core::Role::User)
                     .unwrap();
                 self.0.send(prompt.content.clone()).unwrap();
-                sink("received")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Default::default(),
-                })
+                out.text("received")?;
+                Ok(aw_agent_core::ModelReply::answer(Default::default()))
             })
         }
     }
@@ -153,11 +139,14 @@ async fn general_subscription_wakes_a_live_recipient() {
         .activate(&actor, &source.session_id, &source.branch_id)
         .unwrap();
     journal
-        .begin(TurnStart {
-            turn_id: ctx.turn_id,
-            prompt: "publish".into(),
-            identity: ctx.identity.clone(),
-        })
+        .begin(
+            TurnStart {
+                turn_id: ctx.turn_id,
+                prompt: "publish".into(),
+                identity: ctx.identity.clone(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let publication = EventRouter::publish(router.as_ref(), &ctx, "#ready", None, None).unwrap();

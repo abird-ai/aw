@@ -943,7 +943,7 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                 .as_ref()
                 .and_then(|agent| agent.execution_binding())
                 .cloned();
-            let on_event = move |event: &AgentEvent| {
+            let mut on_event = move |event: &AgentEvent| {
                 events.change(|s| {
                     if event_enabled {
                         let session = event_session.clone();
@@ -1067,17 +1067,18 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                     ))
                 } else {
                     agent
-                        .prompt_from(
-                            &selected,
-                            prompt,
+                        .generate_from(
                             source.attribution(),
-                            &aw_agent_core::TurnOptions::default(),
+                            aw_agent_core::Generate::text(&prompt)
+                                .using(&selected)
+                                .deliver(&mut on_event),
                             async move {
                                 tokio::select! {_=cancel.cancelled()=>{},_=crate::interrupt()=>{}}
                             },
-                            on_event,
+                            |_| {},
                         )
                         .await
+                        .map(aw_agent_core::Generation::into_turn)
                 }
             };
             #[cfg(target_os = "linux")]
@@ -1455,22 +1456,20 @@ mod branch_reader_tests {
     }
 
     fn prompt_host(root: &Path, bound: bool) -> Result<(Host, Projection)> {
-        use aw_agent_core::{CompletionFuture, CompletionMeta, DeltaSink, Message, Provider};
+        use aw_agent_core::{
+            ModelCall, ModelFuture, ModelOutput, ModelReply, Provider,
+        };
 
         struct Reply(&'static str);
         impl Provider for Reply {
-            fn stream<'a>(
+            fn invoke<'a>(
                 &'a self,
-                _: &'a [Message],
-                _: &'a str,
-                sink: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
+                _: ModelCall<'a>,
+                out: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
                 Box::pin(async move {
-                    sink(self.0)?;
-                    Ok(CompletionMeta {
-                        finish_reason: "stop".into(),
-                        ..Default::default()
-                    })
+                    out.text(self.0)?;
+                    Ok(ModelReply::answer(Default::default()))
                 })
             }
         }
@@ -1510,50 +1509,38 @@ mod branch_reader_tests {
     fn prompt_observes_resolved_batch_nodes_only_for_the_bound_reader() -> Result<()> {
         use crate::workspace::files::{Browser, Content, Grant};
         use aw_agent_core::{
-            CompletionFuture, CompletionMeta, DeltaSink, Message, ModelFuture, ModelReply,
-            Provider, Role, ToolCall, ToolSpec,
+            ModelCall, ModelFuture, ModelIntent, ModelOutput, ModelReply,
+            Provider, RequestSupport, Role, ToolCall,
         };
         use aw_workspace::ScopeId;
 
         struct Read;
         impl Provider for Read {
-            fn supports_tools(&self) -> bool {
-                true
+            fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+                intent.text(true)
             }
-            fn stream<'a>(
+
+            fn invoke<'a>(
                 &'a self,
-                _: &'a [Message],
-                _: &'a str,
-                _: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
-                Box::pin(async { Err(Error::Protocol("expected tool request")) })
-            }
-            fn stream_tools<'a>(
-                &'a self,
-                messages: &'a [Message],
-                _: &'a str,
-                _: &'a [ToolSpec],
-                sink: &'a mut DeltaSink<'_>,
+                call: ModelCall<'a>,
+                out: &'a mut ModelOutput<'_>,
             ) -> ModelFuture<'a> {
+                let messages = call.request().messages();
                 Box::pin(async move {
                     let done = messages.last().is_some_and(|m| m.role == Role::Tool);
-                    let mut reply = ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: if done { "stop" } else { "tool_calls" }.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    };
                     if done {
-                        sink("done")?;
+                        out.text("done")?;
+                        Ok(ModelReply::answer(Default::default()))
                     } else {
-                        reply.tool_calls.push(ToolCall {
-                            id: "parent".into(),
-                            name: "batch".into(),
-                            arguments: serde_json::json!({"ops":[["read",{"path":"alias"}]]}),
-                        });
+                        ModelReply::calls(
+                            vec![ToolCall {
+                                id: "parent".into(),
+                                name: "batch".into(),
+                                arguments: serde_json::json!({"ops":[["read",{"path":"alias"}]]}),
+                            }],
+                            Default::default(),
+                        )
                     }
-                    Ok(reply)
                 })
             }
         }
@@ -2003,16 +1990,15 @@ mod branch_reader_tests {
         source: PromptSource,
         refused: bool,
     ) -> Result<()> {
-        use aw_agent_core::{CompletionFuture, DeltaSink, Message, Provider};
+        use aw_agent_core::{ModelCall, ModelFuture, ModelOutput, Provider};
 
         struct Lost(bool);
         impl Provider for Lost {
-            fn stream<'a>(
+            fn invoke<'a>(
                 &'a self,
-                _: &'a [Message],
-                _: &'a str,
-                _: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
+                _: ModelCall<'a>,
+                _: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
                 Box::pin(async move {
                     Err(if self.0 {
                         Error::BeforeDispatch("refused")

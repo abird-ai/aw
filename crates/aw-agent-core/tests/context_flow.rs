@@ -32,47 +32,33 @@ struct Fixture {
     hang: bool,
 }
 impl Provider for Fixture {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async {
-            Err(Error::Protocol(
-                "fixture requires identity-aware summary call",
-            ))
-        })
-    }
-    fn invoke<'a>(
-        &'a self,
-        ctx: &'a InvocationContext,
-        m: &'a [Message],
-        _: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let tools = call.request().tools();
         Box::pin(async move {
+            let ctx = call.context().ok_or(Error::Protocol(
+                "fixture requires identity-aware summary call",
+            ))?;
             assert!(tools.is_empty());
-            assert_eq!(m.len(), 2);
+            assert_eq!(messages.len(), 2);
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.contexts.lock().unwrap().push(ctx.clone());
             if self.hang {
                 return pending::<Result<ModelReply>>().await;
             }
             if !self.empty {
-                sink("Source n_source: ")?;
-                sink("the test failed; no rerun is claimed.")?;
+                out.text("Source n_source: ")?;
+                out.text("the test failed; no rerun is claimed.")?;
             }
-            Ok(ModelReply {
-                meta: CompletionMeta {
+            ModelReply::from_parts(
+                CompletionMeta {
                     finish_reason: if self.incomplete { "length" } else { "stop" }.into(),
                     usage: Usage {
                         input_tokens: Some(10),
                         output_tokens: Some(6),
                     },
                 },
-                tool_calls: if self.tool {
+                if self.tool {
                     vec![ToolCall {
                         id: "bad".into(),
                         name: "bash".into(),
@@ -81,8 +67,8 @@ impl Provider for Fixture {
                 } else {
                     vec![]
                 },
-                provider_context: None,
-            })
+                None,
+            )
         })
     }
 }
@@ -148,13 +134,16 @@ impl SummaryJournal for Journal {
 // Native summary preparation requires its original Turn journal. These calls
 // must remain unreachable: summary admission belongs to SummaryJournal.
 impl TurnJournal for Journal {
-    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
+    fn begin(&self, _: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
         Box::pin(async { panic!("summary must not begin a Turn") })
+    }
+    fn start_invocation(&self, _: u64, _: InvocationStart) -> JournalFuture<'_, JournalAppend> {
+        panic!("unexpected Turn invocation")
     }
     fn append<'a>(&'a self, _: u64, _: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async { panic!("summary must not append Turn history") })
     }
-    fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+    fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async { panic!("summary must not finish a Turn") })
     }
     fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {

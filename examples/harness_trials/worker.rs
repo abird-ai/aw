@@ -2,12 +2,11 @@
 use super::{invoice, Host, Site};
 use aw::actor_owner;
 use aw_agent_core::{
-    provider::{CompletionFuture, DeltaSink, InvocationContext, Provider},
-    AccountDescriptor, Agent, AgentOptions, ComponentVersion, ContextFuture, ContextInput,
-    ContextProgram, ContextProjection, Error, ExtensionRegistry, LoopStrategy, Message,
-    ModelFuture, ModelReply, NativeAgentState, NativeStateWriter, NativeToolWrite, Result, Role,
-    StateContract, StateScope, Tool, ToolCall, ToolContext, ToolEffect, ToolFuture, ToolOutput,
-    ToolSpec,
+    provider::Provider, AccountDescriptor, Agent, AgentOptions, ComponentVersion, ContextFuture,
+    ContextInput, ContextProgram, ContextProjection, Error, ExtensionRegistry, LoopStrategy,
+    ModelCall, ModelFuture, ModelIntent, ModelOutput, ModelReply, NativeAgentState,
+    NativeStateWriter, NativeToolCall, RequestSupport, Result, Role, StateContract, StateScope,
+    Tool, ToolCall, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec,
 };
 use aw_control::{
     inference::InferenceTargetRef, ComponentBinding, ComponentRef, ComponentRole, HarnessBinding,
@@ -63,28 +62,18 @@ impl Offline {
 }
 
 impl Provider for Offline {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
 
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("expected a tool-capable invocation")) })
-    }
-
-    fn invoke<'a>(
-        &'a self,
-        ctx: &'a InvocationContext,
-        messages: &'a [Message],
-        selected: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let selected = call.request().model();
+        let tools = call.request().tools();
         Box::pin(async move {
+            let ctx = call
+                .context()
+                .ok_or(Error::Protocol("expected a tool-capable invocation"))?;
             self.attempts.fetch_add(1, Ordering::Relaxed);
             let target = model();
             let who = &ctx.identity;
@@ -94,39 +83,39 @@ impl Provider for Offline {
             assert_eq!(who.inference_executor, target.inference_executor);
             assert!(messages.iter().all(|m| !m.content.contains("judge-only:")));
             if tools.iter().any(|spec| spec.name == invoice::SUM) || tools.is_empty() {
-                return invoice::invoke(self, messages, tools, sink);
+                return invoice::invoke(self, messages, tools, &mut |s| out.text(s));
             }
             let last = messages.last().ok_or(Error::Protocol("missing input"))?;
-            let mut reply = ModelReply::default();
-            reply.meta.finish_reason = match last.role {
+            // This provider has no tokenizer. Never fabricate token coverage.
+            let usage = Default::default();
+            match last.role {
                 Role::User if matches!(tools, [spec] if spec.name == ADD) => {
                     let amount = last
                         .content
                         .strip_prefix("Add ")
                         .and_then(|n| n.parse::<u64>().ok())
                         .ok_or(Error::Protocol("expected Add N"))?;
-                    reply.tool_calls.push(ToolCall {
-                        id: format!("add-{}", last.id),
-                        name: ADD.into(),
-                        arguments: json!({"amount":amount}),
-                    });
-                    "tool_calls"
+                    ModelReply::calls(
+                        vec![ToolCall {
+                            id: format!("add-{}", last.id),
+                            name: ADD.into(),
+                            arguments: json!({"amount":amount}),
+                        }],
+                        usage,
+                    )
                 }
                 Role::Tool if last.name.as_deref() == Some(ADD) => {
                     if messages
                         .iter()
                         .any(|m| m.role == Role::System && m.content.contains(LABEL))
                     {
-                        sink("total=")?;
+                        out.text("total=")?;
                     }
-                    sink(&last.content)?;
-                    "stop"
+                    out.text(&last.content)?;
+                    Ok(ModelReply::answer(usage))
                 }
-                _ => return Err(Error::Protocol("unexpected offline input")),
+                _ => Err(Error::Protocol("unexpected offline input")),
             }
-            .into();
-            // This provider has no tokenizer. Never fabricate token coverage.
-            Ok(reply)
         })
     }
 }
@@ -167,7 +156,7 @@ impl Tool for Totals {
 
     fn execute_write<'a>(
         &'a self,
-        mut call: NativeToolWrite<'a>,
+        mut call: NativeToolCall<'a>,
         args: &'a Value,
     ) -> ToolFuture<'a> {
         Box::pin(async move {

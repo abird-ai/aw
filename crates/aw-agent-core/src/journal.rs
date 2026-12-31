@@ -2,6 +2,10 @@
 //! A successful acknowledgement must mean the record has been committed before
 //! the next billable/model/tool action. Observational callbacks are NOT a journal.
 use crate::{
+    input_history::Source as InputSource, retry::FailureEvidence, ContextProjection,
+    HarnessExecutionPin, PendingContextCapture, PreparedContextBlocks, ToolDeclarationEvidence,
+};
+use crate::{
     Error, InvocationIdentity, InvocationRecord, Message, PrincipalId, Result, ToolCall,
     ToolEffect, ToolRecord, ToolSource, ToolStatus, Turn,
 };
@@ -856,30 +860,298 @@ impl From<crate::input_history::Source> for AdmittedInputSource {
     }
 }
 
+impl std::fmt::Debug for AdmittedInputSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdmittedInputSource")
+    }
+}
+
+/// One opening transaction. A capture of zero blocks is still comparison evidence.
+pub struct TurnAdmission {
+    start: TurnStart,
+    source: InputSource,
+    harness: Option<HarnessExecutionPin>,
+    pending: Option<(PendingContextCapture, Option<ContextProjection>)>,
+    retry_projection: Option<[u8; 32]>,
+}
+
+impl From<TurnStart> for TurnAdmission {
+    fn from(start: TurnStart) -> Self {
+        Self {
+            start,
+            source: InputSource::default(),
+            harness: None,
+            pending: None,
+            retry_projection: None,
+        }
+    }
+}
+
+impl TurnAdmission {
+    pub fn with_source(mut self, source: InputSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    pub fn with_harness(mut self, harness: Option<HarnessExecutionPin>) -> Self {
+        self.harness = harness;
+        self
+    }
+
+    pub fn with_context(
+        mut self,
+        capture: Option<PendingContextCapture>,
+        projection: Option<ContextProjection>,
+    ) -> Result<Self> {
+        self.pending = match (capture, projection) {
+            (Some(capture), projection) => Some((capture, projection)),
+            (None, None) => None,
+            (None, Some(_)) => {
+                return Err(Error::Denied(
+                    "context projection requires an exact pending context capture",
+                ))
+            }
+        };
+        Ok(self)
+    }
+
+    pub fn with_retry_projection(mut self, projection: Option<[u8; 32]>) -> Self {
+        self.retry_projection = projection;
+        self
+    }
+
+    pub fn start(&self) -> &TurnStart {
+        &self.start
+    }
+    pub fn source(&self) -> &InputSource {
+        &self.source
+    }
+    pub fn harness(&self) -> Option<&HarnessExecutionPin> {
+        self.harness.as_ref()
+    }
+    pub fn capture(&self) -> Option<PendingContextCapture> {
+        self.pending.as_ref().map(|(capture, _)| *capture)
+    }
+    pub fn projection(&self) -> Option<&ContextProjection> {
+        self.pending.as_ref()?.1.as_ref()
+    }
+    pub fn retry_projection(&self) -> Option<[u8; 32]> {
+        self.retry_projection
+    }
+
+    /// Journals without comparison or selection support must refuse before admission.
+    pub fn into_plain(self) -> Result<(TurnStart, InputSource)> {
+        if self.projection().is_some() {
+            return Err(Error::Denied(
+                "journal does not support context projection admission",
+            ));
+        }
+        if self.pending.is_some() {
+            return Err(Error::Denied(
+                "journal does not support pending context admission",
+            ));
+        }
+        if self.harness.is_some() {
+            return Err(Error::Denied("journal does not support harness admission"));
+        }
+        if self.retry_projection.is_some() {
+            return Err(Error::Denied("journal does not support retry comparison"));
+        }
+        Ok((self.start, self.source))
+    }
+}
+
+/// Scope of a non-consuming pending-context read. A missing segment is not
+/// permission to fall back to a destination-only read.
+#[derive(Clone, Copy)]
+pub enum ContextRead<'a> {
+    Owner,
+    Destination(&'a InvocationIdentity),
+    Segment(&'a InvocationIdentity, Option<&'a AuthoritySegment>),
+}
+
+#[derive(Clone, Copy)]
+pub enum ContextCheck<'a> {
+    Owner,
+    Destination(&'a InvocationIdentity),
+    Segment(&'a InvocationIdentity, Option<&'a AuthoritySegment>),
+    Proposed {
+        identity: &'a InvocationIdentity,
+        prompt: &'a str,
+        harness: Option<&'a HarnessExecutionPin>,
+    },
+    /// Check the retained pin and current segment together, even if either is absent.
+    Admitted {
+        turn_id: u64,
+        identity: &'a InvocationIdentity,
+        prompt: &'a str,
+        harness: Option<&'a HarnessExecutionPin>,
+        segment: Option<&'a AuthoritySegment>,
+    },
+}
+
+impl<'a> From<ContextRead<'a>> for ContextCheck<'a> {
+    fn from(read: ContextRead<'a>) -> Self {
+        match read {
+            ContextRead::Owner => Self::Owner,
+            ContextRead::Destination(identity) => Self::Destination(identity),
+            ContextRead::Segment(identity, segment) => Self::Segment(identity, segment),
+        }
+    }
+}
+
+impl<'a> ContextCheck<'a> {
+    /// Unbound, single-owner journals cannot attest a harness or shared authority.
+    pub fn plain_identity(self) -> Result<Option<&'a InvocationIdentity>> {
+        match self {
+            Self::Owner => Ok(None),
+            Self::Proposed {
+                harness: Some(_), ..
+            }
+            | Self::Admitted {
+                harness: Some(_), ..
+            } => Err(Error::Denied("journal does not support harness admission")),
+            Self::Segment(_, Some(segment))
+            | Self::Admitted {
+                segment: Some(segment),
+                ..
+            } if segment.evidence.is_some() => {
+                Err(Error::Denied("journal does not support shared authority"))
+            }
+            Self::Destination(identity)
+            | Self::Segment(identity, _)
+            | Self::Proposed { identity, .. }
+            | Self::Admitted { identity, .. } => Ok(Some(identity)),
+        }
+    }
+}
+
+/// The proof belongs to this attempt only. Only Core can mark a start as
+/// following a settled opening refusal; this does not grant dispatch authority.
+#[derive(Clone, Debug)]
+pub struct InvocationStart {
+    ordinal: u32,
+    identity: InvocationIdentity,
+    tool_declarations: Option<ToolDeclarationEvidence>,
+    retry_projection: Option<[u8; 32]>,
+    opening_retry: bool,
+}
+
+impl InvocationStart {
+    pub fn new(
+        ordinal: u32,
+        identity: InvocationIdentity,
+        tool_declarations: Option<ToolDeclarationEvidence>,
+    ) -> Result<Self> {
+        if !(1..=crate::MAX_PROVIDER_ATTEMPTS_PER_TURN).contains(&ordinal) {
+            return Err(Error::Denied("invalid invocation ordinal"));
+        }
+        if let Some(evidence) = tool_declarations {
+            evidence.validate()?;
+        }
+        Ok(Self {
+            ordinal,
+            identity,
+            tool_declarations,
+            retry_projection: None,
+            opening_retry: false,
+        })
+    }
+
+    pub fn with_retry_projection(mut self, projection: Option<[u8; 32]>) -> Self {
+        self.retry_projection = projection;
+        self
+    }
+
+    pub(crate) fn after_opening_refusal(mut self, prior: &InvocationRecord) -> Result<Self> {
+        if prior.outcome != "not_dispatched"
+            || prior.ordinal.checked_add(1) != Some(self.ordinal)
+            || prior.identity != self.identity
+            || prior.tool_declarations != self.tool_declarations
+        {
+            return Err(Error::Denied("opening retry differs from settled refusal"));
+        }
+        self.opening_retry = true;
+        Ok(self)
+    }
+
+    pub fn ordinal(&self) -> u32 {
+        self.ordinal
+    }
+    pub fn identity(&self) -> &InvocationIdentity {
+        &self.identity
+    }
+    pub fn tool_declarations(&self) -> Option<ToolDeclarationEvidence> {
+        self.tool_declarations
+    }
+    pub fn is_opening_retry(&self) -> bool {
+        self.opening_retry
+    }
+    pub fn retry_projection(&self) -> Option<[u8; 32]> {
+        self.retry_projection
+    }
+    /// Original receipt for the owner's internal append, not a generic append input.
+    pub fn into_entry(self) -> JournalEntry {
+        JournalEntry::InvocationStarted {
+            ordinal: self.ordinal,
+            identity: self.identity,
+            tool_declarations: self.tool_declarations,
+        }
+    }
+}
+
+/// Private source of an incorporated update, indexed in the final trace.
+pub type InputUpdate = (usize, InputSource, Option<PrincipalId>);
+
+/// Settlement is factual, not permission to retry or attach the result.
+pub struct TurnSettlement<'a> {
+    turn: Turn,
+    failure: Option<FailureEvidence>,
+    updates: &'a [InputUpdate],
+}
+
+impl From<Turn> for TurnSettlement<'_> {
+    fn from(turn: Turn) -> Self {
+        Self::new(turn, None, &[])
+    }
+}
+
+impl<'a> TurnSettlement<'a> {
+    pub fn new(turn: Turn, failure: Option<FailureEvidence>, updates: &'a [InputUpdate]) -> Self {
+        Self {
+            turn,
+            failure,
+            updates,
+        }
+    }
+
+    pub fn into_parts(self) -> (Turn, Option<FailureEvidence>, &'a [InputUpdate]) {
+        (self.turn, self.failure, self.updates)
+    }
+}
+
 /// Only a committed intent permits entering the provider.
 #[must_use]
+#[derive(Debug)]
 pub enum JournalAppend {
     Committed,
     /// An autonomous opening retry was refused by the owner's chat budget.
     DeferredByBudget(Error),
 }
 
+impl JournalAppend {
+    pub fn require_commit(self) -> Result<()> {
+        match self {
+            Self::Committed => Ok(()),
+            Self::DeferredByBudget(reason) => Err(reason),
+        }
+    }
+}
+
 /// Trusted host implementation. Return errors instead of silently dropping
 /// records. Dropped futures/panics leave started records for explicit recovery;
 /// replaying journal data must NEVER invoke providers or tools.
 pub trait TurnJournal: Send + Sync {
-    /// Resolve ordered input from its original durable submission under the
-    /// current provider and Session authority. Ordinary text has no parts.
-    #[cfg(feature = "prompt-image")]
-    fn original_input_parts<'a>(
-        &'a self,
-        _turn_id: u64,
-        _identity: &'a InvocationIdentity,
-        _prompt: &'a str,
-    ) -> Option<JournalFuture<'a, Vec<crate::PromptPart>>> {
-        None
-    }
-
     /// Load the options pinned to the original Input under current Session authority.
     /// Defer the authorized read to the returned future. Represent any media as
     /// ordered parts whose text projects to `prompt`. Text-only journals skip the lookup.
@@ -890,112 +1162,23 @@ pub trait TurnJournal: Send + Sync {
         _identity: &'a InvocationIdentity,
         _prompt: &'a str,
     ) -> Option<JournalFuture<'a, crate::TurnOptions>> {
-        #[cfg(feature = "prompt-image")]
-        if let Some(parts) = self.original_input_parts(_turn_id, _identity, _prompt) {
-            return Some(Box::pin(async move {
-                Ok(crate::TurnOptions {
-                    parts: parts.await?,
-                    ..Default::default()
-                })
-            }));
-        }
         None
     }
 
-    /// Recheck exact harness custody before context or Prompt hooks run.
-    /// Legacy journals support only an explicitly unbound Agent.
-    fn validate_harness<'a>(
+    /// Recheck authority before any disclosure, including to host hooks.
+    fn validate_context<'a>(&'a self, check: ContextCheck<'a>) -> JournalFuture<'a, ()> {
+        Box::pin(async move { check.plain_identity().map(drop) })
+    }
+
+    /// Read ordered pending blocks and their comparison evidence under one
+    /// owner gate. Repeated preparation must never consume attachments.
+    fn prepare_context<'a>(
         &'a self,
-        _identity: &'a InvocationIdentity,
-        _prompt: &'a str,
-        harness: Option<&'a crate::HarnessExecutionPin>,
-    ) -> JournalFuture<'a, ()> {
+        read: ContextRead<'a>,
+    ) -> JournalFuture<'a, PreparedContextBlocks> {
         Box::pin(async move {
-            if harness.is_some() {
-                Err(Error::Denied("journal does not support harness admission"))
-            } else {
-                Ok(())
-            }
-        })
-    }
-
-    /// Recheck the selection of this already-admitted Turn, not a future default.
-    /// Journals without a separate admission lookup keep their existing check.
-    fn validate_admitted_harness<'a>(
-        &'a self,
-        _turn_id: u64,
-        identity: &'a InvocationIdentity,
-        prompt: &'a str,
-        harness: Option<&'a crate::HarnessExecutionPin>,
-    ) -> JournalFuture<'a, ()> {
-        self.validate_harness(identity, prompt, harness)
-    }
-
-    /// Authorize disclosure from this Turn under its retained pin and current segment.
-    /// Stores can check both in one snapshot; neither check alone permits delivery.
-    fn validate_admitted_context<'a>(
-        &'a self,
-        turn_id: u64,
-        identity: &'a InvocationIdentity,
-        prompt: &'a str,
-        harness: Option<&'a crate::HarnessExecutionPin>,
-        segment: Option<&'a AuthoritySegment>,
-    ) -> JournalFuture<'a, ()> {
-        Box::pin(async move {
-            self.validate_admitted_harness(turn_id, identity, prompt, harness)
-                .await?;
-            self.validate_context_for_segment(identity, segment).await
-        })
-    }
-
-    /// Commit the exact selection with the original Turn admission. There is no
-    /// fallback to legacy begin when the journal cannot retain this evidence.
-    fn begin_with_harness<'a>(
-        &'a self,
-        _start: TurnStart,
-        _harness: crate::HarnessExecutionPin,
-    ) -> JournalFuture<'a, ()> {
-        Box::pin(async { Err(Error::Denied("journal does not support harness admission")) })
-    }
-
-    /// Compare an explicitly captured pending set in the original admission
-    /// transaction, together with any exact harness pin and current authority.
-    /// Unsupported captures fail closed, including captures of an empty set.
-    fn begin_with_context<'a>(
-        &'a self,
-        start: TurnStart,
-        harness: Option<crate::HarnessExecutionPin>,
-        capture: Option<crate::PendingContextCapture>,
-    ) -> JournalFuture<'a, ()> {
-        Box::pin(async move {
-            if capture.is_some() {
-                return Err(Error::Denied(
-                    "journal does not support pending context admission",
-                ));
-            }
-            match harness {
-                Some(harness) => self.begin_with_harness(start, harness).await,
-                None => self.begin(start).await,
-            }
-        })
-    }
-
-    /// Admit an explicit selection/discard partition of the captured pending set.
-    /// Legacy journals cannot silently consume or record a different selection.
-    fn begin_with_context_projection<'a>(
-        &'a self,
-        start: TurnStart,
-        harness: Option<crate::HarnessExecutionPin>,
-        capture: Option<crate::PendingContextCapture>,
-        projection: Option<crate::ContextProjection>,
-    ) -> JournalFuture<'a, ()> {
-        Box::pin(async move {
-            if projection.is_some() {
-                return Err(Error::Denied(
-                    "journal does not support context projection admission",
-                ));
-            }
-            self.begin_with_context(start, harness, capture).await
+            self.validate_context(read.into()).await?;
+            Ok(PreparedContextBlocks::default())
         })
     }
 
@@ -1017,24 +1200,9 @@ pub trait TurnJournal: Send + Sync {
         None
     }
 
-    /// Return the committed opening source, including Unknown when a retry
-    /// lacks original evidence. Non-attributing journals pass the host source through.
-    #[doc(hidden)]
-    fn begin_with_input_source<'a>(
-        &'a self,
-        start: TurnStart,
-        harness: Option<crate::HarnessExecutionPin>,
-        capture: Option<crate::PendingContextCapture>,
-        projection: Option<crate::ContextProjection>,
-        source: crate::input_history::Source,
-        _retry_projection: Option<[u8; 32]>,
-    ) -> JournalFuture<'a, AdmittedInputSource> {
-        let admission = self.begin_with_context_projection(start, harness, capture, projection);
-        Box::pin(async move {
-            admission.await?;
-            Ok(source.into())
-        })
-    }
+    /// Compare and consume in the admission transaction. Return the committed
+    /// opening source, not a retry submitter's label.
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource>;
 
     /// Only the exact authorized projection. Some(empty) is authoritative;
     /// None is reserved for journals without durable attribution.
@@ -1046,62 +1214,6 @@ pub trait TurnJournal: Send + Sync {
         Ok(None)
     }
 
-    /// Current access/dependency gate before any host hook sees restored context.
-    fn validate_context(&self) -> JournalFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    /// Optional current-destination gate for derived context. This runs before
-    /// hooks see the prepared history; every inference round is checked again.
-    fn validate_context_as<'a>(
-        &'a self,
-        _identity: &'a InvocationIdentity,
-    ) -> JournalFuture<'a, ()> {
-        self.validate_context()
-    }
-    /// Current context/participation gate for one admitted authority segment.
-    /// Backends without shared-Session authority conservatively keep their
-    /// ordinary identity-aware validation.
-    fn validate_context_for_segment<'a>(
-        &'a self,
-        identity: &'a InvocationIdentity,
-        _segment: Option<&'a AuthoritySegment>,
-    ) -> JournalFuture<'a, ()> {
-        self.validate_context_as(identity)
-    }
-    fn additional_context(&self) -> JournalFuture<'_, Vec<crate::ContextBlock>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn additional_context_as<'a>(
-        &'a self,
-        _identity: &'a InvocationIdentity,
-    ) -> JournalFuture<'a, Vec<crate::ContextBlock>> {
-        self.additional_context()
-    }
-    fn additional_context_for_segment<'a>(
-        &'a self,
-        identity: &'a InvocationIdentity,
-        _segment: Option<&'a AuthoritySegment>,
-    ) -> JournalFuture<'a, Vec<crate::ContextBlock>> {
-        self.additional_context_as(identity)
-    }
-
-    /// Read the original ordered pending blocks and their admission capture
-    /// under the same owner gate. A captured read may repeat before a callback;
-    /// preparation does not consume attachments. Legacy journals supply no capture.
-    fn prepare_context_for_segment<'a>(
-        &'a self,
-        identity: &'a InvocationIdentity,
-        segment: Option<&'a AuthoritySegment>,
-    ) -> JournalFuture<'a, crate::PreparedContextBlocks> {
-        Box::pin(async move {
-            Ok(crate::PreparedContextBlocks {
-                blocks: self
-                    .additional_context_for_segment(identity, segment)
-                    .await?,
-                capture: None,
-            })
-        })
-    }
     fn requires_output_gate(&self) -> JournalFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }
@@ -1127,31 +1239,15 @@ pub trait TurnJournal: Send + Sync {
         Ok(())
     }
 
-    fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()>;
+    /// Ordinary receipts only. Reject `InvocationStarted` here; it must pass
+    /// through `start_invocation` and its exact budget and comparison checks.
     fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()>;
 
-    /// Record `InvocationStarted` with optional comparison evidence for this
-    /// exact attempt. The commitment is not authority to retry or dispatch.
-    fn append_invocation_start<'a>(
-        &'a self,
+    fn start_invocation(
+        &self,
         turn_id: u64,
-        entry: JournalEntry,
-        _retry_projection: Option<[u8; 32]>,
-    ) -> JournalFuture<'a, ()> {
-        self.append(turn_id, entry)
-    }
-
-    /// Same intent, immediately following a settled opening refusal. Only the
-    /// owner can distinguish a chat budget block from other admission errors.
-    fn append_opening_retry<'a>(
-        &'a self,
-        turn_id: u64,
-        entry: JournalEntry,
-        retry_projection: Option<[u8; 32]>,
-    ) -> JournalFuture<'a, JournalAppend> {
-        let start = self.append_invocation_start(turn_id, entry, retry_projection);
-        Box::pin(async move { start.await.map(|()| JournalAppend::Committed) })
-    }
+        start: InvocationStart,
+    ) -> JournalFuture<'_, JournalAppend>;
 
     /// Return the exact durably acknowledged authored intent record.
     /// Legacy journals cannot encode this evidence: never synthesize an Assistant.
@@ -1167,26 +1263,8 @@ pub trait TurnJournal: Send + Sync {
         })
     }
 
-    /// Private sources of incorporated updates, indexed in the final trace.
-    #[doc(hidden)]
-    fn finish_with_input_sources<'a>(
-        &'a self,
-        turn: Turn,
-        failure: Option<crate::retry::FailureEvidence>,
-        _updates: &[(usize, crate::input_history::Source, Option<PrincipalId>)],
-    ) -> JournalFuture<'a, ()> {
-        self.finish_with_failure(turn, failure)
-    }
-
-    /// Settlement-only evidence, never a new effect or an authorization.
-    fn finish_with_failure<'a>(
-        &'a self,
-        turn: Turn,
-        _failure: Option<crate::retry::FailureEvidence>,
-    ) -> JournalFuture<'a, ()> {
-        self.finish(turn)
-    }
-    fn finish<'a>(&'a self, turn: Turn) -> JournalFuture<'a, ()>;
+    /// Preserve paid settlement even if subsequent attachment loses authority.
+    fn finish<'a>(&'a self, end: TurnSettlement<'a>) -> JournalFuture<'a, ()>;
     fn acknowledge<'a>(&'a self, note: String) -> JournalFuture<'a, ()>;
 }
 
@@ -1440,7 +1518,7 @@ mod context_capture_tests {
 
     #[derive(Default)]
     struct Recorder {
-        admissions: Mutex<Vec<(u64, Option<HarnessExecutionPin>)>>,
+        admissions: Mutex<Vec<u64>>,
         reads: Mutex<Vec<String>>,
     }
 
@@ -1456,43 +1534,39 @@ mod context_capture_tests {
     }
 
     impl TurnJournal for Recorder {
-        fn additional_context_for_segment<'a>(
+        fn prepare_context<'a>(
             &'a self,
-            identity: &'a InvocationIdentity,
-            _: Option<&'a AuthoritySegment>,
-        ) -> JournalFuture<'a, Vec<ContextBlock>> {
+            read: ContextRead<'a>,
+        ) -> JournalFuture<'a, PreparedContextBlocks> {
             Box::pin(async move {
+                let ContextRead::Segment(identity, None) = read else {
+                    return Err(Error::Denied("expected segment check"));
+                };
                 self.reads.lock().unwrap().push(identity.account_id.clone());
-                Ok(vec![block()])
+                Ok(PreparedContextBlocks {
+                    blocks: vec![block()],
+                    capture: None,
+                })
             })
         }
 
-        fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
+        fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
             Box::pin(async move {
-                self.admissions.lock().unwrap().push((start.turn_id, None));
-                Ok(())
+                let (start, source) = input.into_plain()?;
+                self.admissions.lock().unwrap().push(start.turn_id);
+                Ok(source.into())
             })
         }
 
-        fn begin_with_harness<'a>(
-            &'a self,
-            start: TurnStart,
-            harness: HarnessExecutionPin,
-        ) -> JournalFuture<'a, ()> {
-            Box::pin(async move {
-                self.admissions
-                    .lock()
-                    .unwrap()
-                    .push((start.turn_id, Some(harness)));
-                Ok(())
-            })
+        fn start_invocation(&self, _: u64, _: InvocationStart) -> JournalFuture<'_, JournalAppend> {
+            panic!("preparation must not dispatch")
         }
 
         fn append<'a>(&'a self, _: u64, _: JournalEntry) -> JournalFuture<'a, ()> {
             Box::pin(async { Ok(()) })
         }
 
-        fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+        fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
             Box::pin(async { Ok(()) })
         }
 
@@ -1529,11 +1603,11 @@ mod context_capture_tests {
     }
 
     #[tokio::test]
-    async fn legacy_preparation_preserves_blocks_without_claiming_capture() {
+    async fn uncaptured_preparation_preserves_blocks_and_scope() {
         let journal = Recorder::default();
         let identity = start(1).identity;
         let prepared = journal
-            .prepare_context_for_segment(&identity, None)
+            .prepare_context(ContextRead::Segment(&identity, None))
             .await
             .unwrap();
         assert_eq!(
@@ -1545,73 +1619,55 @@ mod context_capture_tests {
     }
 
     #[tokio::test]
-    async fn explicit_capture_refuses_before_any_legacy_admission() {
+    async fn plain_journal_refuses_stronger_admission_before_recording() {
         let journal = Recorder::default();
-        // Even an all-zero fingerprint is explicit comparison data, never a
-        // sentinel for legacy behavior or an empty-set admission exemption.
-        for fingerprint in [[0; 32], [7; 32]] {
-            let capture = PendingContextCapture::new(fingerprint);
-            assert_eq!(capture.fingerprint(), &fingerprint);
-            for harness in [None, Some(harness())] {
-                assert!(matches!(
-                    journal
-                        .begin_with_context(start(1), harness.clone(), Some(capture))
-                        .await,
-                    Err(Error::Denied(
-                        "journal does not support pending context admission"
-                    ))
-                ));
-                assert!(matches!(
-                    journal
-                        .begin_with_context_projection(start(1), harness, Some(capture), None)
-                        .await,
-                    Err(Error::Denied(
-                        "journal does not support pending context admission"
-                    ))
-                ));
-            }
+        let owner: &dyn TurnJournal = &journal;
+        let capture = PendingContextCapture::new([0; 32]);
+        assert!(TurnAdmission::from(start(1))
+            .with_context(None, Some(ContextProjection::default()))
+            .is_err());
+        for input in [
+            TurnAdmission::from(start(1)).with_harness(Some(harness())),
+            TurnAdmission::from(start(1)).with_retry_projection(Some([0; 32])),
+            TurnAdmission::from(start(1))
+                .with_context(Some(capture), None)
+                .unwrap(),
+            TurnAdmission::from(start(1))
+                .with_context(Some(capture), Some(ContextProjection::default()))
+                .unwrap(),
+        ] {
+            assert!(matches!(owner.begin(input).await, Err(Error::Denied(_))));
         }
         assert!(journal.admissions.lock().unwrap().is_empty());
+        let source = InputSource::new(crate::input_history::Origin::Agent);
+        let input = TurnAdmission::from(start(1)).with_source(source.clone());
+        assert!(owner.begin(input).await.unwrap().0 == source);
+        assert_eq!(&*journal.admissions.lock().unwrap(), &[1]);
     }
 
-    #[tokio::test]
-    async fn explicit_projection_refuses_before_any_legacy_admission() {
-        let journal = Recorder::default();
-        for capture in [None, Some(PendingContextCapture::new([7; 32]))] {
-            for harness in [None, Some(harness())] {
-                assert!(matches!(
-                    journal
-                        .begin_with_context_projection(
-                            start(1),
-                            harness,
-                            capture,
-                            Some(crate::ContextProjection::default()),
-                        )
-                        .await,
-                    Err(Error::Denied(
-                        "journal does not support context projection admission"
-                    ))
-                ));
-            }
-        }
-        assert!(journal.admissions.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn uncaptured_admission_composes_original_harness_path() {
-        let journal = Recorder::default();
-        let exact = harness();
-        journal
-            .begin_with_context(start(1), None, None)
-            .await
-            .unwrap();
-        journal
-            .begin_with_context_projection(start(2), Some(exact.clone()), None, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            &*journal.admissions.lock().unwrap(),
-            &[(1, None), (2, Some(exact))]
-        );
+    #[test]
+    fn opening_retry_requires_the_exact_preceding_refusal() {
+        let identity = start(1).identity;
+        let mut prior = InvocationRecord {
+            ordinal: 1,
+            identity: identity.clone(),
+            tool_declarations: None,
+            meta: None,
+            outcome: "response_received".into(),
+            usage_verified: false,
+        };
+        let next = || InvocationStart::new(2, identity.clone(), None).unwrap();
+        assert!(!next().is_opening_retry());
+        assert!(next().after_opening_refusal(&prior).is_err());
+        prior.outcome = "not_dispatched".into();
+        assert!(next()
+            .after_opening_refusal(&prior)
+            .unwrap()
+            .is_opening_retry());
+        prior.ordinal = 2;
+        assert!(next().after_opening_refusal(&prior).is_err());
+        prior.ordinal = 1;
+        prior.identity.grant_revision += 1;
+        assert!(next().after_opening_refusal(&prior).is_err());
     }
 }

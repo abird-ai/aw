@@ -97,10 +97,8 @@ async fn get_json(request: reqwest::RequestBuilder, bytes_total: &mut usize) -> 
         }
         body.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&body)
-        .map_err(|_| Error::Protocol("invalid model discovery JSON"))?;
-
-    Ok(value)
+    aw_agent_core::json::object(&body, MAX_PAGE_BYTES, aw_agent_core::json::MAX_DEPTH)
+        .map_err(|_| Error::Protocol("invalid model discovery JSON"))
 }
 
 /// One public, exact-model query. No inference credential, cache mutation,

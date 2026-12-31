@@ -118,11 +118,17 @@ impl TurnOptions {
     }
 
     pub(crate) fn prepare_input(&self, leading: String) -> Result<(String, Cow<'_, Self>)> {
-        if self.parts.is_empty() {
+        if !self.has_input_parts() {
             return Ok((leading, Cow::Borrowed(self)));
         }
         self.check_parts(&leading)?;
         let mut options = Cow::Borrowed(self);
+        if self.image.is_some() {
+            let options = options.to_mut();
+            if let Some(image) = options.image.take() {
+                options.parts.push(PromptPart::Media(image.into()));
+            }
+        }
         if !leading.is_empty() {
             options.to_mut().parts.insert(0, PromptPart::Text(leading));
         }

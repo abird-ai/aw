@@ -9,7 +9,8 @@ use super::{
     backend::{ExplicitPathBackend, SecuredFilesystem},
     discovery, operations,
     request::{self, BinaryFormat, Request, RequestKind},
-    status, Filter, Kind, MAX_RENDER_BYTES, MAX_WALK_DEPTH,
+    status::{self, Primary, Status},
+    Filter, Kind, MAX_RENDER_BYTES, MAX_WALK_DEPTH,
 };
 use crate::{
     binary::PlanError as BinaryPlanError,
@@ -84,9 +85,8 @@ impl Limits {
             return Err(Error::Limit("invalid canonical direct-execution ceilings"));
         }
         let invalid = match tool {
-            super::schema::Tool::Read => {
-                !(1..=MAX_READ_WINDOW_BYTES).contains(&self.read_data_bytes)
-            }
+            super::schema::Tool::Read => !(crate::read::MIN_PAGE_BYTES..=MAX_READ_WINDOW_BYTES)
+                .contains(&self.read_data_bytes),
             super::schema::Tool::Bread => {
                 !(512..=MAX_RENDER_BYTES).contains(&self.binary_result_bytes)
                     || !(1..=MAX_READ_WINDOW_BYTES).contains(&self.binary_default_window)
@@ -142,6 +142,8 @@ pub enum Body {
 #[derive(Debug, Clone)]
 pub struct Output {
     pub body: Body,
+    /// Authoritative receipt and paging facts. The flags below are transport projections.
+    pub status: Status,
     pub is_error: bool,
     pub truncated: bool,
 }
@@ -201,67 +203,6 @@ pub fn project_read_text(
     .to_string()
 }
 
-#[cfg(feature = "batch")]
-fn receipt_primary(content: &str) -> Option<super::status::Primary> {
-    match content.split_whitespace().next()? {
-        "ok" => Some(super::status::Primary::Ok),
-        "unchanged" => Some(super::status::Primary::Unchanged),
-        "fail" => Some(super::status::Primary::Fail),
-        "mixed" => Some(super::status::Primary::Mixed),
-        "unknown" => Some(super::status::Primary::Unknown),
-        "skip" => Some(super::status::Primary::Skip),
-        _ => None,
-    }
-}
-
-/// Hosts share Graph status because dependencies use the exact primary and modifiers.
-#[cfg(feature = "batch")]
-pub fn graph_status(tool: super::schema::Tool, output: &Output) -> super::batch::Status {
-    let status_line = match &output.body {
-        Body::Read { status, .. } => status.as_deref(),
-        Body::Text(content) if output.truncated => content.lines().next_back().and_then(|line| {
-            let line = line.trim();
-            (line.starts_with("more ")
-                || line.starts_with("incomplete ")
-                || line.starts_with("mixed ")
-                || line.starts_with("… incomplete:"))
-            .then_some(line)
-        }),
-        Body::Text(_) | Body::Media { .. } => None,
-    };
-    let content = match &output.body {
-        Body::Text(content) => Some(content.as_str()),
-        Body::Read { data, .. } => Some(data.as_str()),
-        Body::Media { .. } => None,
-    };
-    let mut primary = if tool.action() != super::access::Action::Read {
-        content
-            .and_then(receipt_primary)
-            .unwrap_or(if output.is_error {
-                super::status::Primary::Fail
-            } else {
-                super::status::Primary::Ok
-            })
-    } else if output.is_error {
-        status_line
-            .and_then(receipt_primary)
-            .unwrap_or(super::status::Primary::Fail)
-    } else {
-        super::status::Primary::Ok
-    };
-    if output.is_error && primary == super::status::Primary::Ok {
-        primary = super::status::Primary::Fail;
-    }
-    let detail = status_line.unwrap_or_default();
-    super::batch::Status {
-        primary,
-        more: detail == "more" || detail.starts_with("more ") || detail.contains(" more "),
-        incomplete: detail.starts_with("incomplete ")
-            || detail.contains("incomplete=")
-            || detail.contains("incomplete:"),
-    }
-}
-
 impl Body {
     /// Consume a text result without copying the retained page. Typed media
     /// needs a host-specific transport and has no Graph text projection.
@@ -288,12 +229,52 @@ pub fn graph_text(output: &Output) -> Option<String> {
 }
 
 impl Output {
-    pub fn text(content: impl Into<String>) -> Self {
+    fn new(body: Body, status: Status) -> Self {
+        let is_error = status.primary.is_error();
+        let truncated =
+            status.more || status.incomplete || (is_error && matches!(body, Body::Read { .. }));
         Self {
-            body: Body::Text(content.into()),
-            is_error: false,
-            truncated: false,
+            body,
+            status,
+            is_error,
+            truncated,
         }
+    }
+
+    fn query(content: String, more: bool, incomplete: bool) -> Self {
+        Self::new(
+            Body::Text(content),
+            Status {
+                primary: Primary::Ok,
+                more,
+                incomplete,
+            },
+        )
+    }
+
+    fn read(page: crate::read::Page, numbered: bool) -> Self {
+        let next = page.next.map(|c| (c.line, c.byte));
+        Self::new(
+            Body::Read {
+                data: page.data,
+                status: status::read(next, page.io_fault),
+                next,
+                numbered,
+            },
+            Status {
+                primary: if page.io_fault {
+                    Primary::Mixed
+                } else {
+                    Primary::Ok
+                },
+                more: next.is_some(),
+                incomplete: false,
+            },
+        )
+    }
+
+    pub fn text(content: impl Into<String>) -> Self {
+        Self::new(Body::Text(content.into()), Status::new(Primary::Ok))
     }
     pub fn fail(message: impl AsRef<str>) -> Self {
         let message = message.as_ref();
@@ -305,11 +286,7 @@ impl Output {
         } else {
             format!("fail {message}")
         };
-        Self {
-            body: Body::Text(content),
-            is_error: true,
-            truncated: false,
-        }
+        Self::new(Body::Text(content), Status::new(Primary::Fail))
     }
 }
 
@@ -332,18 +309,13 @@ pub enum Error<E> {
 /// is `unknown`. Adapters may choose their own human-facing error detail, but
 /// dependency predicates must consume this exact status.
 #[cfg(feature = "batch")]
-pub fn graph_error_status<E>(error: &Error<E>) -> super::batch::Status {
-    use super::{batch::Status, status::Primary};
+pub fn graph_error_status<E>(error: &Error<E>) -> Status {
     let primary = match error {
         Error::PartialCommit(_) => Primary::Mixed,
         Error::UnknownCommit(_) => Primary::Unknown,
         Error::Invalid(_) | Error::Limit(_) | Error::Cancelled | Error::Backend(_) => Primary::Fail,
     };
-    Status {
-        primary,
-        more: false,
-        incomplete: false,
-    }
+    Status::new(primary)
 }
 
 fn walk_error<E>(error: super::walk::WalkError<E>) -> Error<E> {
@@ -402,7 +374,10 @@ fn operation_result<E>(
 ) -> Result<Output, Error<E>> {
     use operations::Error as E;
     match result {
-        Ok(primary) => Ok(Output::text(primary.as_str())),
+        Ok(primary) => Ok(Output::new(
+            Body::Text(primary.as_str().into()),
+            Status::new(primary),
+        )),
         Err(E::InvalidPath(_)) => Ok(Output::fail("invalid exact path")),
         Err(E::TooLarge) => Ok(Output::fail("file exceeds configured byte ceiling")),
         Err(E::InvalidText) => Ok(Output::fail(
@@ -494,10 +469,20 @@ fn fit_encoded_window<E>(
         Ok((rendered.len() <= budget).then_some(rendered))
     };
     if data.is_empty() {
+        if offset < total {
+            return Err(Error::Limit("binary read made no progress"));
+        }
         let rendered = fits(0)?.ok_or(Error::Limit(
             "binary page metadata exceeds configured result ceiling",
         ))?;
         return Ok(Output::text(rendered));
+    }
+    // At EOF the continuation disappears. A complete window can therefore
+    // fit even when no shorter prefix with its required footer would fit.
+    if total.checked_sub(offset) == Some(data.len() as u64) && data.len() <= budget {
+        if let Some(rendered) = fits(data.len())? {
+            return Ok(Output::text(rendered));
+        }
     }
     let mut low = 0usize;
     let mut high = data.len();
@@ -528,11 +513,7 @@ fn fit_encoded_window<E>(
     let next = offset
         .checked_add(kept as u64)
         .ok_or(Error::Limit("binary continuation offset overflow"))?;
-    Ok(Output {
-        body: Body::Text(rendered),
-        is_error: false,
-        truncated: next < total,
-    })
+    Ok(Output::query(rendered, next < total, false))
 }
 
 fn sha256_bytes(value: &str) -> Option<[u8; 32]> {
@@ -576,11 +557,11 @@ fn discovery_page<B: SecuredFilesystem + ExplicitPathBackend>(
     if let Some(slot) = observed {
         *slot = Some(FileFact::Listed(resolved.unwrap_or_default()));
     }
-    Ok(Output {
-        body: Body::Text(page.content),
-        is_error: false,
-        truncated: page.truncated,
-    })
+    Ok(Output::query(
+        page.content,
+        page.next_offset.is_some(),
+        page.progress.incomplete(),
+    ))
 }
 
 fn grep_backend_path<B: SecuredFilesystem + ExplicitPathBackend>(
@@ -739,11 +720,11 @@ where
                 cancelled,
             )
             .map_err(grep_error)?;
-            Ok(Output {
-                body: Body::Text(page.content),
-                is_error: false,
-                truncated: page.truncated,
-            })
+            Ok(Output::query(
+                page.content,
+                page.next_offset.is_some(),
+                page.incomplete.any(),
+            ))
         }
         RequestKind::Read(args) => {
             let path = backend
@@ -765,19 +746,7 @@ where
             if let Some(slot) = observed.filter(|_| !page.io_fault) {
                 *slot = Some(FileFact::Read(path));
             }
-            let partial = page.next.is_some() || page.io_fault;
-            let next = page.next.map(|c| (c.line, c.byte));
-            let status = partial.then(|| status::read(next, page.io_fault)).flatten();
-            Ok(Output {
-                body: Body::Read {
-                    data: page.data,
-                    status,
-                    next,
-                    numbered: args.numbered,
-                },
-                is_error: page.io_fault,
-                truncated: partial,
-            })
+            Ok(Output::read(page, args.numbered))
         }
         RequestKind::Write(args) => {
             let path = backend
@@ -849,11 +818,17 @@ where
         )),
         RequestKind::Remove(args) => {
             match operations::remove_paths(backend, &args.paths, args.recursive, cancelled) {
-                Ok(outcome) => Ok(Output {
-                    body: Body::Text(outcome.compact()),
-                    is_error: outcome.error(),
-                    truncated: false,
-                }),
+                Ok(outcome) => {
+                    let primary = if outcome.error() {
+                        Primary::Mixed
+                    } else {
+                        Primary::Ok
+                    };
+                    Ok(Output::new(
+                        Body::Text(outcome.compact()),
+                        Status::new(primary),
+                    ))
+                }
                 Err(error) => operation_result::<B::Error>(Err(error)),
             }
         }
@@ -879,14 +854,13 @@ where
                     limits.request.schema.binary_read_bytes,
                 )
                 .map_err(|_| Error::Invalid("unsupported or oversized typed media".into()))?;
-                Ok(Output {
-                    body: Body::Media {
+                Ok(Output::new(
+                    Body::Media {
                         path: args.path,
                         packet,
                     },
-                    is_error: false,
-                    truncated: false,
-                })
+                    Status::new(Primary::Ok),
+                ))
             } else {
                 let (data, total, _) = backend
                     .read_binary_window(&path, args.offset, limit, cancelled)
@@ -1024,38 +998,41 @@ mod tests {
 
     #[cfg(feature = "batch")]
     #[test]
-    fn graph_status_and_text_are_canonical_for_receipts_and_partial_reads() {
-        use super::super::{batch::Status, schema::Tool, status::Primary};
-        let mutation = Output::text("unchanged");
-        assert_eq!(
-            graph_status(Tool::Write, &mutation),
-            Status {
-                primary: Primary::Unchanged,
-                more: false,
-                incomplete: false,
-            }
-        );
-        assert_eq!(graph_text(&mutation).as_deref(), Some("unchanged"));
-
-        let read = Output {
-            body: Body::Read {
-                data: "a\n".into(),
-                status: Some("more line=2 byte=0".into()),
-                next: Some((2, 0)),
-                numbered: true,
-            },
-            is_error: false,
-            truncated: true,
+    fn dependencies_use_typed_receipts_and_modifiers_not_display_text() {
+        use super::super::batch::{Expr, Predicate};
+        let matches = |output: &Output, predicate| {
+            let condition = Expr::Atom { step: 1, predicate };
+            condition.evaluate(&[Some(output.status)]).unwrap()
         };
-        assert_eq!(
-            graph_status(Tool::Read, &read),
-            Status {
-                primary: Primary::Ok,
-                more: true,
-                incomplete: false,
-            }
+        let mut mutation = operation_result::<()>(Ok(Primary::Unchanged)).unwrap();
+        assert_eq!(graph_text(&mutation).as_deref(), Some("unchanged"));
+        mutation.body = Body::Text("unknown".into());
+        assert!(matches(&mutation, Predicate::Unchanged));
+        assert!(matches(&mutation, Predicate::Complete));
+        assert!(matches(&Output::fail("mixed wording"), Predicate::Fail));
+
+        let mut read = Output::read(
+            crate::read::Page {
+                data: "a\n".into(),
+                next: Some(crate::read::Cursor { line: 2, byte: 0 }),
+                io_fault: true,
+            },
+            true,
         );
+        assert!(read.truncated && read.is_error);
         assert!(graph_text(&read).unwrap().contains("more line=2 byte=0"));
+        let Body::Read { status, .. } = &mut read.body else {
+            panic!()
+        };
+        *status = Some("wording changed".into());
+        assert!(matches(&read, Predicate::Mixed));
+        assert!(matches(&read, Predicate::More));
+        assert!(!matches(&read, Predicate::Complete));
+
+        let page = Output::query("more offset=3\n".into(), false, true);
+        assert!(matches(&page, Predicate::Incomplete));
+        assert!(!matches(&page, Predicate::More));
+        assert!(!matches(&page, Predicate::Complete));
     }
 
     #[test]
@@ -1069,6 +1046,7 @@ mod tests {
             180,
         )
         .unwrap();
+        assert!(out.status.more && out.truncated && !out.is_error);
         let Body::Text(text) = out.body else {
             panic!("text result");
         };
@@ -1078,6 +1056,19 @@ mod tests {
             value["next_offset"].as_u64().unwrap(),
             5 + value["bytes"].as_u64().unwrap()
         );
+    }
+
+    #[test]
+    fn encoded_eof_fits_without_a_footer_and_never_repeats_an_offset() {
+        let format = BinaryFormat::Hex;
+        let full = encoded_window("f", b"ab", format, 0, 2).unwrap();
+        let out = fit_encoded_window::<()>("f", b"ab", format, 0, 2, full.len()).unwrap();
+        assert!(!out.status.more && !out.truncated);
+        assert_eq!(out.body.into_text().unwrap(), full);
+        assert!(matches!(
+            fit_encoded_window::<()>("f", &[], format, 0, 2, 512),
+            Err(Error::Limit(_))
+        ));
     }
 
     #[test]
@@ -1107,6 +1098,12 @@ mod tests {
             ..Limits::default()
         }
         .validate()
+        .is_err());
+        assert!(Limits {
+            read_data_bytes: crate::read::MIN_PAGE_BYTES - 1,
+            ..Limits::default()
+        }
+        .validate_for(super::super::schema::Tool::Read)
         .is_err());
         assert!(Limits {
             read_data_bytes: MAX_READ_WINDOW_BYTES + 1,

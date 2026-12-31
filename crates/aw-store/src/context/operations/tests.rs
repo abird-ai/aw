@@ -4,9 +4,8 @@ use crate::harness_binding::{
     HarnessActivationStart,
 };
 use aw_agent_core::{
-    AccountDescriptor, Agent, AgentOptions, CompletionMeta, DecisionPhase, HarnessExecutionPin,
-    Hook, HookContext, HookEvent, HookFlow, HookFuture, HookStage, SummaryExecutor, TurnJournal,
-    Usage,
+    AccountDescriptor, Agent, AgentOptions, DecisionPhase, HarnessExecutionPin, Hook, HookContext,
+    HookEvent, HookFlow, HookFuture, HookStage, SummaryExecutor, TurnJournal, Usage,
 };
 use std::{
     sync::atomic::{AtomicU8, Ordering},
@@ -96,27 +95,17 @@ struct NativeSummaryProvider {
 }
 
 impl aw_agent_core::Provider for NativeSummaryProvider {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [aw_agent_core::Message],
-        _: &'a str,
-        _: &'a mut aw_agent_core::DeltaSink<'_>,
-    ) -> aw_agent_core::CompletionFuture<'a> {
-        Box::pin(async {
-            Err(Error::Protocol(
-                "summary fixture requires original invocation",
-            ))
-        })
-    }
     fn invoke<'a>(
         &'a self,
-        invocation: &'a InvocationContext,
-        _: &'a [aw_agent_core::Message],
-        model: &'a str,
-        tools: &'a [aw_agent_core::ToolSpec],
-        sink: &'a mut aw_agent_core::DeltaSink<'_>,
+        call: aw_agent_core::ModelCall<'a>,
+        out: &'a mut aw_agent_core::ModelOutput<'_>,
     ) -> aw_agent_core::ModelFuture<'a> {
+        let model = call.request().model();
+        let tools = call.request().tools();
         Box::pin(async move {
+            let invocation = call.context().ok_or(Error::Protocol(
+                "summary fixture requires original invocation",
+            ))?;
             assert_eq!(model, "model");
             assert!(tools.is_empty());
             self.invocations.lock().unwrap().push(invocation.clone());
@@ -124,18 +113,11 @@ impl aw_agent_core::Provider for NativeSummaryProvider {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
-            sink("Private summary candidate with source-qualified findings.")?;
-            Ok(aw_agent_core::ModelReply {
-                meta: CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(7),
-                        output_tokens: Some(5),
-                    },
-                },
-                tool_calls: vec![],
-                provider_context: None,
-            })
+            out.text("Private summary candidate with source-qualified findings.")?;
+            Ok(aw_agent_core::ModelReply::answer(Usage {
+                input_tokens: Some(7),
+                output_tokens: Some(5),
+            }))
         })
     }
 }
@@ -181,9 +163,12 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
         .activate(&source_owner, &source.id, &source_branch.id)
         .unwrap();
     let source_start = turn_start(&source_owner);
-    source_handle.begin(source_start.clone()).await.unwrap();
     source_handle
-        .finish(completed(&source_start))
+        .begin(source_start.clone().into())
+        .await
+        .unwrap();
+    source_handle
+        .finish(completed(&source_start).into())
         .await
         .unwrap();
     let source_branch = store
@@ -534,10 +519,13 @@ async fn native_summary_retains_target_custody_and_original_source_authority() {
         advanced.turn_id = store.session(&owner, &session.id).unwrap().next_turn;
         advanced.prompt = "A later independent target Turn.".into();
         handle
-            .begin_with_harness(advanced.clone(), pin.clone())
+            .begin(
+                aw_agent_core::TurnAdmission::from(advanced.clone())
+                    .with_harness(Some(pin.clone())),
+            )
             .await
             .unwrap();
-        handle.finish(completed(&advanced)).await.unwrap();
+        handle.finish(completed(&advanced).into()).await.unwrap();
         assert_ne!(
             store
                 .context_target(&owner, &session.id, &branch.id)

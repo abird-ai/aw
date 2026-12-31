@@ -1,7 +1,8 @@
 //! A caller-selected final answer for one Turn. Compile once, validate at settlement.
 use crate::{
     conversation::{Outcome, Turn},
-    Error, Result,
+    json::{object, MAX_DEPTH},
+    Error, Finish, Result,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -27,20 +28,24 @@ impl OutputSchema {
     pub const MAX_BYTES: usize = 64 * 1024;
 
     /// Closed object schemas with required properties, arrays, scalar types, enums
-    /// and nested anyOf. Local validation uses the Draft 2020-12 validator.
+    /// and nested anyOf. String lengths, numeric minimum, scalar const, simple
+    /// literal patterns and date assertions also need selected codec support.
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > Self::MAX_BYTES {
             return Err(Error::Limit("answer schema exceeds 64 KiB"));
         }
-        let schema: Value = serde_json::from_slice(bytes)
-            .map_err(|_| Error::Config("answer schema is not valid JSON".into()))?;
+        let schema = object(bytes, Self::MAX_BYTES, MAX_DEPTH)
+            .map_err(|_| Error::Config("invalid or ambiguous answer schema JSON".into()))?;
         if schema["type"] != "object" || schema.get("anyOf").is_some() {
             return Err(Error::Config("answer schema root must be an object".into()));
         }
         check_supported(&schema, 0)?;
         jsonschema::draft202012::meta::validate(&schema)
             .map_err(|_| Error::Config("invalid answer schema".into()))?;
-        let validator = jsonschema::draft202012::new(&schema)
+        let validator = jsonschema::draft202012::options()
+            .offline()
+            .should_validate_formats(true)
+            .build(&schema)
             .map_err(|_| Error::Config("invalid answer schema".into()))?;
         Ok(Self {
             schema: Arc::new(schema),
@@ -55,15 +60,17 @@ impl OutputSchema {
     /// Read a settled Turn submitted with this schema. Cancellation or a transport/tool
     /// failure may produce no final answer. Only validated values are exposed as JSON.
     pub fn answer(&self, turn: &Turn) -> Option<StructuredAnswer> {
-        let reason = turn.meta.as_ref()?.finish_reason.as_str();
-        match (turn.outcome, reason) {
-            (Outcome::Completed, "stop") => Some(match self.parse_answer(&turn.answer) {
-                Ok(value) => StructuredAnswer::Validated(value),
-                Err(_) => StructuredAnswer::Invalid,
-            }),
-            (Outcome::Incomplete, "refusal") => Some(StructuredAnswer::Refused),
+        let meta = turn.meta.as_ref()?;
+        match (turn.outcome, Finish::answer_from(meta)) {
+            (Outcome::Completed, Some(Finish::Answer)) => {
+                Some(match self.parse_answer(&turn.answer) {
+                    Ok(value) => StructuredAnswer::Validated(value),
+                    Err(_) => StructuredAnswer::Invalid,
+                })
+            }
+            (Outcome::Incomplete, Some(Finish::Refused)) => Some(StructuredAnswer::Refused),
             (Outcome::Incomplete, _) => Some(StructuredAnswer::Incomplete),
-            (Outcome::Failed, "stop") => {
+            (Outcome::Failed, Some(Finish::Answer)) => {
                 // A local validation failure preserves the provider's actual stop and usage.
                 // Tool/transport failures may also follow an earlier completed model round.
                 let last = turn.context_messages.last()?;
@@ -73,17 +80,15 @@ impl OutputSchema {
                 .then_some(StructuredAnswer::Invalid)
             }
             // In-memory Turns from earlier SDKs used a synthetic finish reason.
-            (Outcome::Failed, "invalid_output") => Some(StructuredAnswer::Invalid),
+            (Outcome::Failed, None) if meta.finish_reason == "invalid_output" => {
+                Some(StructuredAnswer::Invalid)
+            }
             _ => None,
         }
     }
 
     pub fn parse_answer(&self, text: &str) -> Result<Value> {
-        if text.len() > crate::limits::MAX_OUTPUT_BYTES {
-            return Err(Error::Limit("final answer exceeds the output byte budget"));
-        }
-        let value: Value = serde_json::from_str(text)
-            .map_err(|_| Error::Protocol("final answer is not valid JSON"))?;
+        let value = object(text.as_bytes(), crate::limits::MAX_OUTPUT_BYTES, MAX_DEPTH)?;
         if !self.validator.is_valid(&value) {
             return Err(Error::Protocol(
                 "final answer does not satisfy the selected schema",
@@ -93,6 +98,20 @@ impl OutputSchema {
     }
 }
 
+// Literal ASCII with optional edge anchors only. No escapes, quantifiers,
+// character classes or other constructs with engine-specific semantics.
+fn literal_pattern(pattern: &str) -> bool {
+    if pattern.len() > 128 {
+        return false;
+    }
+    let literal = pattern.strip_prefix('^').unwrap_or(pattern);
+    let literal = literal.strip_suffix('$').unwrap_or(literal);
+    !literal.is_empty()
+        && literal
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" _:-".contains(&b))
+}
+
 fn check_supported(schema: &Value, depth: usize) -> Result<()> {
     if depth > 16 {
         return Err(Error::Limit("answer schema nesting exceeds 16 levels"));
@@ -100,29 +119,39 @@ fn check_supported(schema: &Value, depth: usize) -> Result<()> {
     let map = schema
         .as_object()
         .ok_or(Error::Denied("expected an object schema node"))?;
-    for key in map.keys() {
-        if !matches!(
-            key.as_str(),
-            "type"
-                | "properties"
-                | "required"
-                | "additionalProperties"
-                | "items"
-                | "enum"
-                | "anyOf"
-                | "description"
-                | "title"
-        ) {
-            return Err(Error::Denied("unsupported strict answer schema keyword"));
-        }
-    }
     let includes = |kind: &str| {
         schema["type"] == kind
             || schema["type"]
                 .as_array()
                 .is_some_and(|types| types.iter().any(|v| v == kind))
     };
-    if includes("object") || map.contains_key("properties") {
+    for (key, value) in map {
+        let supported = match key.as_str() {
+            "type"
+            | "properties"
+            | "required"
+            | "additionalProperties"
+            | "items"
+            | "enum"
+            | "anyOf"
+            | "description"
+            | "title" => true,
+            "minLength" | "maxLength" => includes("string") && value.is_u64(),
+            "minimum" => (includes("integer") || includes("number")) && value.is_number(),
+            "const" => !value.is_array() && !value.is_object(),
+            "pattern" => includes("string") && value.as_str().is_some_and(literal_pattern),
+            "format" => includes("string") && value == "date",
+            _ => false,
+        };
+        if !supported {
+            return Err(Error::Denied("unsupported strict answer schema keyword"));
+        }
+    }
+    // Never admit an unchecked additionalProperties subschema beside anyOf.
+    if includes("object")
+        || map.contains_key("properties")
+        || map.contains_key("additionalProperties")
+    {
         let properties = schema["properties"]
             .as_object()
             .ok_or(Error::Denied("object answer schema needs properties"))?;
@@ -160,6 +189,59 @@ fn check_supported(schema: &Value, depth: usize) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn duplicate_schema_and_answer_keys_are_not_normalized() {
+        let duplicate = br#"{"type":"object","properties":{"x":{"type":"string","\u0074ype":"integer"}},"required":["x"],"additionalProperties":false}"#;
+        assert!(OutputSchema::from_slice(duplicate).is_err());
+        let schema = OutputSchema::from_slice(
+            br#"{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}"#,
+        )
+        .unwrap();
+        assert!(schema.parse_answer(r#"{"x":0,"\u0078":1}"#).is_err());
+    }
+
+    #[test]
+    fn admitted_assertions_are_enforced_locally() {
+        let mut schema = json!({
+            "type":"object", "additionalProperties":false,
+            "required":["tag","count","day","kind"],
+            "properties":{
+                "tag":{"type":"string","minLength":2,"maxLength":3,"pattern":"^A"},
+                "count":{"type":"integer","minimum":1},
+                "day":{"type":"string","format":"date"},
+                "kind":{"type":"string","const":"read"}
+            }
+        });
+        let compile =
+            |schema: &Value| OutputSchema::from_slice(&serde_json::to_vec(schema).unwrap());
+        let selected = compile(&schema).unwrap();
+        let valid = json!({"tag":"A🦉","count":1,"day":"2024-02-29","kind":"read"});
+        assert_eq!(selected.parse_answer(&valid.to_string()).unwrap(), valid);
+        for (key, bad) in [
+            ("tag", json!("A")),
+            ("tag", json!("A123")),
+            ("tag", json!("BA")),
+            ("count", json!(0)),
+            ("day", json!("2023-02-29")),
+            ("kind", json!("write")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = bad;
+            assert!(selected.parse_answer(&invalid.to_string()).is_err());
+        }
+        for unsupported in [
+            json!({"type":"string","format":"custom"}),
+            json!({"type":"string","pattern":"(a+)+"}),
+            json!({"type":"string","pattern":"a".repeat(129)}),
+            json!({"type":"string","minimum":0}),
+            json!({"type":"integer","maximum":9}),
+            json!({"anyOf":[{"type":"string"}],"additionalProperties":{"pattern":"(a+)+"}}),
+        ] {
+            schema["properties"]["tag"] = unsupported;
+            assert!(compile(&schema).is_err());
+        }
+    }
 
     #[test]
     fn strict_final_value_and_schema_admission() {

@@ -1765,7 +1765,7 @@ pub(crate) mod tests {
                 &input.session_id,
                 &input.branch_id,
                 receipt.run_id,
-                handle.begin(start),
+                handle.begin(start.into()),
             )
             .await;
         assert!(

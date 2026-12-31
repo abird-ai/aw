@@ -1,32 +1,25 @@
 mod delegated;
 
 use super::*;
-use aw_agent_core::input_history::{RestoredInputs, Source as InputSource};
-use aw_agent_core::journal::{AdmittedInputSource, JournalAppend};
+use aw_agent_core::input_history::RestoredInputs;
+use aw_agent_core::journal::{
+    AdmittedInputSource, ContextCheck, ContextRead, InputUpdate, InvocationStart, JournalAppend,
+    TurnAdmission, TurnSettlement,
+};
 use aw_agent_core::{
     AuthorityBoundaryKind, AuthoritySegment, HarnessExecutionPin, InvocationIdentity, JournalEntry,
     JournalFuture, ToolEffect, ToolRecord, ToolStatus, Turn, TurnJournal, TurnStart,
 };
 use std::{collections::BTreeSet, time::Duration};
 
-type InputUpdate = (usize, InputSource, Option<PrincipalId>);
-
 #[derive(Clone, Copy)]
 enum InvocationFunding<'a> {
     Ordinary,
     OpeningRetry,
-    Delegated(&'a str),
     Sponsored(
         &'a crate::sponsored_fork::ReservedStart<'a>,
         &'a crate::sponsored_fork::SourceProposal<'a>,
     ),
-}
-
-fn require_commit(append: JournalAppend) -> Result<()> {
-    match append {
-        JournalAppend::Committed => Ok(()),
-        JournalAppend::DeferredByBudget(reason) => Err(reason),
-    }
 }
 
 struct PendingOperation {
@@ -40,7 +33,6 @@ struct PendingOperation {
 type PendingOperationSlot = Arc<Mutex<Option<Arc<PendingOperation>>>>;
 
 struct TurnAdmissionBindings {
-    retry_projection: Option<[u8; 32]>,
     receipt: Option<u64>,
     web_actor: bool,
     has_turn_options: bool,
@@ -151,6 +143,7 @@ pub struct SessionHandle {
     cursor: Arc<Mutex<BranchInfo>>,
     owner_incarnation: Option<Arc<str>>,
     sponsor: Option<Arc<crate::sponsored_fork::Funding>>,
+    delegation_root: Option<Arc<str>>,
     pending_web_receipt: Arc<Mutex<Option<u64>>>,
     pending_event_input: Arc<Mutex<Option<String>>>,
     pending_retry_operation: PendingOperationSlot,
@@ -625,6 +618,7 @@ impl SessionHandle {
             cursor: Arc::new(Mutex::new(branch)),
             owner_incarnation: process.map(|p| Arc::from(p.process_id.as_str())),
             sponsor: None,
+            delegation_root: None,
             pending_web_receipt: Arc::new(Mutex::new(None)),
             pending_event_input: Arc::new(Mutex::new(None)),
             pending_retry_operation: Arc::new(Mutex::new(None)),
@@ -1269,7 +1263,6 @@ impl SessionHandle {
         #[cfg(not(feature = "routing"))]
         let routing_operation: Option<String> = None;
         Ok(TurnAdmissionBindings {
-            retry_projection: None,
             receipt,
             web_actor: actor_receipt.is_some(),
             has_turn_options,
@@ -1284,17 +1277,14 @@ impl SessionHandle {
 
     fn begin_sync(
         &self,
-        start: TurnStart,
-        harness: Option<aw_agent_core::HarnessExecutionPin>,
-        capture: Option<aw_agent_core::PendingContextCapture>,
-        projection: Option<aw_agent_core::ContextProjection>,
-        input_source: InputSource,
+        input: TurnAdmission,
         bindings: TurnAdmissionBindings,
     ) -> Result<AdmittedInputSource> {
+        let start = input.start();
         let source =
             crate::sandbox_owner::execution::read(self.source_execution.as_ref(), &self.store)?;
+        let retry_projection = input.retry_projection();
         let TurnAdmissionBindings {
-            retry_projection,
             receipt,
             web_actor,
             has_turn_options,
@@ -1375,7 +1365,7 @@ impl SessionHandle {
             &self.session,
             &b.id,
             &harness_constraint,
-            harness.as_ref(),
+            input.harness(),
         )?;
         if start.identity.actor != self.actor && receipt.is_none() {
             crate::actor_admission::participant_dispatch_in(
@@ -1492,7 +1482,7 @@ impl SessionHandle {
             &tx,
             process.as_ref(),
             &root,
-            &start,
+            start,
             writer.writer_epoch,
             queue_execution,
         )?;
@@ -1506,7 +1496,7 @@ impl SessionHandle {
                 "session tree limit reached; export and start another session",
             ));
         }
-        if let Some(expected) = capture {
+        if let Some(expected) = input.capture() {
             let current = context::apply::pending_capture(
                 &tx,
                 &start.identity.actor,
@@ -1540,7 +1530,7 @@ impl SessionHandle {
         )? {
             return Err(block.reason);
         }
-        let discarded = match projection {
+        let discarded = match input.projection() {
             Some(projection) => projection.apply(&mut pending)?,
             None => Vec::new(),
         };
@@ -1681,8 +1671,8 @@ impl SessionHandle {
             ],
         ))?;
         let input_source = if attempt_no == 1 {
-            crate::input_history::record_in(&tx, &run, 0, &input_source, None)?;
-            input_source
+            crate::input_history::record_in(&tx, &run, 0, input.source(), None)?;
+            input.source().clone()
         } else {
             crate::input_history::copy_retry_opening_in(&tx, &run)?
         };
@@ -1733,7 +1723,7 @@ impl SessionHandle {
                 &self.session,
                 &b,
                 writer.writer_epoch,
-                &start,
+                start,
             )?;
             if has_turn_options != binding.is_some_and(|bound| bound.has_turn_options()) {
                 return Err(Error::Denied(
@@ -1833,95 +1823,47 @@ impl SessionHandle {
 
     pub(crate) fn start_reserved(
         &self,
+        start: InvocationStart,
         attempt: &crate::sponsored_fork::ReservedStart<'_>,
         proposal: &crate::sponsored_fork::SourceProposal<'_>,
     ) -> Result<()> {
+        let projection = start.retry_projection();
         self.append_bound_sync(
             attempt.input.turn_id,
-            JournalEntry::InvocationStarted {
-                ordinal: attempt.model.ordinal,
-                identity: attempt.model.identity.clone(),
-                tool_declarations: attempt.model.tool_declarations,
-            },
+            start.into_entry(),
             InvocationFunding::Sponsored(attempt, proposal),
-            None,
-        )
-        .and_then(require_commit)
+            projection,
+        )?
+        .require_commit()
     }
 
-    /// Commit provider intent, the original child's shared model budget, and any
-    /// claimed continuation in one transaction before calling the provider.
-    pub async fn start_delegated_invocation(
-        &self,
-        root_id: &str,
-        turn_id: u64,
-        ordinal: u32,
-        identity: InvocationIdentity,
-        tool_declarations: Option<aw_agent_core::ToolDeclarationEvidence>,
-    ) -> Result<()> {
-        if self.sponsor.is_some() {
-            return Err(Error::Denied(
-                "sponsored journal requires its original issuer",
-            ));
-        }
-        let handle = self.clone();
-        let root_id = root_id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            handle
-                .append_bound_sync(
-                    turn_id,
-                    JournalEntry::InvocationStarted {
-                        ordinal,
-                        identity,
-                        tool_declarations,
-                    },
-                    InvocationFunding::Delegated(&root_id),
-                    None,
-                )
-                .and_then(require_commit)
-        })
-        .await
-        .map_err(|_| Error::Storage("journal worker failed"))?
-    }
-
-    fn append_entry(
-        &self,
-        turn_id: u64,
-        entry: JournalEntry,
-        retry_projection: Option<[u8; 32]>,
-        funding: InvocationFunding<'static>,
-    ) -> impl std::future::Future<Output = Result<JournalAppend>> {
-        let retry_projection = retry_projection.filter(|_| self.wants_retry_projection());
-        let this = self.clone();
-        async move {
-            tokio::task::spawn_blocking(move || {
-                this.append_sync(turn_id, entry, retry_projection, funding)
-            })
-            .await
-            .map_err(|_| Error::Storage("journal worker failed"))?
-        }
-    }
-
-    fn append_sync(
-        &self,
-        turn_id: u64,
-        entry: JournalEntry,
-        retry_projection: Option<[u8; 32]>,
-        funding: InvocationFunding<'_>,
-    ) -> Result<JournalAppend> {
-        if let (
-            Some(sponsor),
-            JournalEntry::InvocationStarted {
-                ordinal,
-                identity,
-                tool_declarations,
-            },
-        ) = (&self.sponsor, &entry)
-        {
-            sponsor.start(self, turn_id, *ordinal, identity, tool_declarations)?;
+    fn start_invocation_sync(&self, turn_id: u64, start: InvocationStart) -> Result<JournalAppend> {
+        if let Some(sponsor) = &self.sponsor {
+            if self.delegation_root.is_some() {
+                return Err(Error::Denied(
+                    "sponsored journal requires its original issuer",
+                ));
+            }
+            sponsor.start(self, turn_id, start)?;
             return Ok(JournalAppend::Committed);
         }
-        self.append_bound_sync(turn_id, entry, funding, retry_projection)
+        let funding = if start.is_opening_retry() {
+            InvocationFunding::OpeningRetry
+        } else {
+            InvocationFunding::Ordinary
+        };
+        let projection = start.retry_projection();
+        self.append_bound_sync(turn_id, start.into_entry(), funding, projection)
+    }
+
+    fn append_sync(&self, turn_id: u64, entry: JournalEntry) -> Result<()> {
+        if let (Some(root), JournalEntry::InvocationFinished { record }) =
+            (&self.delegation_root, &entry)
+        {
+            return self.finish_delegated_invocation(root, turn_id, record);
+        }
+        self.append_bound_sync(turn_id, entry, InvocationFunding::Ordinary, None)?
+            .require_commit()
     }
 
     fn append_bound_sync(
@@ -2438,7 +2380,21 @@ impl SessionHandle {
                 )? {
                     // Only the admitted operation can opt into deferral. No new
                     // intent or lease; settlement still checks every prior receipt.
-                    if matches!(funding, InvocationFunding::OpeningRetry) && *ordinal > 1 {
+                    if matches!(funding, InvocationFunding::OpeningRetry)
+                        && prior
+                            .iter()
+                            .rev()
+                            .find_map(|event| match event {
+                                JournalEntry::InvocationFinished { record } => Some(record),
+                                _ => None,
+                            })
+                            .is_some_and(|record| {
+                                record.ordinal.checked_add(1) == Some(*ordinal)
+                                    && record.outcome == "not_dispatched"
+                                    && &record.identity == identity
+                                    && &record.tool_declarations == tool_declarations
+                            })
+                    {
                         let policy: String = db(tx.query_row(
                             "SELECT o.retry_policy_json FROM runs r JOIN llm_operations o
                              ON o.id=r.operation_id WHERE r.id=?1",
@@ -2472,7 +2428,7 @@ impl SessionHandle {
                         "original provider ordinal overlaps, skips, or follows an uncertain charge",
                     ));
                 }
-                if let InvocationFunding::Delegated(root_id) = funding {
+                if let Some(root_id) = self.delegation_root.as_deref() {
                     let reserved = SessionStore::start_delegation_model_in(
                         &tx,
                         &self.actor,
@@ -2727,6 +2683,147 @@ impl SessionHandle {
         .map(drop)
     }
 
+    fn validate_proposed_harness<'a>(
+        &'a self,
+        identity: &'a aw_agent_core::InvocationIdentity,
+        prompt: &'a str,
+        harness: Option<&'a aw_agent_core::HarnessExecutionPin>,
+    ) -> JournalFuture<'a, ()> {
+        let this = self.clone();
+        let identity = identity.clone();
+        let prompt = prompt.to_owned();
+        let harness = harness.cloned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let cursor = this.branch()?;
+                let retry = this
+                    .pending_retry_operation
+                    .lock()
+                    .map_err(|_| Error::Storage("retry binding unavailable"))?
+                    .clone();
+                #[cfg(feature = "pipelines")]
+                let pipeline = this
+                    .pending_pipeline_operation
+                    .lock()
+                    .map_err(|_| Error::Storage("pipeline binding unavailable"))?
+                    .clone();
+                #[cfg(not(feature = "pipelines"))]
+                let pipeline: Option<Arc<PendingOperation>> = None;
+                #[cfg(feature = "routing")]
+                let routing = this
+                    .pending_routing_operation
+                    .lock()
+                    .map_err(|_| Error::Storage("routing binding unavailable"))?
+                    .clone();
+                #[cfg(not(feature = "routing"))]
+                let routing: Option<Arc<PendingOperation>> = None;
+                let mut connection = this.execution_connection()?;
+                let transaction = db(connection.transaction())?;
+                let branch = branch_in(&transaction, &this.session, &cursor.id)?;
+                let constraint = this.harness_constraint_in(
+                    &transaction,
+                    &identity,
+                    &prompt,
+                    &branch,
+                    retry.as_deref(),
+                    pipeline.as_deref(),
+                    routing.as_ref().map(|binding| binding.operation.as_str()),
+                )?;
+                crate::harness_binding::validate_constraint_in(
+                    &transaction,
+                    &identity.actor,
+                    &this.session,
+                    &branch.id,
+                    &constraint,
+                    harness.as_ref(),
+                )?;
+                if matches!(
+                    constraint,
+                    crate::harness_binding::HarnessConstraint::Exact(_)
+                ) {
+                    crate::harness_binding::require_open_admission_in(
+                        &transaction,
+                        &this.session,
+                        &branch.id,
+                    )?;
+                }
+                db(transaction.commit())
+            })
+            .await
+            .map_err(|_| Error::Storage("harness context gate worker failed"))?
+        })
+    }
+
+    fn validate_owner_context(&self) -> JournalFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let source = crate::sandbox_owner::execution::read(
+                    this.source_execution.as_ref(),
+                    &this.store,
+                )?;
+                let c = this.execution_connection()?;
+                let expected = this.branch()?;
+                let b = branch_in(&c, &this.session, &expected.id)?;
+                if b.head != expected.head || b.revision != expected.revision {
+                    return Err(Error::Conflict(
+                        "stored context changed; reload before inference",
+                    ));
+                }
+                if let Some(source) = source.as_ref() {
+                    source.require_in(&c, &this.actor, &this.session, &b.id, false)?;
+                }
+                authorize_append_or_current_shared_submit(&c, &this.actor, &this.session)?;
+                context::authorize_node(&c, &this.session, &b.head, &this.actor)
+            })
+            .await
+            .map_err(|_| Error::Storage("context gate worker failed"))?
+        })
+    }
+    fn validate_destination<'a>(
+        &'a self,
+        identity: &'a aw_agent_core::InvocationIdentity,
+    ) -> JournalFuture<'a, ()> {
+        let this = self.clone();
+        let identity = identity.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let source = crate::sandbox_owner::execution::read(
+                    this.source_execution.as_ref(),
+                    &this.store,
+                )?;
+                let c = this.execution_connection()?;
+                if identity.actor != this.actor {
+                    crate::session_participation::authorize_in(
+                        &c,
+                        &identity.actor,
+                        &this.session,
+                        crate::SessionParticipationAction::Submit,
+                    )?;
+                }
+                let expected = this.branch()?;
+                let b = branch_in(&c, &this.session, &expected.id)?;
+                if b.head != expected.head || b.revision != expected.revision {
+                    return Err(Error::Conflict(
+                        "stored context changed; reload before inference",
+                    ));
+                }
+                context::authorize_model_context_with_source(
+                    &c,
+                    &this.session,
+                    &b,
+                    &identity,
+                    crate::SessionParticipationAction::Submit,
+                    source.as_ref(),
+                    context::ModelContextScope::Pending,
+                )
+                .map(drop)
+            })
+            .await
+            .map_err(|_| Error::Storage("context destination gate worker failed"))?
+        })
+    }
+
     fn validate_segment_context<'a>(
         &'a self,
         identity: &'a aw_agent_core::InvocationIdentity,
@@ -2857,24 +2954,6 @@ impl SessionHandle {
     }
 }
 impl TurnJournal for SessionHandle {
-    #[cfg(feature = "prompt-image")]
-    fn original_input_parts<'a>(
-        &'a self,
-        turn_id: u64,
-        identity: &'a InvocationIdentity,
-        prompt: &'a str,
-    ) -> Option<JournalFuture<'a, Vec<aw_agent_core::PromptPart>>> {
-        let original = self.original_turn_options(turn_id, identity, prompt)?;
-        Some(Box::pin(async move {
-            let options = original.await?;
-            if options.output_schema().is_some() {
-                self.with_web_input(|scope| scope.options_resolved.set(false))?;
-                return Err(Error::Denied("original Input requires its answer schema"));
-            }
-            Ok(options.parts)
-        }))
-    }
-
     #[cfg(any(feature = "prompt-image", feature = "structured-output"))]
     fn original_turn_options<'a>(
         &'a self,
@@ -2922,144 +3001,26 @@ impl TurnJournal for SessionHandle {
         }))
     }
 
-    fn validate_harness<'a>(
-        &'a self,
-        identity: &'a aw_agent_core::InvocationIdentity,
-        prompt: &'a str,
-        harness: Option<&'a aw_agent_core::HarnessExecutionPin>,
-    ) -> JournalFuture<'a, ()> {
-        let this = self.clone();
-        let identity = identity.clone();
-        let prompt = prompt.to_owned();
-        let harness = harness.cloned();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let cursor = this.branch()?;
-                let retry = this
-                    .pending_retry_operation
-                    .lock()
-                    .map_err(|_| Error::Storage("retry binding unavailable"))?
-                    .clone();
-                #[cfg(feature = "pipelines")]
-                let pipeline = this
-                    .pending_pipeline_operation
-                    .lock()
-                    .map_err(|_| Error::Storage("pipeline binding unavailable"))?
-                    .clone();
-                #[cfg(not(feature = "pipelines"))]
-                let pipeline: Option<Arc<PendingOperation>> = None;
-                #[cfg(feature = "routing")]
-                let routing = this
-                    .pending_routing_operation
-                    .lock()
-                    .map_err(|_| Error::Storage("routing binding unavailable"))?
-                    .clone();
-                #[cfg(not(feature = "routing"))]
-                let routing: Option<Arc<PendingOperation>> = None;
-                let mut connection = this.execution_connection()?;
-                let transaction = db(connection.transaction())?;
-                let branch = branch_in(&transaction, &this.session, &cursor.id)?;
-                let constraint = this.harness_constraint_in(
-                    &transaction,
-                    &identity,
-                    &prompt,
-                    &branch,
-                    retry.as_deref(),
-                    pipeline.as_deref(),
-                    routing.as_ref().map(|binding| binding.operation.as_str()),
-                )?;
-                crate::harness_binding::validate_constraint_in(
-                    &transaction,
-                    &identity.actor,
-                    &this.session,
-                    &branch.id,
-                    &constraint,
-                    harness.as_ref(),
-                )?;
-                if matches!(
-                    constraint,
-                    crate::harness_binding::HarnessConstraint::Exact(_)
-                ) {
-                    crate::harness_binding::require_open_admission_in(
-                        &transaction,
-                        &this.session,
-                        &branch.id,
-                    )?;
-                }
-                db(transaction.commit())
-            })
-            .await
-            .map_err(|_| Error::Storage("harness context gate worker failed"))?
-        })
-    }
-
-    fn validate_admitted_harness<'a>(
-        &'a self,
-        turn_id: u64,
-        identity: &'a aw_agent_core::InvocationIdentity,
-        _prompt: &'a str,
-        harness: Option<&'a aw_agent_core::HarnessExecutionPin>,
-    ) -> JournalFuture<'a, ()> {
-        let this = self.clone();
-        let actor = identity.actor.clone();
-        let harness = harness.cloned();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let cursor = this.branch()?;
-                let mut connection = this.execution_connection()?;
-                let tx = db(connection.transaction())?;
-                this.validate_admitted_harness_in(&tx, &cursor, turn_id, &actor, harness.as_ref())?;
-                db(tx.commit())
-            })
-            .await
-            .map_err(|_| Error::Storage("admitted harness check worker failed"))?
-        })
-    }
-
-    fn validate_admitted_context<'a>(
-        &'a self,
-        turn_id: u64,
-        identity: &'a InvocationIdentity,
-        _prompt: &'a str,
-        harness: Option<&'a HarnessExecutionPin>,
-        segment: Option<&'a AuthoritySegment>,
-    ) -> JournalFuture<'a, ()> {
-        self.validate_segment_context(identity, segment, Some((turn_id, harness)))
-    }
-
-    fn begin_with_harness<'a>(
-        &'a self,
-        start: TurnStart,
-        harness: aw_agent_core::HarnessExecutionPin,
-    ) -> JournalFuture<'a, ()> {
-        self.begin_with_context(start, Some(harness), None)
-    }
-
-    fn begin_with_context<'a>(
-        &'a self,
-        start: TurnStart,
-        harness: Option<aw_agent_core::HarnessExecutionPin>,
-        capture: Option<aw_agent_core::PendingContextCapture>,
-    ) -> JournalFuture<'a, ()> {
-        self.begin_with_context_projection(start, harness, capture, None)
-    }
-
-    fn begin_with_context_projection<'a>(
-        &'a self,
-        start: TurnStart,
-        harness: Option<aw_agent_core::HarnessExecutionPin>,
-        capture: Option<aw_agent_core::PendingContextCapture>,
-        projection: Option<aw_agent_core::ContextProjection>,
-    ) -> JournalFuture<'a, ()> {
-        let admission = self.begin_with_input_source(
-            start,
-            harness,
-            capture,
-            projection,
-            Default::default(),
-            None,
-        );
-        Box::pin(async move { admission.await.map(drop) })
+    fn validate_context<'a>(&'a self, check: ContextCheck<'a>) -> JournalFuture<'a, ()> {
+        match check {
+            ContextCheck::Owner => self.validate_owner_context(),
+            ContextCheck::Destination(identity) => self.validate_destination(identity),
+            ContextCheck::Segment(identity, segment) => {
+                self.validate_segment_context(identity, segment, None)
+            }
+            ContextCheck::Proposed {
+                identity,
+                prompt,
+                harness,
+            } => self.validate_proposed_harness(identity, prompt, harness),
+            ContextCheck::Admitted {
+                turn_id,
+                identity,
+                harness,
+                segment,
+                ..
+            } => self.validate_segment_context(identity, segment, Some((turn_id, harness))),
+        }
     }
 
     fn confirm_settled_tools(&self, turn: u64) -> JournalFuture<'_, bool> {
@@ -3106,31 +3067,16 @@ impl TurnJournal for SessionHandle {
             .unwrap_or(false)
     }
 
-    fn begin_with_input_source<'a>(
-        &'a self,
-        start: TurnStart,
-        harness: Option<aw_agent_core::HarnessExecutionPin>,
-        capture: Option<aw_agent_core::PendingContextCapture>,
-        projection: Option<aw_agent_core::ContextProjection>,
-        source: InputSource,
-        retry_projection: Option<[u8; 32]>,
-    ) -> JournalFuture<'a, AdmittedInputSource> {
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
         let this = self.clone();
         Box::pin(async move {
-            if projection.is_some() && capture.is_none() {
-                return Err(Error::Denied(
-                    "context projection requires an exact pending context capture",
-                ));
+            if input.retry_projection().is_some() && !this.wants_retry_projection() {
+                return Err(Error::Denied("opening comparison requires its retry owner"));
             }
-            let mut bindings = this.take_turn_bindings()?;
-            if this.wants_retry_projection() {
-                bindings.retry_projection = retry_projection;
-            }
-            tokio::task::spawn_blocking(move || {
-                this.begin_sync(start, harness, capture, projection, source, bindings)
-            })
-            .await
-            .map_err(|_| Error::Storage("journal worker failed"))?
+            let bindings = this.take_turn_bindings()?;
+            tokio::task::spawn_blocking(move || this.begin_sync(input, bindings))
+                .await
+                .map_err(|_| Error::Storage("journal worker failed"))?
         })
     }
 
@@ -3142,155 +3088,19 @@ impl TurnJournal for SessionHandle {
         SessionHandle::clear_event_input(self, delivery_id)
     }
 
-    fn validate_context(&self) -> JournalFuture<'_, ()> {
-        let this = self.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let source = crate::sandbox_owner::execution::read(
-                    this.source_execution.as_ref(),
-                    &this.store,
-                )?;
-                let c = this.execution_connection()?;
-                let expected = this.branch()?;
-                let b = branch_in(&c, &this.session, &expected.id)?;
-                if b.head != expected.head || b.revision != expected.revision {
-                    return Err(Error::Conflict(
-                        "stored context changed; reload before inference",
-                    ));
-                }
-                if let Some(source) = source.as_ref() {
-                    source.require_in(&c, &this.actor, &this.session, &b.id, false)?;
-                }
-                authorize_append_or_current_shared_submit(&c, &this.actor, &this.session)?;
-                context::authorize_node(&c, &this.session, &b.head, &this.actor)
-            })
-            .await
-            .map_err(|_| Error::Storage("context gate worker failed"))?
-        })
-    }
-    fn validate_context_as<'a>(
+    fn prepare_context<'a>(
         &'a self,
-        identity: &'a aw_agent_core::InvocationIdentity,
-    ) -> JournalFuture<'a, ()> {
-        let this = self.clone();
-        let identity = identity.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let source = crate::sandbox_owner::execution::read(
-                    this.source_execution.as_ref(),
-                    &this.store,
-                )?;
-                let c = this.execution_connection()?;
-                if identity.actor != this.actor {
-                    crate::session_participation::authorize_in(
-                        &c,
-                        &identity.actor,
-                        &this.session,
-                        crate::SessionParticipationAction::Submit,
-                    )?;
-                }
-                let expected = this.branch()?;
-                let b = branch_in(&c, &this.session, &expected.id)?;
-                if b.head != expected.head || b.revision != expected.revision {
-                    return Err(Error::Conflict(
-                        "stored context changed; reload before inference",
-                    ));
-                }
-                context::authorize_model_context_with_source(
-                    &c,
-                    &this.session,
-                    &b,
-                    &identity,
-                    crate::SessionParticipationAction::Submit,
-                    source.as_ref(),
-                    context::ModelContextScope::Pending,
-                )
-                .map(drop)
-            })
-            .await
-            .map_err(|_| Error::Storage("context destination gate worker failed"))?
-        })
-    }
-    fn validate_context_for_segment<'a>(
-        &'a self,
-        identity: &'a aw_agent_core::InvocationIdentity,
-        segment: Option<&'a aw_agent_core::AuthoritySegment>,
-    ) -> JournalFuture<'a, ()> {
-        self.validate_segment_context(identity, segment, None)
-    }
-
-    fn additional_context(&self) -> JournalFuture<'_, Vec<aw_agent_core::ContextBlock>> {
-        let this = self.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let source = crate::sandbox_owner::execution::read(
-                    this.source_execution.as_ref(),
-                    &this.store,
-                )?;
-                let c = this.execution_connection()?;
-                let b = branch_in(&c, &this.session, &this.branch()?.id)?;
-                if let Some(source) = source.as_ref() {
-                    source.require_in(&c, &this.actor, &this.session, &b.id, false)?;
-                }
-                context::apply::pending_context(&c, &this.actor, &this.session, &b)
-            })
-            .await
-            .map_err(|_| Error::Storage("attachment worker failed"))?
-        })
-    }
-
-    fn additional_context_as<'a>(
-        &'a self,
-        identity: &'a aw_agent_core::InvocationIdentity,
-    ) -> JournalFuture<'a, Vec<aw_agent_core::ContextBlock>> {
-        let this = self.clone();
-        let identity = identity.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let source = crate::sandbox_owner::execution::read(
-                    this.source_execution.as_ref(),
-                    &this.store,
-                )?;
-                let mut c = this.execution_connection()?;
-                let tx = db(c.transaction())?;
-                let b = branch_in(&tx, &this.session, &this.branch()?.id)?;
-                let blocks = context::authorize_model_context_with_source(
-                    &tx,
-                    &this.session,
-                    &b,
-                    &identity,
-                    crate::SessionParticipationAction::Submit,
-                    source.as_ref(),
-                    context::ModelContextScope::Pending,
-                )?;
-                db(tx.commit())?;
-                Ok(blocks)
-            })
-            .await
-            .map_err(|_| Error::Storage("identity-aware attachment worker failed"))?
-        })
-    }
-
-    fn additional_context_for_segment<'a>(
-        &'a self,
-        identity: &'a aw_agent_core::InvocationIdentity,
-        segment: Option<&'a aw_agent_core::AuthoritySegment>,
-    ) -> JournalFuture<'a, Vec<aw_agent_core::ContextBlock>> {
-        Box::pin(async move {
-            self.prepare_context_for_segment(identity, segment)
-                .await
-                .map(|prepared| prepared.blocks)
-        })
-    }
-
-    fn prepare_context_for_segment<'a>(
-        &'a self,
-        identity: &'a aw_agent_core::InvocationIdentity,
-        segment: Option<&'a aw_agent_core::AuthoritySegment>,
+        read: ContextRead<'a>,
     ) -> JournalFuture<'a, aw_agent_core::PreparedContextBlocks> {
         let this = self.clone();
-        let identity = identity.clone();
-        let segment = segment.cloned();
+        let (identity, segment) = match read {
+            ContextRead::Owner => (None, None),
+            ContextRead::Destination(identity) => (Some(identity.clone()), None),
+            // Some(None) still requires the segment gate.
+            ContextRead::Segment(identity, segment) => {
+                (Some(identity.clone()), Some(segment.cloned()))
+            }
+        };
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let source = crate::sandbox_owner::execution::read(
@@ -3306,30 +3116,50 @@ impl TurnJournal for SessionHandle {
                         "stored context changed; reload before attachment projection",
                     ));
                 }
-                let action = segment_action_in(
-                    &tx,
-                    &this.actor,
-                    &this.session,
-                    &b.id,
-                    &identity,
-                    segment.as_ref(),
-                )?;
-                let blocks = context::authorize_model_context_with_source(
-                    &tx,
-                    &this.session,
-                    &b,
-                    &identity,
-                    action,
-                    source.as_ref(),
-                    context::ModelContextScope::Pending,
-                )?;
-                let capture = context::apply::pending_capture(
-                    &tx,
-                    &identity.actor,
-                    &this.session,
-                    &b,
-                    &blocks,
-                )?;
+                let (actor, blocks) = if let Some(identity) = &identity {
+                    let action = if let Some(segment) = segment {
+                        segment_action_in(
+                            &tx,
+                            &this.actor,
+                            &this.session,
+                            &b.id,
+                            identity,
+                            segment.as_ref(),
+                        )?
+                    } else {
+                        if identity.actor != this.actor {
+                            crate::session_participation::authorize_in(
+                                &tx,
+                                &identity.actor,
+                                &this.session,
+                                crate::SessionParticipationAction::Submit,
+                            )?;
+                        }
+                        crate::SessionParticipationAction::Submit
+                    };
+                    let blocks = context::authorize_model_context_with_source(
+                        &tx,
+                        &this.session,
+                        &b,
+                        identity,
+                        action,
+                        source.as_ref(),
+                        context::ModelContextScope::Pending,
+                    )?;
+                    (&identity.actor, blocks)
+                } else {
+                    if let Some(source) = source.as_ref() {
+                        source.require_in(&tx, &this.actor, &this.session, &b.id, false)?;
+                    }
+                    authorize_append_or_current_shared_submit(&tx, &this.actor, &this.session)?;
+                    context::authorize_node(&tx, &this.session, &b.head, &this.actor)?;
+                    (
+                        &this.actor,
+                        context::apply::pending_context(&tx, &this.actor, &this.session, &b)?,
+                    )
+                };
+                let capture =
+                    context::apply::pending_capture(&tx, actor, &this.session, &b, &blocks)?;
                 db(tx.commit())?;
                 Ok(aw_agent_core::PreparedContextBlocks {
                     blocks,
@@ -3337,7 +3167,7 @@ impl TurnJournal for SessionHandle {
                 })
             })
             .await
-            .map_err(|_| Error::Storage("segment-aware attachment worker failed"))?
+            .map_err(|_| Error::Storage("attachment worker failed"))?
         })
     }
 
@@ -3388,39 +3218,36 @@ impl TurnJournal for SessionHandle {
         }))
     }
 
-    fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
-        self.begin_with_context(start, None, None)
-    }
     fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
-        self.append_invocation_start(turn_id, entry, None)
+        if matches!(entry, JournalEntry::InvocationStarted { .. }) {
+            return Box::pin(async { Err(Error::Denied("invocation requires typed start")) });
+        }
+        let this = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || this.append_sync(turn_id, entry))
+                .await
+                .map_err(|_| Error::Storage("journal worker failed"))?
+        })
     }
-    fn append_invocation_start<'a>(
-        &'a self,
+
+    fn start_invocation(
+        &self,
         turn_id: u64,
-        entry: JournalEntry,
-        retry_projection: Option<[u8; 32]>,
-    ) -> JournalFuture<'a, ()> {
-        let append = self.append_entry(
-            turn_id,
-            entry,
-            retry_projection,
-            InvocationFunding::Ordinary,
-        );
-        Box::pin(async move { append.await.and_then(require_commit) })
+        start: InvocationStart,
+    ) -> JournalFuture<'_, JournalAppend> {
+        let this = self.clone();
+        Box::pin(async move {
+            if start.retry_projection().is_some() && !this.wants_retry_projection() {
+                return Err(Error::Denied(
+                    "invocation comparison requires its retry owner",
+                ));
+            }
+            tokio::task::spawn_blocking(move || this.start_invocation_sync(turn_id, start))
+                .await
+                .map_err(|_| Error::Storage("journal worker failed"))?
+        })
     }
-    fn append_opening_retry<'a>(
-        &'a self,
-        turn_id: u64,
-        entry: JournalEntry,
-        retry_projection: Option<[u8; 32]>,
-    ) -> JournalFuture<'a, JournalAppend> {
-        Box::pin(self.append_entry(
-            turn_id,
-            entry,
-            retry_projection,
-            InvocationFunding::OpeningRetry,
-        ))
-    }
+
     fn append_authored_tool_start<'a>(
         &'a self,
         turn_id: u64,
@@ -3440,23 +3267,8 @@ impl TurnJournal for SessionHandle {
         })
     }
 
-    fn finish<'a>(&'a self, turn: Turn) -> JournalFuture<'a, ()> {
-        self.finish_with_failure(turn, None)
-    }
-
-    fn finish_with_failure<'a>(
-        &'a self,
-        turn: Turn,
-        failure: Option<aw_agent_core::retry::FailureEvidence>,
-    ) -> JournalFuture<'a, ()> {
-        self.finish_with_input_sources(turn, failure, &[])
-    }
-    fn finish_with_input_sources<'a>(
-        &'a self,
-        turn: Turn,
-        failure: Option<aw_agent_core::retry::FailureEvidence>,
-        updates: &[InputUpdate],
-    ) -> JournalFuture<'a, ()> {
+    fn finish<'a>(&'a self, end: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
+        let (turn, failure, updates) = end.into_parts();
         let this = self.clone();
         let updates = updates.to_vec();
         Box::pin(async move {
@@ -5241,7 +5053,7 @@ mod phase40_retry_destination_tests {
 
         let (_, original) = store.activate(&actor, &session.id, &branch.id)?;
         let _first = bind_step(&original, "first")?;
-        original.begin(start.clone()).await?;
+        original.begin(start.clone().into()).await?;
         store.recover()?;
         let op = store
             .interactive_retry_for_turn(&actor, &session.id, start.turn_id)?
@@ -5254,12 +5066,18 @@ mod phase40_retry_destination_tests {
             turn_id: view.session.next_turn,
             ..start
         };
-        let validate = || handle.validate_harness(&retry.identity, &retry.prompt, None);
+        let validate = || {
+            handle.validate_context(ContextCheck::Proposed {
+                identity: &retry.identity,
+                prompt: &retry.prompt,
+                harness: None,
+            })
+        };
         validate().await?;
         let _mixed = handle.bind_retry_operation_scoped(&op.id)?;
         assert!(matches!(validate().await, Err(Error::Conflict(_))));
         assert!(matches!(
-            handle.begin(retry.clone()).await,
+            handle.begin(retry.clone().into()).await,
             Err(Error::Conflict(_))
         ));
         assert_eq!(store.durable_operation(&actor, &op.id)?.attempts, 1);
@@ -5267,7 +5085,7 @@ mod phase40_retry_destination_tests {
         // Failed admission took both hints, not the durable retry authorization.
         let _retry = handle.bind_retry_operation_scoped(&op.id)?;
         validate().await?;
-        handle.begin(retry).await?;
+        handle.begin(retry.into()).await?;
         assert_eq!(store.durable_operation(&actor, &op.id)?.attempts, 2);
         Ok(())
     }
@@ -5305,13 +5123,21 @@ mod phase40_retry_destination_tests {
         let rejected: Result<()> = async {
             let _binding = handle.bind_retry_operation_scoped("op_missing")?;
             handle
-                .validate_harness(&identity, "next prompt", None)
+                .validate_context(ContextCheck::Proposed {
+                    identity: &identity,
+                    prompt: "next prompt",
+                    harness: None,
+                })
                 .await
         }
         .await;
         assert!(rejected.is_err());
         handle
-            .validate_harness(&identity, "next prompt", None)
+            .validate_context(ContextCheck::Proposed {
+                identity: &identity,
+                prompt: "next prompt",
+                harness: None,
+            })
             .await
             .unwrap();
     }

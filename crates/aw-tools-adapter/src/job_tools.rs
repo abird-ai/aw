@@ -672,7 +672,7 @@ mod tests {
     use crate::jobs_tools::{JobsKind, JobsTool};
     use crate::{configure, LocalToolOptions, ToolMode};
     use aw_agent_core::{
-        Agent, AgentOptions, CancellationToken, CompletionFuture, DeltaSink, Message, PrincipalId,
+        Agent, AgentOptions, CancellationToken, ModelCall, ModelFuture, ModelOutput, PrincipalId,
         Provider, ToolSource,
     };
     use aw_tools::jobs_list::{AgentTreeItem, AgentTreePage};
@@ -732,12 +732,7 @@ mod tests {
 
     struct UnusedProvider;
     impl Provider for UnusedProvider {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -4187,6 +4182,24 @@ mod tests {
                     expired.content,
                     "Job cancellation committed; receipt unavailable; inspect before retry"
                 );
+
+                // Identical text in an ordinary receipt cannot bypass the retired target.
+                use crate::job_runtime::{ControlReplayDecision, ControlReplayReceipt};
+                let ordinary = ControlReplayReceipt::new(Some(reference.clone()), expired);
+                assert!(runtime.finite_cancel_replay(&ctx, &host, ordinary).is_err());
+
+                // Conversely, rewording a completion fact cannot require the lost row.
+                let args = json!({"ref":reference});
+                let fingerprint = crate::job_control::fingerprint("jobs.cancel", &args).unwrap();
+                let ControlReplayDecision::Existing(mut receipt) = runtime
+                    .claim_control_replay(&ctx, &host, "jobs.cancel", fingerprint)
+                    .unwrap()
+                else {
+                    panic!("missing cancellation fact")
+                };
+                receipt.output.content = "reworded static failure".into();
+                let result = runtime.finite_cancel_replay(&ctx, &host, receipt).unwrap();
+                assert_eq!(result.content, "reworded static failure");
                 assert!(matches!(
                     host.manager().get(&id),
                     Err(aw_tools::filesystem::job_manager::Error::NotFound)

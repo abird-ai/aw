@@ -159,18 +159,13 @@ async fn aw_p6_original_unresolved_tool_review(
         EvidenceClass,
     };
     use aw_agent_core::{
-        Agent, AgentOptions, CompletionFuture, DeltaSink, JournalEntry, Message, Outcome, Provider,
-        Role, ToolCall, ToolEffect, ToolRecord, ToolSourceEvidence, ToolStatus, Turn, TurnJournal,
-        TurnStart,
+        Agent, AgentOptions, JournalEntry, Message, ModelCall, ModelFuture, ModelOutput, Outcome,
+        Provider, Role, ToolCall, ToolEffect, ToolRecord, ToolSourceEvidence, ToolStatus, Turn,
+        TurnJournal, TurnStart,
     };
     struct UnusedProvider;
     impl Provider for UnusedProvider {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { panic!("cold Tool review must never dispatch a provider") })
         }
     }
@@ -196,7 +191,7 @@ async fn aw_p6_original_unresolved_tool_review(
             turn_id: 1,
             prompt: "original effect".into(),
             identity: identity.clone(),
-        })
+        }.into())
         .await
         .unwrap();
     let call = ToolCall {
@@ -262,7 +257,7 @@ async fn aw_p6_original_unresolved_tool_review(
             tool_records: vec![finished],
             context_messages: vec![Message::text(1024, Role::User, "original effect"), proposed],
             needs_reconciliation: true,
-        })
+        }.into())
         .await
         .unwrap();
     let archive = capture_partial(&store, &bundles, |_, _| Ok(()))

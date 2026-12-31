@@ -1,18 +1,25 @@
 # aw-agent-core
 
-Headless Rust agent SDK, version 0.2.0. In-memory multi-turn conversation, injected providers, typed lifecycle events, cancellation and trusted native async extension hooks. No terminal editor, HTTP client, web server, tool execution or database dependency.
+Headless Rust Agent, conversation and extension contracts. No HTTP client,
+terminal, web server or database required. Supplied as workspace source,
+not a stable ABI. See the [SDK](../../.agents/docs/SDK.md), [host migration](../../.agents/docs/SDK.md#port-a-rust-host)
+and [build status](../../.agents/docs/BUILD-STATUS.md).
 
-See [SDK guide](../../.agents/docs/SDK.md), [embedding example](../../examples/sdk-host/src/main.rs), [extension library](../../examples/rust-extension/src/lib.rs), and [build status](../../.agents/docs/BUILD-STATUS.md). This crate is supplied as local source, not published on crates.io or a stable ABI. It was not compiled in the authoring environment.
-
-
-Phase 3 adds the optional `TurnJournal` and `HistoryState` contracts. The concrete SQLite implementation is a separate `aw-store` crate; it is not a core dependency. See [state](../../.agents/docs/STATE.md) and [SDK](../../.agents/docs/SDK.md). Current crate version0.4.0 remains source-candidate/uncompiled in the authoring host.
-
-
-## Current Phase 10 / source 0.11.0
-
-Ordered context blocks and a separate tool-free SummaryExecutor/SummaryJournal are added, with before/after-summary hooks and current source-aware journal guards. HTTP/filesystem/SQLite remain outside the core. [SDK contract](../../.agents/docs/SDK.md) · [Context implementation](../../.agents/docs/CONTEXT-FLOW-IMPLEMENTATION.md). These APIs are source candidates, not compiled or security-audited here.
-
-
-## Phase 11 / source 0.12.0 — hardening
-
-The stream sink keeps a sticky failure, source/account access is checked again after awaited intent writes and summary output hooks, and standalone summaries use the normal extension registry checks. See [accepted history](../../.agents/plans/accepted-history/TODO.md) and the real compiler gate. Source tests are provided; compilation is not claimed by the reference Python test result.
+- Use `Agent::prompt` for text or `Agent::generate` for selected providers,
+  settings, schemas and [ordered input and output](../../.agents/docs/SDK.md#submit-ordered-text-and-media-in-rust).
+  A trusted host supplies provenance through `generate_from`. A returned
+  Turn can fail. Only `Generation::answer()` exposes accepted final parts.
+- Implement [Provider](src/provider.rs) with one `invoke`. Preflight sees
+  descriptors, not the prompt. Forward the original `ModelCall` through setup.
+  Write provisional content to `ModelOutput`; return a typed finish and usage,
+  not a second answer. [Local example](../../examples/sdk-host/src/fixture.rs).
+- Use [RoundPolicy](src/agent/round.rs) for a smaller offer and whole-group
+  admission. It cannot grant execution. Native reviewed tools pair approval
+  and dispatch. [Extension example](../../examples/rust-extension/src/lib.rs).
+- Use [TurnJournal](src/journal.rs) to record intent before effects, preserve
+  ordered receipts and settle the Turn. Context preparation does not consume
+  attachments. Standalone summaries use their own journal and source gates.
+  [State and recovery](../../.agents/docs/STATE.md).
+- Keep complete proposal/result groups with `OrderedMessages`. Use
+  `json::object` on original bytes to reject duplicate decoded keys before
+  insertion. Neither check proves authority to send or replay.

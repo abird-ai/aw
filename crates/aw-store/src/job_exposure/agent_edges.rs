@@ -287,11 +287,14 @@ mod tests {
         };
         let (_, handle) = store.activate(&owner, &s.id, &b.id).unwrap();
         handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "delegate".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "delegate".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let create = |title| {

@@ -108,21 +108,24 @@ async fn snapshot_retains_settled_result_before_attachment_without_repairing_it(
     store.connection().unwrap().execute_batch("CREATE TEMP TRIGGER hold_attachment BEFORE UPDATE ON main.branches
         WHEN OLD.active_run IS NOT NULL AND NEW.active_run IS NULL BEGIN SELECT RAISE(ABORT,'hold attachment'); END").unwrap();
     let result = j
-        .finish(Turn {
-            id: 1,
-            prompt: "seed".into(),
-            answer: String::new(),
-            model: "fixture".into(),
-            profile: "fixture".into(),
-            outcome: Outcome::Cancelled,
-            meta: None,
-            error: None,
-            actor: Some(owner.clone()),
-            tool_records: vec![],
-            invocations: vec![],
-            context_messages: vec![],
-            needs_reconciliation: false,
-        })
+        .finish(
+            Turn {
+                id: 1,
+                prompt: "seed".into(),
+                answer: String::new(),
+                model: "fixture".into(),
+                profile: "fixture".into(),
+                outcome: Outcome::Cancelled,
+                meta: None,
+                error: None,
+                actor: Some(owner.clone()),
+                tool_records: vec![],
+                invocations: vec![],
+                context_messages: vec![],
+                needs_reconciliation: false,
+            }
+            .into(),
+        )
         .await;
     assert!(result.is_err());
     let reference = format!("{}/t:1", target.canonical_ref());

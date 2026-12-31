@@ -66,21 +66,24 @@ impl SourceFixture {
             .activate(&self.actor, &self.session, &self.branch)
             .unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "register a source Job".into(),
-                identity: InvocationIdentity {
-                    actor: self.actor.clone(),
-                    account_id: "local".into(),
-                    account_owner: AccountOwner::User(self.actor.clone()),
-                    payer: BillingOwner::User(self.actor.clone()),
-                    credential_custody: CredentialCustody::UserDevice("local".into()),
-                    credential_version: None,
-                    inference_executor: "local".into(),
-                    model: "model".into(),
-                    grant_revision: 1,
-                },
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "register a source Job".into(),
+                    identity: InvocationIdentity {
+                        actor: self.actor.clone(),
+                        account_id: "local".into(),
+                        account_owner: AccountOwner::User(self.actor.clone()),
+                        payer: BillingOwner::User(self.actor.clone()),
+                        credential_custody: CredentialCustody::UserDevice("local".into()),
+                        credential_version: None,
+                        inference_executor: "local".into(),
+                        model: "model".into(),
+                        grant_revision: 1,
+                    },
+                }
+                .into(),
+            )
             .await
             .unwrap();
         journal

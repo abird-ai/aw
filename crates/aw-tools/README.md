@@ -153,6 +153,23 @@ spelling and route through the same exact prepared-grant model. This path is cov
 by shared grammar tests and Windows cross-compilation; native Windows execution CI
 remains a separate platform verification gate.
 
+## Typed repository results
+
+- Use `read::window` for whole lines. If the first line cannot fit, the
+  request fails. A later oversized line leaves a complete prefix and
+  `has_more`. Unnumbered output preserves CRLF. Skipped and returned lines
+  share the binary guard, including rejection of form feed.
+- `search::grep_with` borrows a file, count or atomic hit/context group at a
+  time. `Continue` accepts it. `Break` stops **before** it; refusing the first
+  item is a limit error. Discard partial visits on error. Use `grep` for
+  escaped labels and bounded rendered output.
+- Resume at `GrepSummary::next_offset`; context lines do not advance it.
+  Inspect `incomplete` even without a next offset. `content_bytes` counts
+  successful content reads, not all backend I/O.
+- `filesystem::discovery::ranked` returns the selected page before formatting.
+  Use `filesystem::direct::Output::status` for Graph dependencies, not text
+  markers, file names or error strings.
+
 ## Page sizes
 
 Set defaults and maxima once on the host's `Toolset`. Use the same

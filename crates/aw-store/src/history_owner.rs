@@ -2748,32 +2748,38 @@ mod tests {
 
     async fn start_turn(handle: &crate::SessionHandle, actor: &PrincipalId, turn: u64) {
         handle
-            .begin(TurnStart {
-                turn_id: turn,
-                prompt: "seed".into(),
-                identity: identity(actor),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: turn,
+                    prompt: "seed".into(),
+                    identity: identity(actor),
+                }
+                .into(),
+            )
             .await
             .unwrap();
     }
 
     async fn finish_turn(handle: &crate::SessionHandle, actor: &PrincipalId, id: u64) {
         handle
-            .finish(Turn {
-                id,
-                prompt: "seed".into(),
-                answer: "answer".into(),
-                model: "fixture".into(),
-                profile: "fixture".into(),
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(actor.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
+            .finish(
+                Turn {
+                    id,
+                    prompt: "seed".into(),
+                    answer: "answer".into(),
+                    model: "fixture".into(),
+                    profile: "fixture".into(),
+                    outcome: Outcome::Completed,
+                    meta: None,
+                    error: None,
+                    actor: Some(actor.clone()),
+                    tool_records: Vec::new(),
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
     }
@@ -3504,29 +3510,35 @@ mod tests {
             .unwrap();
         let identity = identity(&owner);
         source_handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "committed seed".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "committed seed".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         source_handle
-            .finish(Turn {
-                id: 1,
-                prompt: "committed seed".into(),
-                answer: "seed answer".into(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(owner.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
+            .finish(
+                Turn {
+                    id: 1,
+                    prompt: "committed seed".into(),
+                    answer: "seed answer".into(),
+                    model: identity.model.clone(),
+                    profile: identity.account_id.clone(),
+                    outcome: Outcome::Completed,
+                    meta: None,
+                    error: None,
+                    actor: Some(owner.clone()),
+                    tool_records: Vec::new(),
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         {
@@ -3706,29 +3718,35 @@ mod tests {
             .activate(&owner, &inherited.id, &inherited_branch.id)
             .unwrap();
         inherited_handle
-            .begin(TurnStart {
-                turn_id: 2,
-                prompt: "local continuation".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 2,
+                    prompt: "local continuation".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         inherited_handle
-            .finish(Turn {
-                id: 2,
-                prompt: "local continuation".into(),
-                answer: "local answer".into(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(owner.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
+            .finish(
+                Turn {
+                    id: 2,
+                    prompt: "local continuation".into(),
+                    answer: "local answer".into(),
+                    model: identity.model.clone(),
+                    profile: identity.account_id.clone(),
+                    outcome: Outcome::Completed,
+                    meta: None,
+                    error: None,
+                    actor: Some(owner.clone()),
+                    tool_records: Vec::new(),
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let newcomer = PrincipalId::new("internal:fixture:fork-newcomer").unwrap();
@@ -3816,11 +3834,14 @@ mod tests {
             .is_ok());
 
         source_handle
-            .begin(TurnStart {
-                turn_id: 2,
-                prompt: "still running".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 2,
+                    prompt: "still running".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         assert!(store
@@ -3870,21 +3891,24 @@ mod tests {
         }
 
         source_handle
-            .finish(Turn {
-                id: 2,
-                prompt: "still running".into(),
-                answer: "second answer".into(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(owner.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
+            .finish(
+                Turn {
+                    id: 2,
+                    prompt: "still running".into(),
+                    answer: "second answer".into(),
+                    model: identity.model.clone(),
+                    profile: identity.account_id.clone(),
+                    outcome: Outcome::Completed,
+                    meta: None,
+                    error: None,
+                    actor: Some(owner.clone()),
+                    tool_records: Vec::new(),
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let (turn_one, turn_one_branch) = store

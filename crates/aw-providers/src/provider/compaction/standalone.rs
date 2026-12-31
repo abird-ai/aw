@@ -259,5 +259,6 @@ async fn read(request: reqwest::RequestBuilder) -> Result<Value> {
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| Error::Protocol("invalid JSON compact response"))
+    aw_agent_core::json::object(&body, capture::MAX_WINDOW, aw_agent_core::json::MAX_DEPTH)
+        .map_err(|_| Error::Protocol("invalid JSON compact response"))
 }

@@ -124,10 +124,9 @@ impl PromptOptionsArgs {
             return Ok(options);
         };
         let validate = |options: &TurnOptions| {
-            let facts = profile.validate_model_request(model, options)?;
+            let support = profile.validate_model_options(model, options)?;
             if run.preflight_tools
-                && profile.request_tool_limit(options, &facts)
-                    != aw_agent_core::provider::ToolInputLimit::Unrestricted
+                && support.tool_limit() != aw_agent_core::provider::ToolInputLimit::Unrestricted
             {
                 return Err(Error::Unavailable(
                     "this request cannot use the selected tools",

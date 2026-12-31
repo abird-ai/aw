@@ -6832,9 +6832,9 @@ impl Host {
                 .ok_or(Error::Denied("Agent owner unavailable"))?;
             owner.verify_rpc_agent(agent)?;
             owner.verify_rpc_state()?;
-            if !agent
+            if agent
                 .execution_binding()
-                .is_some_and(|binding| binding.canonical_ref() == current.canonical_ref)
+                .is_none_or(|binding| binding.canonical_ref() != current.canonical_ref)
                 || agent.actor() != &actor
             {
                 return Err(Error::Conflict(
@@ -8275,14 +8275,14 @@ impl Host {
                 Some(selected) => selected,
                 None => agent.default_selection()?,
             };
-            runtime.block_on(agent.prompt_from(
-                &selected,
-                text,
-                source.attribution(),
-                &options,
-                cancelled(cancel.clone()),
-                &mut event,
-            ))
+            runtime
+                .block_on(agent.generate_from(
+                    source.attribution(),
+                    options.generate(&text).using(&selected).deliver(&mut event),
+                    cancelled(cancel.clone()),
+                    |_| {},
+                ))
+                .map(aw_agent_core::Generation::into_turn)
         };
         if let Some(canonical) = event_owner.as_deref() {
             let _ = runtime.block_on(self.tools.agent_jobs.deliver_source_events(canonical));

@@ -32,8 +32,9 @@ fn private_parts(
     if raw.len() > MAX_PRIVATE {
         return Err(Error::Limit("Gemini private continuation exceeds 512 KiB"));
     }
-    let saved: Value = serde_json::from_str(raw)
-        .map_err(|_| Error::Protocol("invalid Gemini private continuation"))?;
+    let saved =
+        aw_agent_core::json::object(raw.as_bytes(), MAX_PRIVATE, aw_agent_core::json::MAX_DEPTH)
+            .map_err(|_| Error::Protocol("invalid Gemini private continuation"))?;
     if saved["provider"] != "gemini"
         || saved["model"] != model
         || saved["endpoint"] != profile.base_url
@@ -363,7 +364,7 @@ impl Decoder {
         if data.trim().is_empty() {
             return Err(Error::Protocol("empty Gemini SSE data frame"));
         }
-        let chunk: Value = serde_json::from_str(data)
+        let chunk = super::decode::event_object(data)
             .map_err(|_| Error::Protocol("invalid Gemini stream JSON"))?;
         if chunk.get("error").is_some_and(|v| !v.is_null()) {
             return Err(Error::Protocol("Gemini stream error (details withheld)"));
@@ -579,8 +580,8 @@ impl Decoder {
             }
             private = Some(envelope);
         }
-        Ok(ModelReply {
-            meta: CompletionMeta {
+        ModelReply::from_parts(
+            CompletionMeta {
                 finish_reason: if !self.calls.is_empty() {
                     "tool_calls".into()
                 } else {
@@ -588,9 +589,9 @@ impl Decoder {
                 },
                 usage: self.meta.usage,
             },
-            tool_calls: self.calls,
-            provider_context: private,
-        })
+            self.calls,
+            private,
+        )
     }
 }
 
@@ -739,13 +740,13 @@ mod tests {
         let visible = read_turn(&mut decoder, &chunks).unwrap();
         assert_eq!(visible, "Checking ");
         let reply = decoder.finish().unwrap();
-        assert_eq!(reply.meta.finish_reason, "tool_calls");
-        assert_eq!(reply.meta.usage.input_tokens, Some(20));
-        assert_eq!(reply.meta.usage.output_tokens, Some(13));
-        assert_eq!(reply.tool_calls.len(), 1);
-        assert_eq!(reply.tool_calls[0].id, "function-call-id");
+        assert_eq!(reply.meta().finish_reason, "tool_calls");
+        assert_eq!(reply.meta().usage.input_tokens, Some(20));
+        assert_eq!(reply.meta().usage.output_tokens, Some(13));
+        assert_eq!(reply.tool_calls().len(), 1);
+        assert_eq!(reply.tool_calls()[0].id, "function-call-id");
         let mut assistant = Message::text(5, Role::Assistant, visible);
-        assistant.tool_calls = reply.tool_calls;
+        assistant.tool_calls = reply.tool_calls().to_vec();
         assistant.provider_context = reply.provider_context;
         assert!(serde_json::to_string(&assistant)
             .unwrap()
@@ -796,10 +797,9 @@ mod tests {
             call(Some("fc-2"),"b",None)]},"finishReason":"STOP"}]})];
         read_turn(&mut first, &steps).unwrap();
         let first = first.finish().unwrap();
-        assert_eq!(first.tool_calls.len(), 2);
+        assert_eq!(first.tool_calls().len(), 2);
         let mut assistant = Message::text(1, Role::Assistant, "");
-        assistant.provider_context = first.provider_context;
-        assistant.tool_calls = first.tool_calls;
+        (_, assistant.tool_calls, assistant.provider_context) = first.into_parts();
         let mut a = Message::text(2, Role::Tool, "A");
         a.name = Some("read".into());
         a.tool_call_id = Some("fc-1".into());
@@ -830,8 +830,7 @@ mod tests {
         read_turn(&mut second, &steps).unwrap();
         let second = second.finish().unwrap();
         let mut assistant2 = Message::text(4, Role::Assistant, "");
-        assistant2.provider_context = second.provider_context;
-        assistant2.tool_calls = second.tool_calls;
+        (_, assistant2.tool_calls, assistant2.provider_context) = second.into_parts();
         let mut c = Message::text(5, Role::Tool, "C");
         c.name = Some("read".into());
         c.tool_call_id = Some("fc-3".into());
@@ -863,14 +862,13 @@ mod tests {
             call(None,"a",None)]},"finishReason":"STOP"}]})];
         read_turn(&mut decoder, &values).unwrap();
         let reply = decoder.finish().unwrap();
-        assert_eq!(reply.tool_calls.len(), 1);
-        assert!(reply.tool_calls[0].id.starts_with(GENERATED_ID_PREFIX));
+        assert_eq!(reply.tool_calls().len(), 1);
+        assert!(reply.tool_calls()[0].id.starts_with(GENERATED_ID_PREFIX));
         let mut model = Message::text(1, Role::Assistant, "");
-        model.provider_context = reply.provider_context;
-        model.tool_calls = reply.tool_calls.clone();
+        (_, model.tool_calls, model.provider_context) = reply.into_parts();
         let mut output = Message::text(2, Role::Tool, "A");
         output.name = Some("read".into());
-        output.tool_call_id = Some(reply.tool_calls[0].id.clone());
+        output.tool_call_id = Some(model.tool_calls[0].id.clone());
         let request = body(&p, &[model, output], "gemini-2.5-flash", &[]).unwrap();
         assert!(request["contents"][0]["parts"][0]["functionCall"]
             .get("id")
@@ -887,7 +885,7 @@ mod tests {
             part["functionCall"]["id"] = id;
             decoder.event(&payload(json!({"candidates":[{"index":index,
                 "content":{"role":role,"parts":[part]},"finishReason":"STOP"}]})))?;
-            Ok(decoder.finish()?.tool_calls.len())
+            Ok(decoder.finish()?.tool_calls().len())
         };
         assert_eq!(decode(Value::Null, Value::Null, Value::Null).unwrap(), 1);
         let results = [
@@ -975,9 +973,9 @@ mod tests {
         )
         .unwrap();
         let result = decoder.finish().unwrap();
-        assert_eq!(result.meta.finish_reason, "refusal");
-        assert_eq!(result.meta.usage.input_tokens, Some(7));
-        assert_eq!(result.meta.usage.output_tokens, None);
+        assert_eq!(result.meta().finish_reason, "refusal");
+        assert_eq!(result.meta().usage.input_tokens, Some(7));
+        assert_eq!(result.meta().usage.output_tokens, None);
         let mut decoder = Decoder::new(false, "gemini-2.5-flash", &p);
         decoder.structured_answer = true;
         assert!(read_turn(
@@ -1013,9 +1011,9 @@ mod tests {
         ];
         assert_eq!(read_turn(&mut decoder, &chunks).unwrap(), "Hello");
         let reply = decoder.finish().unwrap();
-        assert_eq!(reply.meta.finish_reason, "stop");
-        assert_eq!(reply.meta.usage.input_tokens, Some(7));
-        assert_eq!(reply.meta.usage.output_tokens, Some(5));
+        assert_eq!(reply.meta().finish_reason, "stop");
+        assert_eq!(reply.meta().usage.input_tokens, Some(7));
+        assert_eq!(reply.meta().usage.output_tokens, Some(5));
     }
 
     #[test]

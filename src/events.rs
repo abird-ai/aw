@@ -246,11 +246,14 @@ mod tests {
         let identity = identity(&actor);
         let (_, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "event tool turn".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "event tool turn".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
 

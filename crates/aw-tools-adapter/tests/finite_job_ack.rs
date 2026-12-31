@@ -49,8 +49,14 @@ impl TurnJournal for AuditJournal {
     fn invocation_scope(&self) -> Result<Option<InvocationScope>> {
         Ok(Some(self.scope.clone()))
     }
-    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
+        Box::pin(async move { Ok(input.into_plain()?.1.into()) })
+    }
+    fn start_invocation(&self, _: u64, start: InvocationStart) -> JournalFuture<'_, JournalAppend> {
+        Box::pin(async move {
+            self.entries.lock().unwrap().push(start.into_entry());
+            Ok(JournalAppend::Committed)
+        })
     }
     fn append<'a>(&'a self, _: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async move {
@@ -58,7 +64,7 @@ impl TurnJournal for AuditJournal {
             Ok(())
         })
     }
-    fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+    fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
     fn acknowledge<'a>(&'a self, note: String) -> JournalFuture<'a, ()> {
@@ -92,24 +98,12 @@ impl Script {
     }
 }
 impl Provider for Script {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("tool provider required")) })
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        _: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
         Box::pin(async move {
             let reply = self.replies.lock().unwrap().pop_front().unwrap();
             let (name, arguments) = match reply {
@@ -168,29 +162,19 @@ impl Provider for Script {
                 }
                 Reply::List => ("list_payload", json!({})),
                 Reply::Done => {
-                    sink("done")?;
-                    return Ok(ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: "stop".into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    });
+                    out.text("done")?;
+                    return Ok(ModelReply::answer(Default::default()));
                 }
             };
             let ordinal = self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(ModelReply {
-                meta: CompletionMeta {
-                    finish_reason: "tool_calls".into(),
-                    ..Default::default()
-                },
-                tool_calls: vec![ToolCall {
+            ModelReply::calls(
+                vec![ToolCall {
                     id: format!("native-ack-{ordinal}"),
                     name: name.into(),
                     arguments,
                 }],
-                ..Default::default()
-            })
+                Default::default(),
+            )
         })
     }
 }

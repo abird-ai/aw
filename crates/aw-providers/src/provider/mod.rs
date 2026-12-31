@@ -1,12 +1,16 @@
 //! Real HTTP adapters. No model discovery, auth refresh, redirects or retries.
 mod anthropic;
 mod chat;
+mod codec;
 pub mod compaction;
 mod continuation;
 pub mod decode;
 mod funding;
 mod reset;
 
+pub use codec::{
+    DecodedResponse, PreparedRequest, ProposalFault, ResponseDecoder, ResponseEvidence,
+};
 pub use funding::{FundingObservation, FundingReply};
 
 // Only an original, direct inference connection refusal can attest no
@@ -125,11 +129,12 @@ use sha2::{Digest, Sha256};
 use std::{borrow::Cow, io::Read, time::Duration};
 use zeroize::Zeroizing;
 
-pub use aw_agent_core::provider::{CompletionFuture, DeltaSink, ModelFuture, ModelReply, Provider};
+pub use aw_agent_core::provider::{DeltaSink, ModelFuture, ModelReply, Provider};
 use aw_agent_core::{
     error::ProviderLimit,
     provider::{missing_tool_continuation, ToolInputLimit},
-    InvocationContext, Role, ToolSpec, TurnOptions,
+    ModelCall, ModelIntent, ModelOutput, ModelRequest, RequestSupport, RetryKind, Role, ToolSpec,
+    TurnOptions,
 };
 
 pub struct HttpProvider {
@@ -446,20 +451,18 @@ impl Profile {
 }
 
 impl HttpProvider {
-    async fn execute(
-        &self,
-        messages: &[Message],
-        model: &str,
-        tools: &[ToolSpec],
-        sink: &mut DeltaSink<'_>,
-        turn: Option<(&InvocationContext, &TurnOptions)>,
-        admitted: Option<aw_agent_core::provider::AdmittedInvocation<'_>>,
-    ) -> Result<ModelReply> {
+    async fn execute(&self, call: ModelCall<'_>, out: &mut ModelOutput<'_>) -> Result<ModelReply> {
+        out.check()?;
+        let request = call.request();
+        let model = request.model();
+        let messages = request.messages();
+        let tools = request.tools();
+        let options = request.options();
+        let turn = call.context().map(|context| (context, options));
+        let admitted = call.admission();
         aw_agent_core::validate_messages(messages)?;
-        let contract = self
-            .profile
-            .validate_invocation(model, messages, tools, turn)?;
-        let output_schema = turn.and_then(|(_, options)| options.output_schema());
+        let contract = self.profile.validate_invocation(&call)?;
+        let output_schema = options.output_schema();
         #[cfg(feature = "prompt-image")]
         let parts = match turn {
             Some((context, options)) if options.has_input_parts() => Some(media::user_parts(
@@ -474,7 +477,6 @@ impl HttpProvider {
         let parts = None;
         let protocol = self.adapter.protocol;
         let session = admitted
-            .as_ref()
             .and_then(|a| a.compaction_window())
             .map(compaction::ResponsesSession::from_window)
             .transpose()?;
@@ -482,8 +484,7 @@ impl HttpProvider {
             && (matches!(protocol, Protocol::Ollama | Protocol::Responses)
                 || self.adapter.dialect.reasoning_content()
                 || (matches!(protocol, Protocol::Messages | Protocol::Gemini)
-                    && (parts.is_some()
-                        || turn.is_some_and(|(_, options)| options.generation.is_some()))))
+                    && (parts.is_some() || options.generation.is_some())))
             && (!tools.is_empty() || messages.iter().any(|m| m.provider_context.is_some()))
         {
             Some(Continuation::new(
@@ -496,12 +497,12 @@ impl HttpProvider {
         } else {
             None
         };
-        let vision = turn.is_some_and(|(_, options)| options.has_image());
+        let vision = options.has_image();
         let agent = messages
             .iter()
             .any(|m| matches!(m.role, Role::Assistant | Role::Tool));
         let (mut round, mut body) = if let Some(session) = &session {
-            let (round, body) = session.prepare(admitted.as_ref(), turn, model, messages, tools)?;
+            let (round, body) = session.prepare(admitted, turn, model, messages, tools)?;
             (Some(round), body)
         } else {
             (
@@ -551,13 +552,11 @@ impl HttpProvider {
             .as_ref()
             .or(self.credential.as_ref())
             .map(|k| k.as_str());
-        if let Some(request) = turn.and_then(|(_, options)| AdmittedRequest::from_turn(options)) {
+        if let Some(request) = AdmittedRequest::from_turn(options) {
             request.check_dispatch(key)?;
         }
         let request = self.adapter.authorize_http(request, key)?;
-        if let Some(invocation) = admitted {
-            invocation.revalidate()?;
-        }
+        call.revalidate()?;
         if let Some(round) = &mut round {
             round.dispatch()?;
         }
@@ -585,11 +584,11 @@ impl HttpProvider {
             self.idle_timeout,
             attempt.as_mut().map(|a| a.observation()),
             round.as_mut().map(|r| &mut r.capture),
-            sink,
+            &mut |s| out.text(s),
         )
         .await?;
         if let Some(attempt) = &mut attempt {
-            attempt.terminal(&reply.meta.usage);
+            attempt.terminal(reply.usage());
         }
         if let Some(round) = round {
             round.finish(messages, &mut reply)?;
@@ -660,19 +659,7 @@ fn public_tool_round(messages: &[Message], tools: &[ToolSpec]) -> Option<()> {
 }
 
 impl Profile {
-    fn chat_retry_projection(&self, model: &str, messages: &[Message]) -> Option<[u8; 32]> {
-        if !ToolInputLimit::NoTools.accepts(messages, &[]) {
-            return None;
-        }
-        self.project_chat_post(model, messages, &[])
-    }
-
-    fn round_retry_projection(
-        &self,
-        model: &str,
-        messages: &[Message],
-        tools: &[ToolSpec],
-    ) -> Option<[u8; 32]> {
+    fn stock_tool_round(&self) -> bool {
         // Only model selection and the qualified root may vary. An omitted
         // dialect selects the endpoint default. Fail closed on new settings.
         let mut stock = Self::for_endpoint(self.kind, &self.base_url);
@@ -681,20 +668,22 @@ impl Profile {
         if self.dialect.is_none() {
             stock.dialect = None;
         }
-        if self != &stock || tools.is_empty() {
-            return None;
-        }
-        self.project_chat_post(model, messages, tools)
+        self == &stock
     }
 
-    fn project_chat_post(
-        &self,
-        model: &str,
-        messages: &[Message],
-        tools: &[ToolSpec],
-    ) -> Option<[u8; 32]> {
+    fn retry_projection(&self, kind: RetryKind, request: &ModelRequest<'_>) -> Option<[u8; 32]> {
         use crate::config::{CredentialHeader, Preset, RequestHeaders};
 
+        let model = request.model();
+        let messages = request.messages();
+        let tools = request.tools();
+        let eligible = match kind {
+            RetryKind::Opening => ToolInputLimit::NoTools.accepts(messages, tools),
+            RetryKind::ToolRound => !tools.is_empty() && self.stock_tool_round(),
+        };
+        if !eligible || !request.options().is_empty() {
+            return None;
+        }
         let adapter = self.adapter();
         let domain: &[u8] = match adapter.protocol {
             Protocol::Ollama if adapter == Preset::named("ollama")?.adapter() => {
@@ -735,10 +724,10 @@ impl Profile {
             return None;
         }
         aw_agent_core::validate_messages(messages).ok()?;
-        if !tools.is_empty() {
+        if matches!(kind, RetryKind::ToolRound) {
             public_tool_round(messages, tools)?;
         }
-        let contract = self.validate_generation(model, messages, tools).ok()?;
+        let contract = self.validate_projection(request).ok()?;
         // With no private fields, Ollama's live continuation adds nothing.
         let body = self
             .encode_body(contract, messages, model, tools, None, None)
@@ -753,7 +742,7 @@ impl Profile {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<ModelContract> {
-        self.validate_invocation(model, messages, tools, None)
+        self.validate_projection(&ModelRequest::new(model, messages, tools))
     }
 
     fn schema_tool_limit(&self) -> ToolInputLimit {
@@ -767,7 +756,7 @@ impl Profile {
         }
     }
 
-    pub fn request_tool_limit(
+    fn request_tool_limit(
         &self,
         options: &TurnOptions,
         facts: &aw_agent_core::provider::target::ModelFacts,
@@ -781,35 +770,48 @@ impl Profile {
         }
     }
 
-    /// Validate the exact request before lazy client or credential resolution.
-    pub fn validate_invocation(
-        &self,
-        model: &str,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        turn: Option<(&InvocationContext, &TurnOptions)>,
-    ) -> Result<ModelContract> {
-        if let Some((ctx, options)) = turn {
-            if options.generation.is_some()
-                && (ctx.identity.model != model
-                    || ctx.scope.is_some()
-                    || !matches!(ctx.purpose, aw_agent_core::InvocationPurpose::Chat))
-            {
-                return Err(Error::Denied(
-                    "generation overrides require the selected live Chat Turn",
-                ));
-            }
-            if options.output_schema().is_some()
-                && !self.schema_tool_limit().accepts(messages, tools)
-            {
-                return Err(Error::Unavailable(
-                    "this endpoint cannot combine tools and strict schemas",
-                ));
-            }
+    /// Resolve once without credentials, prompt text or media bytes.
+    pub fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        let contract = self.intent_contract(&intent)?;
+        Ok(self.support_for(intent.options(), contract))
+    }
+
+    fn support_for(&self, options: &TurnOptions, contract: ModelContract) -> RequestSupport {
+        let facts = contract.model_facts();
+        let limit = self.request_tool_limit(options, &facts);
+        RequestSupport::text(self.supports_tools()).with_facts(facts, limit)
+    }
+
+    /// Check the live call before lazy setup, credential resolution and dispatch.
+    pub fn validate_invocation(&self, call: &ModelCall<'_>) -> Result<ModelContract> {
+        call.revalidate()?;
+        let request = call.request();
+        if request.options().generation.is_some()
+            && call.context().is_none_or(|ctx| {
+                ctx.scope.is_some()
+                    || !matches!(ctx.purpose, aw_agent_core::InvocationPurpose::Chat)
+            })
+        {
+            return Err(Error::Denied(
+                "generation overrides require the selected live Chat Turn",
+            ));
         }
-        let contract = self.turn_contract(model, turn.map(|(_, options)| options))?;
-        let caps = contract.capabilities;
-        if caps.tools == Some(false) && !ToolInputLimit::NoTools.accepts(messages, tools) {
+        self.validate_projection(request)
+    }
+
+    fn validate_projection(&self, request: &ModelRequest<'_>) -> Result<ModelContract> {
+        let options = request.options();
+        let messages = request.messages();
+        let tools = request.tools();
+        if options.output_schema().is_some() && !self.schema_tool_limit().accepts(messages, tools) {
+            return Err(Error::Unavailable(
+                "this endpoint cannot combine tools and strict schemas",
+            ));
+        }
+        let contract = self.turn_contract(request.model(), options)?;
+        if contract.capabilities.tools == Some(false)
+            && !ToolInputLimit::NoTools.accepts(messages, tools)
+        {
             return Err(Error::Unavailable(
                 "this endpoint or model cannot accept tools or tool history",
             ));
@@ -822,58 +824,61 @@ impl Profile {
         Ok(contract)
     }
 
-    pub fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
-        self.turn_contract(model, Some(options)).map(|_| ())
-    }
-
-    /// Effective model facts after applying this Turn's controls and any
-    /// selected snapshot. Does not change the model's default contract.
-    pub fn validate_model_request(
+    /// Check the complete input locally when the caller already owns the bytes.
+    pub fn validate_model_options(
         &self,
         model: &str,
         options: &TurnOptions,
-    ) -> Result<aw_agent_core::provider::target::ModelFacts> {
-        Ok(self.turn_contract(model, Some(options))?.model_facts())
+    ) -> Result<RequestSupport> {
+        Ok(self.support_for(options, self.turn_contract(model, options)?))
     }
 
-    fn turn_contract(&self, model: &str, options: Option<&TurnOptions>) -> Result<ModelContract> {
-        let request = match options {
-            Some(options) => self.request_options(options)?,
-            None => None,
-        };
-        let local = self.generation_contract(model, request.as_deref())?;
-        let contract = match options.and_then(AdmittedRequest::from_turn) {
-            Some(admitted) => admitted.revalidate(self, model, local)?,
-            None => local,
-        };
+    fn turn_contract(&self, model: &str, options: &TurnOptions) -> Result<ModelContract> {
+        options.validate_input_parts()?;
+        let contract = self.intent_contract(&ModelIntent::new(model, options))?;
         #[cfg(feature = "prompt-image")]
-        if let Some(options) = options.filter(|o| o.has_input_parts()) {
+        if options.has_input_parts() {
             options.check_model_input(&contract.model_facts())?;
         }
         Ok(contract)
     }
 
-    /// Credential-free preflight shared by direct, lazy and hosted providers.
+    fn intent_contract(&self, intent: &ModelIntent<'_>) -> Result<ModelContract> {
+        let request = self.request_options(intent)?;
+        let model = intent.model();
+        let local = self.generation_contract(model, request.as_deref())?;
+        match AdmittedRequest::from_turn(intent.options()) {
+            Some(admitted) => admitted.revalidate(self, model, local),
+            None => Ok(local),
+        }
+    }
+
+    /// Check adapter controls before a model has been selected.
     pub fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
-        self.request_options(options).map(|_| ())
+        options.validate_input_parts()?;
+        self.request_options(&ModelIntent::new("", options))
+            .map(|_| ())
     }
 
     fn request_options<'a>(
         &self,
-        options: &'a TurnOptions,
+        intent: &'a ModelIntent<'_>,
     ) -> Result<Option<Cow<'a, RequestOptions>>> {
-        options.validate_input_parts()?;
-        if options.is_empty() {
+        let options = intent.options();
+        if options.is_empty() && !intent.has_input_parts() {
             return Ok(None);
+        }
+        if !options.output.is_text() {
+            return Err(Error::Unavailable("HTTP generation requires text output"));
         }
         if self.oauth_connector.is_some() {
             return Err(Error::Unavailable(
                 "Turn options are unavailable for this OAuth adapter",
             ));
         }
-        if options.has_input_parts() {
+        if intent.has_input_parts() {
             #[cfg(feature = "prompt-image")]
-            media::validate(self.adapter(), options)?;
+            media::validate(self.adapter(), intent.inputs())?;
             #[cfg(not(feature = "prompt-image"))]
             return Err(Error::Unavailable(
                 "this provider build cannot encode prompt parts",
@@ -889,9 +894,10 @@ impl Profile {
             None => options.generation()?,
         };
         let protocol = request.and_then(|r| r.schema_protocol);
-        if options.output_schema().is_some() {
+        if let Some(schema) = options.output_schema() {
             let codec = protocol.unwrap_or(Protocol::Responses);
             self.check_schema_protocol(codec)?;
+            codec.check_schema_assertions(schema)?;
             // Authorize a bare schema just like an explicit codec. Keep the
             // original Turn options and any admitted snapshot untouched.
             if protocol.is_none() {
@@ -909,23 +915,19 @@ impl Profile {
     }
 }
 impl Provider for HttpProvider {
-    fn retry_projection(&self, model: &str, messages: &[Message]) -> Option<[u8; 32]> {
-        if self.credential.is_some() {
-            return None;
-        }
-        self.profile.chat_retry_projection(model, messages)
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        self.profile.preflight(intent)
     }
 
-    fn round_retry_projection(
-        &self,
-        model: &str,
-        messages: &[Message],
-        tools: &[ToolSpec],
-    ) -> Option<[u8; 32]> {
+    fn retry_projection(&self, kind: RetryKind, request: &ModelRequest<'_>) -> Option<[u8; 32]> {
         if self.credential.is_some() {
             return None;
         }
-        self.profile.round_retry_projection(model, messages, tools)
+        self.profile.retry_projection(kind, request)
+    }
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        Box::pin(self.execute(call, out))
     }
 
     fn open_compaction(
@@ -940,103 +942,6 @@ impl Provider for HttpProvider {
         model: &str,
     ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
         Ok(Some(self.profile.resolve_model(model)?.model_facts()))
-    }
-
-    fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
-        self.profile.validate_turn_options(options)
-    }
-    fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
-        self.profile.validate_model_options(model, options)
-    }
-    fn validate_model_request(
-        &self,
-        model: &str,
-        options: &TurnOptions,
-    ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
-        self.profile
-            .validate_model_request(model, options)
-            .map(Some)
-    }
-    fn request_tool_limit(
-        &self,
-        options: &TurnOptions,
-        facts: &aw_agent_core::provider::target::ModelFacts,
-    ) -> ToolInputLimit {
-        self.profile.request_tool_limit(options, facts)
-    }
-    fn invoke<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
-        Box::pin(async move {
-            self.invoke_with_options(
-                context,
-                messages,
-                model,
-                tools,
-                sink,
-                &TurnOptions::default(),
-            )
-            .await
-        })
-    }
-    fn invoke_with_options<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-        options: &'a TurnOptions,
-    ) -> ModelFuture<'a> {
-        Box::pin(self.execute(messages, model, tools, sink, Some((context, options)), None))
-    }
-    fn invoke_admitted<'a>(
-        &'a self,
-        invocation: aw_agent_core::provider::AdmittedInvocation<'a>,
-        messages: &'a [Message],
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-        options: &'a TurnOptions,
-    ) -> ModelFuture<'a> {
-        let ctx = invocation.context();
-        Box::pin(self.execute(
-            messages,
-            &ctx.identity.model,
-            tools,
-            sink,
-            Some((ctx, options)),
-            Some(invocation),
-        ))
-    }
-    fn supports_tools(&self) -> bool {
-        self.profile.supports_tools()
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
-        Box::pin(self.execute(messages, model, tools, sink, None, None))
-    }
-    fn stream<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async move {
-            Ok(self
-                .execute(messages, model, &[], sink, None, None)
-                .await?
-                .meta)
-        })
     }
 }
 
@@ -1077,38 +982,22 @@ impl LazyHttpProvider {
     }
 }
 impl Provider for LazyHttpProvider {
-    fn retry_projection(&self, model: &str, messages: &[Message]) -> Option<[u8; 32]> {
-        self.profile.chat_retry_projection(model, messages)
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        self.profile.preflight(intent)
     }
 
-    fn round_retry_projection(
-        &self,
-        model: &str,
-        messages: &[Message],
-        tools: &[ToolSpec],
-    ) -> Option<[u8; 32]> {
-        self.profile.round_retry_projection(model, messages, tools)
+    fn retry_projection(&self, kind: RetryKind, request: &ModelRequest<'_>) -> Option<[u8; 32]> {
+        self.profile.retry_projection(kind, request)
     }
 
-    fn invoke_admitted<'a>(
-        &'a self,
-        invocation: aw_agent_core::provider::AdmittedInvocation<'a>,
-        messages: &'a [Message],
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-        options: &'a TurnOptions,
-    ) -> ModelFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
-            let context = invocation.context();
-            let model = &context.identity.model;
-            self.profile
-                .validate_invocation(model, messages, tools, Some((context, options)))?;
-            self.get()
-                .await?
-                .invoke_admitted(invocation, messages, tools, sink, options)
-                .await
+            out.check()?;
+            self.profile.validate_invocation(&call)?;
+            self.get().await?.execute(call, out).await
         })
     }
+
     fn open_compaction(
         self: std::sync::Arc<Self>,
         config: &(dyn std::any::Any + Send + Sync),
@@ -1122,101 +1011,13 @@ impl Provider for LazyHttpProvider {
     ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
         Ok(Some(self.profile.resolve_model(model)?.model_facts()))
     }
-
-    fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
-        self.profile.validate_turn_options(options)
-    }
-    fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
-        self.profile.validate_model_options(model, options)
-    }
-    fn validate_model_request(
-        &self,
-        model: &str,
-        options: &TurnOptions,
-    ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
-        self.profile
-            .validate_model_request(model, options)
-            .map(Some)
-    }
-    fn request_tool_limit(
-        &self,
-        options: &TurnOptions,
-        facts: &aw_agent_core::provider::target::ModelFacts,
-    ) -> ToolInputLimit {
-        self.profile.request_tool_limit(options, facts)
-    }
-    fn invoke<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
-        Box::pin(async move {
-            self.invoke_with_options(
-                context,
-                messages,
-                model,
-                tools,
-                sink,
-                &TurnOptions::default(),
-            )
-            .await
-        })
-    }
-    fn invoke_with_options<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-        options: &'a TurnOptions,
-    ) -> ModelFuture<'a> {
-        Box::pin(async move {
-            self.profile
-                .validate_invocation(model, messages, tools, Some((context, options)))?;
-            let client = self.get().await?;
-            client
-                .invoke_with_options(context, messages, model, tools, sink, options)
-                .await
-        })
-    }
-    fn supports_tools(&self) -> bool {
-        self.profile.supports_tools()
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
-        Box::pin(async move {
-            self.profile.validate_generation(model, messages, tools)?;
-            let client = self.get().await?;
-            client.stream_tools(messages, model, tools, sink).await
-        })
-    }
-    fn stream<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async move {
-            self.profile.validate_generation(model, messages, &[])?;
-            let client = self.get().await?;
-            client.stream(messages, model, sink).await
-        })
-    }
 }
 
 #[cfg(test)]
 mod tool_body_tests {
     use super::*;
     use aw_agent_core::{Role, ToolCall};
+    use RetryKind::{Opening, ToolRound};
 
     #[test]
     fn conflicting_or_incomplete_failure_codes_are_not_limit_proof() {
@@ -1254,15 +1055,26 @@ mod tool_body_tests {
         assert!(adapter.selected_env_credential(ENV).await.is_err());
     }
 
-    #[test]
-    fn route_capabilities_control_preflight_and_wire_body() {
+    #[tokio::test]
+    async fn route_capabilities_control_preflight_and_wire_body() {
         let presets = crate::config::builtins();
         for name in ["perplexity", "hyperbolic", "mira"] {
             let profile = presets[name].clone();
             let eager = HttpProvider::new(profile.clone(), Duration::from_secs(1)).unwrap();
             let lazy = LazyHttpProvider::new(profile, Duration::from_secs(1)).unwrap();
-            assert!(!eager.supports_tools() && !lazy.supports_tools());
+            let options = TurnOptions::default();
+            let intent = || ModelIntent::new("model", &options);
+            assert!(!eager.preflight(intent()).unwrap().supports_tools());
+            assert!(!lazy.preflight(intent()).unwrap().supports_tools());
             let history = [Message::text(1, Role::Tool, "result")];
+            let call = ModelCall::direct("model", &history, &[]);
+            let mut sink = |_: &str| Ok(());
+            let mut out = ModelOutput::new(&mut sink);
+            assert!(matches!(
+                lazy.invoke(call, &mut out).await,
+                Err(Error::Unavailable(_))
+            ));
+            assert!(lazy.client.get().is_none());
             assert!(eager
                 .request_body(&history, "model", &[], None, None)
                 .is_err());
@@ -1278,6 +1090,27 @@ mod tool_body_tests {
         assert!(body.get("instructions").is_none());
         assert_eq!(body["input"][0]["role"], "system");
         assert_eq!(body["input"][0]["content"], "system");
+    }
+
+    #[cfg(feature = "prompt-image")]
+    #[test]
+    fn preflight_keeps_part_order_without_prompt_text() {
+        use aw_agent_core::PromptPart;
+        let options = TurnOptions {
+            parts: vec![PromptPart::Text("a".into()), PromptPart::Text("b".into())],
+            ..Default::default()
+        };
+        let intent = || ModelIntent::new("model", &options);
+        use aw_agent_core::InputDescriptor::Text;
+        assert!(intent().options().is_empty());
+        assert!(intent().inputs().eq([Text, Text]));
+        assert!(ModelIntent::new("model", &TurnOptions::default())
+            .inputs()
+            .eq([Text]));
+        let presets = crate::config::builtins();
+        assert!(presets["openai"].preflight(intent()).is_ok());
+        assert!(presets["ollama"].preflight(intent()).is_err());
+        assert!(plan_profile().unwrap().preflight(intent()).is_err());
     }
 
     #[test]
@@ -1300,13 +1133,13 @@ mod tool_body_tests {
         decoder.event("[DONE]").unwrap();
         let mut reply = decoder.finish().unwrap();
         scope.bind(&mut reply).unwrap();
-        assert!(!serde_json::to_string(&reply)
-            .unwrap()
-            .contains("private fixture"));
         let mut assistant = Message::text(1, Role::Assistant, "");
         assert!(!format!("{reply:?}").contains("private fixture"));
-        assistant.tool_calls = reply.tool_calls;
+        assistant.tool_calls = reply.tool_calls().to_vec();
         assistant.provider_context = reply.provider_context;
+        assert!(!serde_json::to_string(&assistant)
+            .unwrap()
+            .contains("private fixture"));
         assert!(!format!("{assistant:?}").contains("private fixture"));
         let encode = |p: &Profile, model: &str, m: &Message| {
             let scope = Continuation::new(
@@ -1383,9 +1216,10 @@ mod tool_body_tests {
         ] {
             let request = profile.resolve_request(model, &RequestOptions::default());
             let generation = profile.validate_generation(model, &[], &[]);
+            let preflight = profile.preflight(ModelIntent::new(model, &TurnOptions::default()));
             assert_eq!(
-                (request.is_ok(), generation.is_ok()),
-                (valid, valid),
+                (request.is_ok(), generation.is_ok(), preflight.is_ok()),
+                (valid, valid, valid),
                 "{:?} {model}",
                 profile.kind
             );
@@ -1663,11 +1497,9 @@ overrides.max_tokens = []
             &[],
         )
         .unwrap();
-        let mut reply = ModelReply {
-            tool_calls: assistant.tool_calls.clone(),
-            provider_context: Some(private.into()),
-            ..ModelReply::default()
-        };
+        let mut reply =
+            ModelReply::calls(assistant.tool_calls.clone(), Default::default()).unwrap();
+        reply.provider_context = Some(private.into());
         scope.bind(&mut reply).unwrap();
         assistant.provider_context = reply.provider_context;
         let messages = [assistant, tool];
@@ -1788,30 +1620,33 @@ overrides.max_tokens = []
                 assert_eq!(domain, expected);
             }
             let expected = chat_post_digest(domain.as_bytes(), &endpoint, body).unwrap();
-            assert_eq!(http.retry_projection("m", &messages), Some(expected));
+            let request = ModelRequest::new("m", &messages, &[]);
+            assert_eq!(http.retry_projection(Opening, &request), Some(expected));
             messages[1].id += 1024;
-            assert_eq!(lazy.retry_projection("m", &messages), Some(expected));
-            assert_ne!(lazy.retry_projection("other", &messages).unwrap(), expected);
+            let request = ModelRequest::new("m", &messages, &[]);
+            assert_eq!(lazy.retry_projection(Opening, &request), Some(expected));
+            let changed = ModelRequest::new("other", &messages, &[]);
+            assert_ne!(lazy.retry_projection(Opening, &changed).unwrap(), expected);
             assert!(lazy.client.get().is_none());
 
             let mut other = profile.clone();
             if name == "ollama" {
                 other.base_url = "http://127.0.0.1:11435".into();
-                assert_ne!(
-                    other.chat_retry_projection("m", &messages).unwrap(),
-                    expected
-                );
+                assert_ne!(other.retry_projection(Opening, &request).unwrap(), expected);
             } else {
                 other.base_url = "https://example.invalid/v1".into();
-                assert!(other.chat_retry_projection("m", &messages).is_none());
+                assert!(other.retry_projection(Opening, &request).is_none());
             }
             messages[1].content.push('!');
-            assert_ne!(lazy.retry_projection("m", &messages).unwrap(), expected);
+            let changed = ModelRequest::new("m", &messages, &[]);
+            assert_ne!(lazy.retry_projection(Opening, &changed).unwrap(), expected);
             messages[0].provider_context = Some("private".into());
-            assert!(lazy.retry_projection("m", &messages).is_none());
+            let private = ModelRequest::new("m", &messages, &[]);
+            assert!(lazy.retry_projection(Opening, &private).is_none());
             profile.api_key_env = Some("AW_FIXTURE_KEY".into());
             let keyed = LazyHttpProvider::new(profile, timeout)?;
-            assert!(keyed.retry_projection("m", &messages[1..]).is_none());
+            let request = ModelRequest::new("m", &messages[1..], &[]);
+            assert!(keyed.retry_projection(Opening, &request).is_none());
         }
         Ok(())
     }
@@ -1856,15 +1691,20 @@ overrides.max_tokens = []
             let endpoint = profile.inference_endpoint("m")?;
             let expected = chat_post_digest(domain.as_bytes(), &endpoint, body).unwrap();
             let project = |history: &[Message], specs: &[ToolSpec]| {
-                lazy.round_retry_projection("m", history, specs)
+                lazy.retry_projection(ToolRound, &ModelRequest::new("m", history, specs))
             };
-            assert_eq!(
-                http.round_retry_projection("m", &messages, &tools),
-                Some(expected)
-            );
+            let round = ModelRequest::new("m", &messages, &tools);
+            assert_eq!(http.retry_projection(ToolRound, &round), Some(expected));
             assert_eq!(project(&messages, &tools), Some(expected));
-            assert!(http.retry_projection("m", &messages).is_none());
+            assert!(http.retry_projection(Opening, &round).is_none());
+            let hidden = ModelRequest::new("m", &messages, &[]);
+            assert!(http.retry_projection(Opening, &hidden).is_none());
             assert!(project(&messages, &[]).is_none());
+            let opening = ModelRequest::new("m", &messages[..1], &[]);
+            assert!(http.retry_projection(Opening, &opening).is_some());
+            assert!(http.retry_projection(ToolRound, &opening).is_none());
+            let offered = ModelRequest::new("m", &messages[..1], &tools);
+            assert!(http.retry_projection(Opening, &offered).is_none());
 
             let mut changed = tools.clone();
             changed[0].parameters["required"] = json!(["path"]);
@@ -1902,14 +1742,10 @@ overrides.max_tokens = []
                 Zeroizing::new("fixture".into()),
                 timeout,
             )?;
-            assert!(keyed
-                .round_retry_projection("m", &messages, &tools)
-                .is_none());
+            assert!(keyed.retry_projection(ToolRound, &round).is_none());
             profile.max_tokens = Some(128);
             let tuned = LazyHttpProvider::new(profile, timeout)?;
-            assert!(tuned
-                .round_retry_projection("m", &messages, &tools)
-                .is_none());
+            assert!(tuned.retry_projection(ToolRound, &round).is_none());
         }
         Ok(())
     }
@@ -1967,7 +1803,7 @@ overrides.max_tokens = []
             let profile = crate::config::Preset::named(name).unwrap().profile();
             let http = HttpProvider::new(profile, Duration::from_secs(1))?;
             let project = |messages: &[Message], specs: &[ToolSpec]| {
-                http.round_retry_projection("m", messages, specs)
+                http.retry_projection(ToolRound, &ModelRequest::new("m", messages, specs))
             };
             let endpoint = http.profile.inference_endpoint("m")?;
             let body = http.request_body(&history, "m", &tools, None, None)?;
@@ -1997,9 +1833,8 @@ overrides.max_tokens = []
         for name in ["ollama-anthropic", "zerogravity", "openai"] {
             let preset = crate::config::Preset::named(name).unwrap();
             let profile = Profile::for_endpoint(preset.kind, preset.base_url);
-            assert!(profile
-                .round_retry_projection("m", &history, &tools)
-                .is_none());
+            let round = ModelRequest::new("m", &history, &tools);
+            assert!(profile.retry_projection(ToolRound, &round).is_none());
         }
         Ok(())
     }

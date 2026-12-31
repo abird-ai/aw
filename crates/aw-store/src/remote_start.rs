@@ -329,8 +329,8 @@ impl SessionStore {
 mod tests {
     use super::*;
     use aw_agent_core::{
-        Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, PrincipalId, Provider,
-        TurnJournal, TurnStart, Usage,
+        Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput, ModelReply, PrincipalId,
+        Provider, TurnJournal, TurnStart, Usage,
     };
     use aw_policy::{Decision, PolicyDecision, Strategy};
     use aw_tools::remote_start::{
@@ -343,18 +343,10 @@ mod tests {
 
     #[cfg(unix)]
     impl Provider for EchoProvider {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [aw_agent_core::Message],
-            _model: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
-                sink("ok")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage::default(),
-                })
+                out.text("ok")?;
+                Ok(ModelReply::answer(Usage::default()))
             })
         }
     }
@@ -478,11 +470,14 @@ mod tests {
             .unwrap();
         let identity = agent.default_identity().unwrap();
         handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "remote".into(),
-                identity,
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "remote".into(),
+                    identity,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let writer_epoch = store

@@ -1,6 +1,6 @@
 use aw_agent_core::{
-    AccountDescriptor, CompletionFuture, DeltaSink, Error, InvocationIdentity, Message, Provider,
-    ProviderAccounts, ProviderSelection, Result,
+    AccountDescriptor, Error, InvocationIdentity, ModelCall, ModelFuture, ModelOutput, ModelReply,
+    Provider, ProviderAccounts, ProviderSelection, Result,
 };
 use aw_store::sponsored_fork::{
     Attempt, BudgetIssuer, BudgetName, ChargeEvidence, Offer, OnwardTerms,
@@ -39,12 +39,7 @@ pub(super) fn provider(
 ) -> (ProviderAccounts, ProviderSelection) {
     struct NoNetwork(Arc<TestBudget>, Exercise);
     impl Provider for NoNetwork {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
                 assert!(
                     self.0.state() == Some(Slot::Held),
@@ -58,17 +53,14 @@ pub(super) fn provider(
                         return Err(Error::BeforeDispatch("adapter refused"))
                     }
                     Exercise::Reply | Exercise::Onward(Hop::Run | Hop::ParentCompleted) => {
-                        sink("funded review")?
+                        out.text("funded review")?
                     }
                     Exercise::Onward(_) => panic!("refused onward provider call"),
                 }
-                Ok(aw_agent_core::CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: aw_agent_core::Usage {
-                        input_tokens: Some(3),
-                        output_tokens: Some(2),
-                    },
-                })
+                Ok(ModelReply::answer(aw_agent_core::Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                }))
             })
         }
     }

@@ -4,6 +4,19 @@ Optional streaming HTTP providers for [aw-agent-core](../aw-agent-core).
 One Agent loop; no automatic provider fallback, model selection, redirects,
 proxy environment use or credential sharing. No Rig dependency.
 
+## Embed a provider
+
+Use the [Agent SDK](../../.agents/docs/SDK.md#port-a-rust-host) for one
+`ModelCall` and one bounded writer, including through lazy and credential
+wrappers. Stock HTTP supports text answers and protocol-specific tool calls.
+Media input does not imply media output.
+
+For a [restricted sender](../../.agents/docs/SDK.md#use-a-restricted-sender),
+`PreparedRequest` exposes the credential-free body and its single-response
+decoder. Select `ResponseEvidence::Protocol` or, for streamed Chat with usage,
+`MeteredTokens`. The caller still owns disclosure, dispatch, staging, clean
+EOF and settlement. A rejected proposal carries no executable calls.
+
 ## Choose a provider
 
 ```sh

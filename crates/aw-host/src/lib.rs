@@ -787,8 +787,7 @@ pub fn configure_local(
 mod tests {
     use super::*;
     use aw_agent_core::{
-        provider::{CompletionFuture, DeltaSink, Provider},
-        Agent, AgentOptions, Message, ToolEffect,
+        Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput, Provider, ToolEffect,
     };
     use aw_tools_adapter::{LocalToolConcurrency, ToolMode};
     use std::sync::{
@@ -798,12 +797,7 @@ mod tests {
 
     struct NoInference;
     impl Provider for NoInference {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Denied("test provider must not run")) })
         }
     }

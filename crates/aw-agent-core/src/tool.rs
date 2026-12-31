@@ -246,16 +246,12 @@ impl ToolCall {
     }
 
     pub(crate) fn validated_argument_bytes(&self) -> Result<usize> {
-        for s in [&self.id, &self.name] {
-            if s.is_empty()
-                || s.len() > 128
-                || !s
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
-            {
-                return Err(Error::Protocol("invalid tool-call ID/name"));
-            }
+        aw_agent_kernel::turn::ProposedCall {
+            id: &self.id,
+            name: &self.name,
         }
+        .validate()
+        .map_err(|_| Error::Protocol("invalid tool-call ID/name"))?;
         const INVALID: Error = Error::Limit("tool arguments must be a bounded JSON object");
         if !self.arguments.is_object() {
             return Err(INVALID);
@@ -272,6 +268,9 @@ pub struct ToolOutput {
     pub truncated: bool,
 }
 impl ToolOutput {
+    const ERROR_PREFIX: &'static str = "ERROR: ";
+    const TRUNCATION: &'static str = "\n[output truncated]";
+
     /// Exact model-visible text. Structured results keep their JSON envelope;
     /// the journal retains the original content and status separately.
     pub fn model_content(&self) -> std::borrow::Cow<'_, str> {
@@ -290,13 +289,86 @@ impl ToolOutput {
             .to_string()
             .into();
         }
-        let prefix = if self.is_error { "ERROR: " } else { "" };
-        let suffix = if self.truncated {
-            "\n[output truncated]"
+        let (prefix, suffix) = self.text_markers();
+        format!("{prefix}{}{suffix}", self.content).into()
+    }
+
+    fn text_markers(&self) -> (&'static str, &'static str) {
+        let prefix = if self.is_error {
+            Self::ERROR_PREFIX
         } else {
             ""
         };
-        format!("{prefix}{}{suffix}", self.content).into()
+        let suffix = if self.truncated { Self::TRUNCATION } else { "" };
+        (prefix, suffix)
+    }
+
+    pub(crate) fn fits_budget(&self, budget: usize) -> bool {
+        let Some(remaining) = budget.checked_sub(self.content.len()) else {
+            return false;
+        };
+        if !self.is_error && !self.truncated {
+            return true;
+        }
+        if self.content.trim_start().starts_with(['{', '[']) {
+            // Structured errors have a separate encoded envelope.
+            return self.model_content().len() <= budget;
+        }
+        let (prefix, suffix) = self.text_markers();
+        prefix.len() + suffix.len() <= remaining
+    }
+
+    /// Fit borrowed text without copying a discarded suffix. The receipt stores
+    /// the prefix and a fact, never a decoration inferred from the text.
+    pub fn bounded_text(content: &str, budget: usize) -> Result<Self> {
+        if content.len() <= budget {
+            return Ok(Self::text(content));
+        }
+        Self::clipped(content, false, budget)
+    }
+
+    pub(crate) fn bounded(self, budget: usize) -> Result<Self> {
+        if self.fits_budget(budget) {
+            return Ok(self);
+        }
+        Self::clipped(&self.content, self.is_error, budget)
+    }
+
+    fn clipped(content: &str, is_error: bool, budget: usize) -> Result<Self> {
+        const LIMIT: Error = Error::Limit("tool result cannot fit truncation metadata");
+        let reserve = Self::TRUNCATION.len() + usize::from(is_error) * Self::ERROR_PREFIX.len();
+        let mut end = budget.saturating_sub(reserve).min(content.len());
+        while !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        // Neither split a JSON result nor turn a text prefix into a complete result.
+        if content.trim_start().starts_with(['{', '[', '"'])
+            && (serde_json::from_str::<serde::de::IgnoredAny>(content).is_ok()
+                || serde_json::from_str::<serde::de::IgnoredAny>(&content[..end]).is_ok())
+        {
+            for marker in [
+                r#"{"truncated":true,"incomplete_reason":"output_budget","hint":"retry with smaller limit or narrower path"}"#,
+                r#"{"truncated":true}"#,
+            ] {
+                let output = Self {
+                    content: marker.into(),
+                    is_error,
+                    truncated: true,
+                };
+                if output.model_content().len() <= budget {
+                    return Ok(output);
+                }
+            }
+            return Err(LIMIT);
+        }
+        if budget < reserve {
+            return Err(LIMIT);
+        }
+        Ok(Self {
+            content: content[..end].into(),
+            is_error,
+            truncated: true,
+        })
     }
 
     pub fn text(content: impl Into<String>) -> Self {
@@ -705,17 +777,18 @@ pub trait NativeToolApproval: Send + Sync {
         call: &'a ToolCall,
         binding: &'a ToolBindingSnapshot,
     ) -> crate::JournalFuture<'a, ()>;
+
+    /// Consume the original dispatch only after its intent is acknowledged.
+    fn execute_approved<'a>(
+        &'a self,
+        call: crate::NativeToolCall<'a>,
+        arguments: &'a Value,
+    ) -> ToolFuture<'a>;
 }
 
-pub use NativeToolApproval as NativeWriteApproval;
-
 pub trait Tool: Send + Sync {
-    /// An enrolled tool also refuses direct execution without its original dispatch.
+    /// Enroll with `Some(self)` and refuse direct execution without the original call.
     fn native_approval(&self) -> Option<&dyn NativeToolApproval> {
-        self.native_write_approval()
-    }
-    /// An enrolled Write must also refuse direct execution without its original port.
-    fn native_write_approval(&self) -> Option<&dyn NativeWriteApproval> {
         None
     }
     fn spec(&self) -> ToolSpec;
@@ -752,38 +825,24 @@ pub trait Tool: Send + Sync {
     /// The borrowed port cannot escape the callback or be cloned.
     fn execute_with_read<'a>(
         &'a self,
-        ctx: ToolContext,
-        arguments: &'a Value,
+        _ctx: ToolContext,
+        _arguments: &'a Value,
         _read: &'a mut crate::agent::NativeReadPort<'_>,
     ) -> ToolFuture<'a> {
-        self.execute(ctx, arguments)
+        Box::pin(async { Err(Error::Denied("authored Read dispatch unavailable")) })
     }
-    /// Called after this registration's exact approved call has a journaled intent.
-    /// Existing Write implementations receive their original Write callback.
-    fn execute_approved<'a>(
-        &'a self,
-        call: crate::NativeToolCall<'a>,
-        arguments: &'a Value,
-    ) -> ToolFuture<'a> {
-        if call.context().effect == ToolEffect::Write {
-            self.execute_write(call, arguments)
-        } else {
-            Box::pin(async {
-                Err(Error::Denied(
-                    "approved Process requires its original dispatch port",
-                ))
-            })
-        }
-    }
-    /// Journaled native Write, without a claim route or authored children.
+    /// Unreviewed journaled native Write, without a claim route or authored children.
     /// Other dispatch paths retain their original callback. A State-only Tool
     /// should refuse direct `execute` rather than mutate without this port.
     fn execute_write<'a>(
         &'a self,
-        write: crate::NativeToolWrite<'a>,
+        write: crate::NativeToolCall<'a>,
         arguments: &'a Value,
     ) -> ToolFuture<'a> {
-        self.execute(write.into_context(), arguments)
+        match write.into_unreviewed_context() {
+            Ok(context) => self.execute(context, arguments),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
     }
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a>;
 }
@@ -1152,9 +1211,17 @@ impl std::ops::Deref for RegisteredTool {
     }
 }
 
+/// Selected at whole-batch preflight. Only ordinary calls can enter a wave.
+#[derive(Clone)]
+pub(crate) enum NativeDispatch<'a> {
+    Ordinary,
+    Reviewed(&'a dyn NativeToolApproval),
+    Authored(Arc<AuthoredReadScope>),
+}
+
 /// Immutable metadata captured once before catalog publication or binding.
 pub(crate) struct CapturedTool {
-    tool: Arc<dyn Tool>,
+    pub(crate) tool: Arc<dyn Tool>,
     pub(crate) spec: ToolSpec,
     pub(crate) source: ToolSource,
     pub(crate) local_id: Option<Box<str>>,
@@ -1173,6 +1240,31 @@ impl RegisteredTool {
     }
 }
 impl CapturedTool {
+    fn approval(tool: &dyn Tool) -> Result<Option<&dyn NativeToolApproval>> {
+        let approval = tool.native_approval();
+        if approval.is_some_and(|port| !std::ptr::addr_eq(port, tool)) {
+            return Err(Error::Denied("approval differs from registered Tool"));
+        }
+        Ok(approval)
+    }
+
+    pub(crate) fn native_dispatch(&self) -> Result<NativeDispatch<'_>> {
+        let approval = Self::approval(self.tool.as_ref())?;
+        if approval.is_some() != self.requires_native_approval {
+            return Err(Error::Denied("registered native approval changed"));
+        }
+        let scope = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.tool.authored_read_scope()
+        }))
+        .map_err(|_| Error::Denied("authored Read scope panicked"))?;
+        match (approval, scope) {
+            (None, None) => Ok(NativeDispatch::Ordinary),
+            (Some(port), None) => Ok(NativeDispatch::Reviewed(port)),
+            (None, Some(scope)) => Ok(NativeDispatch::Authored(scope)),
+            (Some(_), Some(_)) => Err(Error::Denied("reviewed Tool cannot author Reads")),
+        }
+    }
+
     fn capability(&self) -> Result<Capability<'_>> {
         Capability::new(
             &self.spec.name,
@@ -1188,7 +1280,7 @@ impl CapturedTool {
     ) -> Result<Self> {
         let spec = tool.spec();
         let claim_route = tool.claim_route();
-        let requires_native_approval = tool.native_approval().is_some();
+        let requires_native_approval = Self::approval(tool.as_ref())?.is_some();
         if requires_native_approval
             && (!source.is_trusted_host()
                 || !matches!(spec.effect, ToolEffect::Write | ToolEffect::Process)
@@ -1398,10 +1490,8 @@ impl ToolRegistry {
     }
     /// Always use the exact spec captured when the tool was admitted. A tool
     /// implementation cannot change its effect/schema by later mutating spec().
-    pub(crate) fn get(&self, name: &str) -> Option<(Arc<dyn Tool>, ToolSpec)> {
-        self.tools
-            .get(name)
-            .map(|item| (item.tool.clone(), item.spec.clone()))
+    pub(crate) fn get(&self, name: &str) -> Option<&CapturedTool> {
+        self.tools.get(name).map(|entry| &entry.definition)
     }
 }
 
@@ -2109,9 +2199,12 @@ impl ToolBindingAuthority {
             .tools
             .get(parent)
             .ok_or(Error::Denied("authored parent is not registered"))?;
-        if !parent_entry.source.is_trusted_host() || parent_entry.claim_route.is_some() {
+        if !parent_entry.source.is_trusted_host()
+            || parent_entry.claim_route.is_some()
+            || parent_entry.requires_native_approval
+        {
             return Err(Error::Denied(
-                "authored Read requires native non-claim parent",
+                "authored Read requires an unreviewed native non-claim parent",
             ));
         }
         let mut selected = Vec::with_capacity(targets.len());
@@ -3063,12 +3156,11 @@ mod binding_authority_tests {
     fn refused_host_grants_do_not_reach_agent_dispatch_or_a_later_publication() {
         struct NoModel;
         impl crate::Provider for NoModel {
-            fn stream<'a>(
+            fn invoke<'a>(
                 &'a self,
-                _: &'a [crate::Message],
-                _: &'a str,
-                _: &'a mut crate::DeltaSink<'_>,
-            ) -> crate::CompletionFuture<'a> {
+                _: crate::ModelCall<'a>,
+                _: &'a mut crate::ModelOutput<'_>,
+            ) -> crate::ModelFuture<'a> {
                 panic!("tool configuration must not call the provider")
             }
         }

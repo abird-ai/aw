@@ -1199,24 +1199,7 @@ impl Router {
         let budget = ctx
             .result_budget_bytes
             .min(aw_agent_core::tool::MAX_TOOL_RESULT_BYTES);
-        if value.len() <= budget {
-            return Ok(ToolOutput::text(value.to_owned()));
-        }
-        if budget < 16 {
-            return Err(Error::Limit("Agent result cannot fit Tool result budget"));
-        }
-        let marker = "\n[truncated]";
-        let mut end = budget.saturating_sub(marker.len()).min(value.len());
-        while end > 0 && !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        let mut content = value[..end].to_owned();
-        content.push_str(marker);
-        Ok(ToolOutput {
-            content,
-            is_error: false,
-            truncated: true,
-        })
+        ToolOutput::bounded_text(value, budget)
     }
 
     fn turn_records<'a>(
@@ -3590,8 +3573,8 @@ mod tests {
     use super::*;
     mod event_delivery;
     use aw_agent_core::{
-        AccountOwner, Agent, AgentOptions, BillingOwner, CompletionFuture, CompletionMeta,
-        CredentialCustody, DeltaSink, InvocationIdentity, InvocationScope, Message, Provider, Tool,
+        AccountOwner, Agent, AgentOptions, BillingOwner, CredentialCustody, InvocationIdentity,
+        InvocationScope, ModelCall, ModelFuture, ModelOutput, ModelReply, Provider, Tool,
         ToolEffect, ToolFuture, ToolSource, ToolSpec, Usage,
     };
     use aw_store::SessionBinding;
@@ -3609,21 +3592,13 @@ mod tests {
 
     struct HistoryProvider;
     impl Provider for HistoryProvider {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
-                sink(&"history-result-".repeat(24))?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(3),
-                        output_tokens: Some(5),
-                    },
-                })
+                out.text(&"history-result-".repeat(24))?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(5),
+                }))
             })
         }
     }
@@ -3699,7 +3674,8 @@ mod tests {
                 turn_id: 1,
                 prompt: "issuing turn".into(),
                 identity: ctx.identity.clone(),
-            },
+            }
+            .into(),
         )
         .await
         .unwrap();
@@ -4501,7 +4477,8 @@ mod tests {
                     turn_id: 1,
                     prompt: "issuing turn".into(),
                     identity: agent.default_identity().unwrap(),
-                },
+                }
+                .into(),
             ))
             .unwrap();
         drop(setup);
@@ -4687,7 +4664,8 @@ mod tests {
                     turn_id: 1,
                     prompt: "issuing turn".into(),
                     identity: agent.default_identity().unwrap(),
-                },
+                }
+                .into(),
             ))
             .unwrap();
         assert!(router.file_watch_available(&actor, &origin));
@@ -5409,7 +5387,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(default.truncated);
-        assert!(default.content.ends_with("[truncated]"));
+        assert!(!default.content.ends_with("[truncated]"));
+        let projected = default.model_content();
+        assert_eq!(
+            projected,
+            format!("{}\n[output truncated]", default.content)
+        );
+        assert!(projected.len() <= ctx.result_budget_bytes);
         assert!(
             !default.content.contains("first prompt"),
             "default read is latest public result, not transcript history"

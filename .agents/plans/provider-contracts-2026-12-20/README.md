@@ -120,12 +120,11 @@ single expanding `ProviderKind` match and arbitrary request-body patches.
   Do not conflate encrypted items with AW's [local summary path](../../docs/ARCHITECTURE.md#r10-compaction-and-no-dispatch-retry-architecture-2026-10-10).
   Model structured output, service tiers, caching, storage and hosted tools
   as typed options with their own disclosure, effect and cost checks.
-- **Media:** text, image, audio and video need direction, MIME/codecs,
-  transports (inline, file, URL or live stream), ordering, limits and
-  combination rules. Accepting WAV input does not implement voice output,
-  transcription, realtime sessions or remote URL fetching. Reuse validated
-  prompt parts. Add a distinct operation when results, custody, transport
-  or lifecycle differ from streamed text.
+- **[Ordered model input and output](MULTIMODAL.md):** one shared content
+  view for both directions, including media-only and interleaved results.
+  Put protocol-specific checks behind the existing decoder dispatch.
+  Chat is a codec, not the SDK content model. Reuse validated prompt parts;
+  distinguish delivery, custody, evidence and operation lifecycle.
 - **Discovery coverage:** [OpenAI list](https://developers.openai.com/api/reference/resources/models/methods/list)
   gives basic IDs, not a rate card. OpenRouter's published SDK distinguishes
   [model](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/models/model.ts),
@@ -246,8 +245,10 @@ Never recalculate history with today's catalog or infer payment from cancellatio
 
 ## Compatibility
 
-Break Rust construction and selection APIs where they hide identity or errors;
-migrate in-tree consumers together. Keep today's profile constructors and
+The [shared Rust migration](../shared-agent-apis/README.md#one-breaking-rust-change)
+and [Provider trait change](MULTIMODAL.md#one-provider-invocation) share one
+source boundary. [Port callers and adapters](../../docs/SDK.md#port-a-rust-host)
+together. Keep existing profile constructors and
 accepted TOML as input to one resolver. Do not proliferate kind aliases to
 encode options. Keep existing endpoint rates addressable; separate named
 prices without copying historic user data. Require an explicit migration

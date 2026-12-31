@@ -1,8 +1,8 @@
 //! Independent device/protocol consumer. No CLI, provider adapter, tool runner,
 //! web server or model dependency. --run-fixture explicitly runs fake inference.
 use aw_agent_core::{
-    AccountOwner, BillingOwner, CancellationToken, CompletionFuture, CompletionMeta,
-    CredentialCustody, DeltaSink, InvocationContext, InvocationIdentity, InvocationScope, Message,
+    AccountOwner, BillingOwner, CancellationToken, CredentialCustody, InvocationContext,
+    InvocationIdentity, InvocationScope, Message, ModelCall, ModelFuture, ModelOutput, ModelReply,
     PrincipalId, Provider, Result,
 };
 use aw_inference::{
@@ -12,18 +12,10 @@ use aw_inference::{
 use std::{collections::BTreeSet, sync::Arc};
 struct Fixture;
 impl Provider for Fixture {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
-            sink("Explicit fixture response; this is not an LLM.\n")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                ..Default::default()
-            })
+            out.text("Explicit fixture response; this is not an LLM.\n")?;
+            Ok(ModelReply::answer(Default::default()))
         })
     }
 }

@@ -25,6 +25,18 @@ pub struct AdmittedRequest {
     capabilities: Capabilities,
 }
 
+impl From<AdmittedRequest> for aw_agent_core::GenerationSettings {
+    fn from(request: AdmittedRequest) -> Self {
+        Self::new(request)
+    }
+}
+
+impl From<RequestOptions> for aw_agent_core::GenerationSettings {
+    fn from(request: RequestOptions) -> Self {
+        Self::new(request)
+    }
+}
+
 impl Cache {
     /// Require a fresh, exact discovery entry at this destination and credential.
     /// Never refresh, infer a model from configured IDs or select another route.
@@ -229,7 +241,7 @@ impl AdmittedRequest {
     }
 
     pub(crate) fn from_turn(options: &TurnOptions) -> Option<&Self> {
-        options.generation.as_deref()?.downcast_ref()
+        options.generation::<Self>().ok().flatten()
     }
 
     pub(crate) fn revalidate(

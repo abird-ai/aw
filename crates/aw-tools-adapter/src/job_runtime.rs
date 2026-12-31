@@ -87,9 +87,36 @@ struct State {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum ReplayDisposition {
+    RecheckTarget,
+    // Only a static completion fact may outlive its original Job row.
+    EvidenceUnavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ControlReplayReceipt {
     pub canonical_ref: Option<String>,
     pub output: ToolOutput,
+    disposition: ReplayDisposition,
+}
+
+impl ControlReplayReceipt {
+    pub(crate) fn new(canonical_ref: Option<String>, output: ToolOutput) -> Self {
+        Self {
+            canonical_ref,
+            output,
+            disposition: ReplayDisposition::RecheckTarget,
+        }
+    }
+
+    pub(crate) fn recheck_target(&self, host: &JobHost) -> Result<()> {
+        if self.disposition == ReplayDisposition::RecheckTarget {
+            if let Some(canonical) = self.canonical_ref.as_deref() {
+                let _ = host.resolve_job_ref(canonical)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -388,7 +415,7 @@ impl JobCancelControl<'_> {
         &self,
         id: &str,
         expected_revision: Option<u64>,
-    ) -> Result<(bool, Snapshot)> {
+    ) -> Result<crate::job_host::CancelOutcome> {
         self.check()?;
         let ctx = self.0.ctx;
         let prepared = tokio::select! {
@@ -1393,6 +1420,30 @@ impl JobRuntime {
         }
     }
 
+    /// The operation settled. A missing projection is a replayable static fact,
+    /// not permission to repeat an effect or disclose the retired Job.
+    pub(crate) fn finish_finite_control(
+        &self,
+        key: [u8; 32],
+        canonical: String,
+        projection: std::result::Result<ToolOutput, &'static str>,
+        lost_receipt: &'static str,
+    ) -> Result<ToolOutput> {
+        let receipt = match &projection {
+            Ok(output) => ControlReplayReceipt::new(Some(canonical), output.clone()),
+            Err(message) => ControlReplayReceipt {
+                canonical_ref: Some(canonical),
+                output: ToolOutput::error(*message),
+                disposition: ReplayDisposition::EvidenceUnavailable,
+            },
+        };
+        if self.finish_control_replay(key, receipt).is_err() {
+            self.mark_control_replay_unknown(key);
+            return Err(Error::Transport(lost_receipt));
+        }
+        projection.map_err(Error::Transport)
+    }
+
     pub(crate) fn finish_control_replay(
         &self,
         key: [u8; 32],
@@ -2326,7 +2377,7 @@ mod tests {
     use super::*;
     use crate::{configure, LocalToolOptions, ToolMode};
     use aw_agent_core::{
-        Agent, AgentOptions, CompletionFuture, DeltaSink, Message, PrincipalId, Provider,
+        Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput, PrincipalId, Provider,
         ToolEffect, ToolSource,
     };
     use std::fs;
@@ -2335,12 +2386,7 @@ mod tests {
 
     struct UnusedProvider;
     impl Provider for UnusedProvider {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -3906,7 +3952,7 @@ mod graph_policy_tests {
         LocalToolConcurrency, LocalToolLimits, LocalToolOptions, ToolMode,
     };
     use aw_agent_core::{
-        Agent, AgentOptions, CompletionFuture, DeltaSink, Message, PrincipalId, Provider,
+        Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput, PrincipalId, Provider,
         ToolEffect, ToolSource,
     };
     use aw_tools::filesystem::{job::NodeState, schema::Tool as FsTool};
@@ -3921,12 +3967,7 @@ mod graph_policy_tests {
 
     struct UnusedProvider;
     impl Provider for UnusedProvider {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }

@@ -21,13 +21,23 @@ impl MemoryJournal {
     }
 }
 impl TurnJournal for MemoryJournal {
-    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
-        Box::pin(async move { self.record("begin") })
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
+        Box::pin(async move {
+            let (_, source) = input.into_plain()?;
+            self.record("begin")?;
+            Ok(source.into())
+        })
+    }
+    fn start_invocation(&self, _: u64, _: InvocationStart) -> JournalFuture<'_, JournalAppend> {
+        Box::pin(async move {
+            self.record("invocation_start")?;
+            Ok(JournalAppend::Committed)
+        })
     }
     fn append<'a>(&'a self, _: u64, e: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             self.record(match e {
-                JournalEntry::InvocationStarted { .. } => "invocation_start",
+                JournalEntry::InvocationStarted { .. } => unreachable!("typed start required"),
                 JournalEntry::InvocationFinished { .. } => "invocation_finish",
                 JournalEntry::Assistant { .. } => "assistant",
                 JournalEntry::ToolStarted { .. } => "tool_start",
@@ -39,7 +49,7 @@ impl TurnJournal for MemoryJournal {
             })
         })
     }
-    fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+    fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async move { self.record("finish") })
     }
     fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {
@@ -48,19 +58,11 @@ impl TurnJournal for MemoryJournal {
 }
 struct Echo(Arc<AtomicUsize>);
 impl Provider for Echo {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        s: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::SeqCst);
-            s("done")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                ..Default::default()
-            })
+            out.text("done")?;
+            Ok(ModelReply::answer(Default::default()))
         })
     }
 }
@@ -182,13 +184,16 @@ impl TurnJournal for ScopedJournal {
     fn invocation_scope(&self) -> Result<Option<InvocationScope>> {
         Ok(Some(self.scope.clone()))
     }
-    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
+        Box::pin(async move { Ok(input.into_plain()?.1.into()) })
+    }
+    fn start_invocation(&self, _: u64, _: InvocationStart) -> JournalFuture<'_, JournalAppend> {
+        Box::pin(async { Ok(JournalAppend::Committed) })
     }
     fn append<'a>(&'a self, _: u64, _: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
-    fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+    fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
     fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {
@@ -356,38 +361,21 @@ impl Tool for RevokedAfterWrite {
 }
 struct ProposeOriginalWrite(Arc<AtomicUsize>);
 impl Provider for ProposeOriginalWrite {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("original test needs typed tool reply")) })
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a [ToolSpec],
-        _: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(ModelReply {
-                meta: CompletionMeta {
-                    finish_reason: "tool_calls".into(),
-                    ..Default::default()
-                },
-                tool_calls: vec![ToolCall {
+            ModelReply::calls(
+                vec![ToolCall {
                     id: "write_and_revoke".into(),
                     name: "revoke_write".into(),
                     arguments: serde_json::json!({}),
                 }],
-                ..Default::default()
-            })
+                Default::default(),
+            )
         })
     }
 }

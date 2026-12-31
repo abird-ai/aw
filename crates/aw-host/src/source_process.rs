@@ -693,12 +693,12 @@ mod tests {
     use super::*;
     use crate::AuthenticatedToolGrantEvidence;
     use aw_agent_core::{
-        provider::{CompletionFuture, DeltaSink, Provider},
         AccountOwner, Agent, AgentOptions, BillingOwner, CheckpointPolicy, CredentialCustody,
-        DriverKey, InvocationIdentity, JournalEntry, Message, NamedSourceAccess, PrincipalId, Role,
-        SandboxDriverRegistry, SchemaSupport, SourceAccess, SourceBinding, SourceDriverRegistry,
-        SourceDriverSchemas, SourceName, SourceSetLimit, ToolCall, ToolEffect, ToolOutput,
-        ToolRecord, ToolSource, ToolSourceEvidence, ToolStatus, Turn, TurnJournal, TurnStart,
+        DriverKey, InvocationIdentity, JournalEntry, Message, ModelCall, ModelFuture, ModelOutput,
+        NamedSourceAccess, PrincipalId, Provider, Role, SandboxDriverRegistry, SchemaSupport,
+        SourceAccess, SourceBinding, SourceDriverRegistry, SourceDriverSchemas, SourceName,
+        SourceSetLimit, ToolCall, ToolEffect, ToolOutput, ToolRecord, ToolSource,
+        ToolSourceEvidence, ToolStatus, Turn, TurnJournal, TurnStart,
     };
     use aw_store::{
         SandboxEffectOrigin, SandboxEffectPlan, SandboxEffectRequest, SandboxGrantPolicy,
@@ -791,12 +791,7 @@ mod tests {
 
     struct NoInference;
     impl Provider for NoInference {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Denied("fixture cannot invoke a provider")) })
         }
     }
@@ -1024,11 +1019,14 @@ mod tests {
         };
         let (_, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "source effect fixture".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "source effect fixture".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let calls = [
@@ -2443,11 +2441,14 @@ mod tests {
         };
         let (_, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "native source fixture".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "native source fixture".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let mut records = vec![

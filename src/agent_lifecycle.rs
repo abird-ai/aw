@@ -1167,8 +1167,8 @@ mod tests {
     use super::*;
     use crate::{AccountDescriptor, Agent, AgentExecutionBinding, AgentOptions};
     use aw_agent_core::{
-        provider::{CompletionFuture, DeltaSink, Provider},
-        CompletionMeta, Message, Usage,
+        ModelCall, ModelFuture, ModelIntent, ModelOutput, ModelReply, Provider, RequestSupport,
+        Usage,
     };
     use aw_store::{
         AgentCreateRequest, AgentInputAdd, AgentInputIntent, SessionBinding as StoredSessionBinding,
@@ -1187,54 +1187,32 @@ mod tests {
     }
 
     impl Provider for CompletingProvider {
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            messages: &'a [Message],
-            _model: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
+        ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
             Box::pin(async move {
                 assert!(messages
                     .iter()
                     .any(|message| message.content == "perform the initial task"));
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                sink("initial task complete")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(3),
-                        output_tokens: Some(2),
-                    },
-                })
+                out.text("initial task complete")?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(3),
+                    output_tokens: Some(2),
+                }))
             })
         }
     }
 
     impl Provider for BlockingProvider {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+            intent.text(true)
         }
 
-        fn stream_tools<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _tools: &'a [aw_agent_core::ToolSpec],
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> aw_agent_core::provider::ModelFuture<'a> {
-            Box::pin(async move {
-                self.entered.notify_one();
-                std::future::pending::<()>().await;
-                unreachable!()
-            })
-        }
-
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
                 self.entered.notify_one();
                 std::future::pending::<()>().await;
@@ -1536,16 +1514,17 @@ mod tests {
             calls: Arc<AtomicUsize>,
         }
         impl Provider for NativeProvider {
-            fn supports_tools(&self) -> bool {
-                true
+            fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+                intent.text(true)
             }
-            fn stream_tools<'a>(
+
+            fn invoke<'a>(
                 &'a self,
-                messages: &'a [Message],
-                _model: &'a str,
-                tools: &'a [aw_agent_core::ToolSpec],
-                sink: &'a mut DeltaSink<'_>,
-            ) -> aw_agent_core::provider::ModelFuture<'a> {
+                call: ModelCall<'a>,
+                out: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
+                let messages = call.request().messages();
+                let tools = call.request().tools();
                 Box::pin(async move {
                     self.calls.fetch_add(1, Ordering::SeqCst);
                     let user = messages.iter().rposition(|m| m.role == Role::User).unwrap();
@@ -1746,7 +1725,7 @@ mod tests {
                                 "{:?}",
                                 results[0]
                             );
-                            sink("containment refused")?;
+                            out.text("containment refused")?;
                             None
                         }
                         ("perform source Process", 1) => {
@@ -1760,7 +1739,7 @@ mod tests {
                                 "{:?}",
                                 results[0]
                             );
-                            sink("process done")?;
+                            out.text("process done")?;
                             None
                         }
                         ("interrupt-read-before-claim", 0) => Some(ToolCall {
@@ -1791,32 +1770,20 @@ mod tests {
                             })
                         }
                         (_, 2) => {
-                            sink("done")?;
+                            out.text("done")?;
                             None
                         }
                         _ => panic!("unexpected native tool round"),
                     };
-                    Ok(aw_agent_core::provider::ModelReply {
-                        meta: CompletionMeta {
-                            finish_reason: if call.is_some() { "tool_calls" } else { "stop" }
-                                .into(),
-                            usage: Usage {
-                                input_tokens: Some(3),
-                                output_tokens: Some(2),
-                            },
-                        },
-                        tool_calls: call.into_iter().collect(),
-                        provider_context: None,
-                    })
+                    let usage = Usage {
+                        input_tokens: Some(3),
+                        output_tokens: Some(2),
+                    };
+                    match call {
+                        Some(call) => ModelReply::calls(vec![call], usage),
+                        None => Ok(ModelReply::answer(usage)),
+                    }
                 })
-            }
-            fn stream<'a>(
-                &'a self,
-                _messages: &'a [Message],
-                _model: &'a str,
-                _sink: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
-                Box::pin(async { Err(Error::Denied("fixture requires native tools")) })
             }
         }
 
@@ -2088,11 +2055,14 @@ mod tests {
             .await
             .is_err());
         assert!(journal
-            .begin(TurnStart {
-                turn_id: view.history.next_turn_id,
-                prompt: "unowned".into(),
-                identity: selection.identity().clone()
-            })
+            .begin(
+                TurnStart {
+                    turn_id: view.history.next_turn_id,
+                    prompt: "unowned".into(),
+                    identity: selection.identity().clone()
+                }
+                .into()
+            )
             .await
             .is_err());
         agent

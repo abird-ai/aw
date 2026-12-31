@@ -145,10 +145,49 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   discounts, route-specific guarantees, additional media units and
   cross-restart settlement remain open. Get explicit approval before
   changing durable receipts, protocol or schema.
-- [ ] **Extended operations.** Add media input/output operations by codec,
-  executor, custody and billing support. No universal compatibility claim.
+- [x] **[Ordered input and output](MULTIMODAL.md).** `Generate` borrows
+  text/media. The in-memory writer accepts complete validated parts and
+  incremental text. Final results borrow immutable payloads and text ranges.
+  Images, audio and video need no placeholder text.
+- [x] **[Provider migration](MULTIMODAL.md#one-provider-invocation).**
+  One required `invoke`, descriptor-only `preflight` and optional
+  `retry_projection`. Ported HTTP, lazy and credential wrappers, delegated
+  inference, Conversation, auxiliary callers, examples and fixtures with the
+  [Agent migration](../shared-agent-apis/README.md#one-breaking-rust-change).
+- [x] **[Terminal decision](MULTIMODAL.md#one-terminal-decision).**
+  `Finish` and a checked `CallBatch` separate calls from answers. Kernel
+  completion uses accepted content. Historical text receipts remain readable.
+- [x] **Finite operation admission.** Reject unsupported outputs, combinations
+  and destinations before dispatch. Preserve model input restrictions and
+  text codecs. Only explicitly capable in-memory providers may return media.
+- [x] **Transport-independent decoding.** A credential-free `PreparedRequest`
+  supports public text history and function declarations. The sender owns
+  HTTP checks, attempt isolation and settlement. Shared native decoders
+  accept whole or fragmented input. Metered Chat requires exact identity,
+  terminal evidence and clean EOF; rejected proposals expose no calls.
+- [ ] **Extended operations.** Qualify incremental and out-of-order media
+  assembly, concrete mixed-output codecs, custody, accounting and large-body
+  limits together. No implicit approval for durable, remote, paid, long-running
+  or duplex operations. Stock HTTP output remains text and tool calls.
 
 ## Tests and verification
+
+- [x] [Combined workspace gate](../shared-agent-apis/TODO.md#tests-and-verification):
+  direct, bound and admitted calls, ordinary text and tool follow-up, refusal,
+  progress then empty final, poisoned output and paid-but-unattached results.
+- [x] In-memory Agent tests: media first, adjacent parts, incremental UTF-8 text
+  writes, image-only completion, WebM audio/text/video, missing required kinds,
+  denied delivery and byte overflow. Stock HTTP input and schema loopbacks.
+- [x] `python3 -B examples/sdk-client/test_responses_input.py --aw target/debug/aw`
+  passed: ordered image, audio and video inputs, private tool replay, five
+  schema codecs, snapshot policy and pre-dispatch refusals on loopback.
+- [x] Decoder tests: buffered and fragmented Chat, non-Chat terminal, late
+  data, ambiguous usage, split duplicate arguments, non-executable rejection
+  and observation retained on late failure or drop.
+- [ ] Before broader enablement: exercise partial binary assembly, reorder
+  and cancellation, compare peak memory on large mixed and ordinary outputs,
+  and verify per-send settlement with the actual restricted sender.
+  No live endpoint or release qualification.
 
 - [x] [One-shot CLI](../../docs/CLI.md) in Full and lightweight builds.
   Bare stateless and Minimal compiled. Minimal with `prompt-media,structured-output`

@@ -37,7 +37,7 @@ pub struct Breakdown {
     pub web_searches: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Observation {
     pub usage: Breakdown,
     pub reported_model: Option<String>,
@@ -67,7 +67,7 @@ pub struct Observation {
 
 // Numeric lower bounds only. A partial list replaces the modalities it
 // reports, not its siblings. Never retain provider-supplied labels.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Modalities {
     text: Option<u64>,
     audio: Option<u64>,
@@ -80,7 +80,7 @@ struct Modalities {
     saw_other_work: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct GeminiChecks {
     prompt: Modalities,
     cache: Modalities,
@@ -149,7 +149,7 @@ fn prompt_bound(
 
 // Cache-only details also occupy prompt space. Only a matching pair
 // establishes uncached work; a missing cached count is not a zero.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PromptBounds {
     minimum: u64,
     uncached: u64,
@@ -353,6 +353,12 @@ impl GeminiChecks {
 }
 
 impl Observation {
+    /// Provider-reported inclusive total, if present. Not an additional
+    /// billable quantity, an estimate, or proof of settlement.
+    pub fn reported_total(&self) -> Option<u64> {
+        self.reported_total
+    }
+
     fn route(&mut self, value: &Value) {
         label(
             &mut self.reported_model,
@@ -379,7 +385,7 @@ impl Observation {
     }
 
     // Compare cumulative components at publication, not midway through a split update.
-    pub(super) fn check_totals(&mut self, outcome: Outcome) {
+    pub(crate) fn check_totals(&mut self, outcome: Outcome) {
         let b = &self.usage;
         let Some(g) = &self.gemini else {
             self.invalid_usage |= b.invalid_details(self.reported_total);
@@ -412,6 +418,46 @@ impl Observation {
             b.reasoning,
             outcome == Outcome::Terminal && (!self.saw_reasoning || b.reasoning.is_some()),
         );
+    }
+
+    // Only for a single, terminal Chat report. `openai` already checked the
+    // co-reported cache, reasoning, audio and other inclusive detail bounds.
+    pub(crate) fn require_chat_usage(&mut self, usage: &Value) -> crate::Result<()> {
+        let (Some(input), Some(output), Some(total)) = (
+            usage["prompt_tokens"].as_u64(),
+            usage["completion_tokens"].as_u64(),
+            usage["total_tokens"].as_u64(),
+        ) else {
+            return Err(crate::Error::Protocol("missing Chat token counts"));
+        };
+        self.invalid_usage |= input.checked_add(output) != Some(total)
+            || !usage["input_tokens"].is_null()
+            || !usage["output_tokens"].is_null();
+        for (details, bound) in [
+            (&usage["prompt_tokens_details"], input),
+            (&usage["completion_tokens_details"], output),
+        ] {
+            if let Some(fields) = details.as_object() {
+                self.invalid_usage |= fields.iter().any(|(key, value)| {
+                    key.ends_with("_tokens") && value.as_u64().is_none_or(|n| n > bound)
+                });
+            }
+        }
+        let details = &usage["completion_tokens_details"];
+        self.invalid_usage |= invalid_parts(
+            Some(output),
+            &[
+                self.usage.reasoning,
+                self.usage.audio_output,
+                details["accepted_prediction_tokens"].as_u64(),
+                details["rejected_prediction_tokens"].as_u64(),
+            ],
+            false,
+        );
+        if self.invalid_usage || self.invalid_charge {
+            return Err(crate::Error::Protocol("invalid Chat usage report"));
+        }
+        Ok(())
     }
 
     pub(crate) fn openai(&mut self, root: &Value, data: &str, responses: bool) {

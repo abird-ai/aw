@@ -728,29 +728,20 @@ impl SessionStore {
 mod tests {
     use super::*;
     use aw_agent_core::{
-        provider::{CompletionFuture, DeltaSink, Provider},
-        AccountDescriptor, Agent, AgentOptions, CompletionMeta, Message, ToolDeclarationEvidence,
-        Usage,
+        AccountDescriptor, Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput, ModelReply,
+        Provider, ToolDeclarationEvidence, Usage,
     };
     use std::{future::pending, sync::Arc};
 
     struct Echo;
     impl Provider for Echo {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
-                sink("recorded")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(1),
-                        output_tokens: Some(1),
-                    },
-                })
+                out.text("recorded")?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(1),
+                    output_tokens: Some(1),
+                }))
             })
         }
     }

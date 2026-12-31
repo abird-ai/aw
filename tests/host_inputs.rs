@@ -3,8 +3,8 @@
 
 use aw::{actor_owner, agent_jobs};
 use aw_agent_core::{
-    provider::{CompletionFuture, DeltaSink, Provider},
-    Agent, AgentOptions, AuthoritySegment, CancellationToken, Error, Message, PrincipalId, Result,
+    Agent, AgentOptions, AuthoritySegment, CancellationToken, Error, ModelCall, ModelFuture,
+    ModelOutput, PrincipalId, Provider, Result,
 };
 use aw_host::{
     service::{
@@ -42,12 +42,7 @@ struct BlockingProvider {
 }
 
 impl Provider for BlockingProvider {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.entered.notify_one();

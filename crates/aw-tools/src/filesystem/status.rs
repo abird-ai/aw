@@ -23,6 +23,24 @@ impl Primary {
         matches!(self, Self::Fail | Self::Mixed | Self::Unknown)
     }
 }
+/// Semantic result used by direct operations and Graph dependencies. Paging
+/// and coverage are independent of each other and of receipt success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Status {
+    pub primary: Primary,
+    pub more: bool,
+    pub incomplete: bool,
+}
+impl Status {
+    pub fn new(primary: Primary) -> Self {
+        Self {
+            primary,
+            more: false,
+            incomplete: false,
+        }
+    }
+}
+
 /// One classification for a Job/Graph or any multi-object operation.
 /// Unresolved effects dominate known results; mixed means heterogeneous,
 /// settled outcomes only. Structural skips do not change material results.
@@ -62,6 +80,24 @@ pub fn aggregate(components: impl IntoIterator<Item = Primary>) -> Primary {
         Primary::Skip
     }
 }
+/// Preserve the canonical data allowance even when this page needs less status.
+pub(crate) const QUERY_RESERVE: usize = 128;
+
+pub(crate) fn append_query(
+    out: &mut String,
+    next: Option<usize>,
+    incomplete: Option<&str>,
+    ceiling: usize,
+) -> Result<(), &'static str> {
+    if let Some(footer) = query(next, incomplete) {
+        if footer.len() > ceiling.saturating_sub(out.len()) {
+            return Err("query status exceeds result ceiling; narrow query");
+        }
+        out.push_str(&footer);
+    }
+    Ok(())
+}
+
 // Paging and incomplete coverage are independent modifiers.
 pub fn query(next_offset: Option<usize>, incomplete: Option<&str>) -> Option<String> {
     match (next_offset, incomplete) {

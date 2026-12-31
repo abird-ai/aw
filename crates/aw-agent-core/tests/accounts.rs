@@ -11,22 +11,15 @@ struct Named {
     seen: SeenMessages,
 }
 impl Provider for Named {
-    fn stream<'a>(
-        &'a self,
-        m: &'a [Message],
-        _: &'a str,
-        s: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
         Box::pin(async move {
-            self.seen.lock().unwrap().push(m.to_vec());
-            s(self.label)?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Usage {
-                    input_tokens: Some(7),
-                    output_tokens: Some(3),
-                },
-            })
+            self.seen.lock().unwrap().push(messages.to_vec());
+            out.text(self.label)?;
+            Ok(ModelReply::answer(Usage {
+                input_tokens: Some(7),
+                output_tokens: Some(3),
+            }))
         })
     }
 }
@@ -182,9 +175,10 @@ async fn users_share_conversation_not_provider_or_bill() {
     ] {
         let selected = pool.select(&p(user), id, "m").unwrap();
         let turn = agent
-            .prompt_as(&selected, text, pending(), |_| Ok(()))
+            .generate(Generate::text(text).using(&selected), pending(), |_| {})
             .await
-            .unwrap();
+            .unwrap()
+            .into_turn();
         assert_eq!(turn.outcome, Outcome::Completed);
         assert_eq!(turn.actor, Some(p(user)));
         assert_eq!(turn.invocations[0].identity.account_id, id);
@@ -217,7 +211,7 @@ async fn revoked_before_prompt_never_calls_provider() {
         .build()
         .unwrap();
     assert!(a
-        .prompt_as(&lease, "hello", pending(), |_| Ok(()))
+        .generate(Generate::text("hello").using(&lease), pending(), |_| {})
         .await
         .is_err());
     assert!(seen.lock().unwrap().is_empty());
@@ -239,7 +233,7 @@ async fn usage_aggregates_by_caller_not_shared_transcript() {
         .unwrap();
     for who in ["alice", "bob", "alice"] {
         let lease = pool.select(&p(who), "team", "m").unwrap();
-        a.prompt_as(&lease, "hello", pending(), |_| Ok(()))
+        a.generate(Generate::text("hello").using(&lease), pending(), |_| {})
             .await
             .unwrap();
     }

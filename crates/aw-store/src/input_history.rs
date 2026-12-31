@@ -208,25 +208,17 @@ pub(crate) mod tests {
         SessionStore,
     };
     use aw_agent_core::{
-        input_history::View, Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink,
-        Message, Provider, TurnJournal, TurnOptions, TurnStart,
+        input_history::View, Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput, ModelReply,
+        Provider, TurnJournal, TurnStart,
     };
     use std::{future::pending, sync::Arc};
 
     struct Echo;
     impl Provider for Echo {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
-                sink("answer")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    ..Default::default()
-                })
+                out.text("answer")?;
+                Ok(ModelReply::answer(Default::default()))
             })
         }
     }
@@ -245,15 +237,24 @@ pub(crate) mod tests {
         let (view, handle) = store.activate(&actor, &session.id, &main.id)?;
         agent.load_history(view.history, Some(Arc::new(handle.clone())))?;
         let selected = agent.default_selection()?;
-        let options = TurnOptions::default();
         let human = Source::new(Origin::Human);
         agent
-            .prompt_from(&selected, "same", human, &options, pending(), |_| Ok(()))
+            .generate_from(
+                human,
+                aw_agent_core::Generate::text("same").using(&selected),
+                pending(),
+                |_| {},
+            )
             .await?;
         let fork = store.fork(&actor, &session.id, "prefix", &handle.branch()?.head)?;
         let plugin = Source::new(Origin::Automation).with_tags(["private:test".into()])?;
         agent
-            .prompt_from(&selected, "same", plugin, &options, pending(), |_| Ok(()))
+            .generate_from(
+                plugin,
+                aw_agent_core::Generate::text("same").using(&selected),
+                pending(),
+                |_| {},
+            )
             .await?;
         let export = store.export_jsonl(&actor, &session.id)?;
         assert!(!String::from_utf8_lossy(&export).contains("private:test"));
@@ -267,7 +268,7 @@ pub(crate) mod tests {
             identity: agent.default_identity()?,
         };
         handle
-            .begin_with_input_source(start, None, None, None, original.clone(), None)
+            .begin(aw_agent_core::TurnAdmission::from(start).with_source(original.clone()))
             .await?;
         agent.load_history(agent.history_state(), Some(Arc::new(handle)))?;
         assert_eq!(
@@ -337,10 +338,14 @@ pub(crate) mod tests {
         let caller = Source::new(Origin::Human).with_tags(["private:caller".into()])?;
         let selected = resumed.default_selection()?;
         let turn = resumed
-            .prompt_from(&selected, offer.prompt, caller, &options, pending(), |_| {
-                Ok(())
-            })
-            .await?;
+            .generate_from(
+                caller,
+                aw_agent_core::Generate::text(&offer.prompt).using(&selected),
+                pending(),
+                |_| {},
+            )
+            .await?
+            .into_turn();
         let check_retry = |agent: &Agent| {
             let input = agent
                 .input_history()

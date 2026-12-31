@@ -8,8 +8,8 @@ mod paired_projection;
 
 use aw_agent_core::{
     provider::target::{ModelFacts, ModelPin},
-    AccountDescriptor, CompletionFuture, CompletionMeta, ComponentVersion, DeltaSink, Error,
-    ExtensionRegistry, Message, PrincipalId, Provider, ProviderAccounts, Result,
+    AccountDescriptor, ComponentVersion, Error, ExtensionRegistry, ModelCall, ModelFuture,
+    ModelOutput, ModelReply, PrincipalId, Provider, ProviderAccounts, Result,
 };
 use aw_control::{
     AgentRef, ComponentBinding, ComponentRef, ComponentRole, HarnessDefinition, HarnessLimits,
@@ -36,19 +36,12 @@ impl Provider for Local {
         }
         Ok(self.facts.clone())
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
             self.invocations.fetch_add(1, Ordering::Relaxed);
-            sink("retained answer")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                ..Default::default()
-            })
+            out.text("retained answer")?;
+            Ok(ModelReply::answer(Default::default()))
         })
     }
 }

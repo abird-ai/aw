@@ -1730,8 +1730,8 @@ mod tests {
         lose_attachment: bool,
     ) -> (String, PipelineAgentReceipt) {
         use aw_agent_core::{
-            AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, InvocationRecord,
-            JournalEntry, Turn, TurnJournal, TurnStart,
+            AccountOwner, BillingOwner, ContextCheck, CredentialCustody, InvocationIdentity,
+            InvocationRecord, JournalEntry, Turn, TurnAdmission, TurnJournal, TurnStart,
         };
         let (view, handle) = store.activate(actor, session, branch).unwrap();
         let identity = InvocationIdentity {
@@ -1753,7 +1753,11 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             handle
-                .validate_harness(&identity, prompt, pin)
+                .validate_context(ContextCheck::Proposed {
+                    identity: &identity,
+                    prompt,
+                    harness: pin,
+                })
                 .await
                 .unwrap();
             let start = TurnStart {
@@ -1761,25 +1765,29 @@ mod tests {
                 prompt: prompt.into(),
                 identity: identity.clone(),
             };
-            match pin {
-                Some(pin) => handle.begin_with_harness(start, pin.clone()).await.unwrap(),
-                None => handle.begin(start).await.unwrap(),
-            }
+            handle
+                .begin(TurnAdmission::from(start).with_harness(pin.cloned()))
+                .await
+                .unwrap();
             // Later model rounds retain the original admitted owner constraint.
             handle
-                .validate_admitted_harness(turn_id, &identity, prompt, pin)
+                .validate_context(ContextCheck::Admitted {
+                    turn_id,
+                    identity: &identity,
+                    prompt,
+                    harness: pin,
+                    segment: None,
+                })
                 .await
                 .unwrap();
             handle
-                .append(
+                .start_invocation(
                     turn_id,
-                    JournalEntry::InvocationStarted {
-                        ordinal: 1,
-                        identity: identity.clone(),
-                        tool_declarations: None,
-                    },
+                    aw_agent_core::InvocationStart::new(1, identity.clone(), None).unwrap(),
                 )
                 .await
+                .unwrap()
+                .require_commit()
                 .unwrap();
             let mut meta = aw_agent_core::CompletionMeta::default();
             meta.usage.input_tokens = Some(17);
@@ -1814,21 +1822,24 @@ mod tests {
                     .unwrap();
             }
             handle
-                .finish(Turn {
-                    id: turn_id,
-                    prompt: prompt.into(),
-                    answer: answer.into(),
-                    model: identity.model.clone(),
-                    profile: identity.account_id.clone(),
-                    outcome,
-                    meta: None,
-                    error: None,
-                    actor: Some(actor.clone()),
-                    tool_records: vec![],
-                    invocations: vec![record],
-                    context_messages: vec![],
-                    needs_reconciliation: false,
-                })
+                .finish(
+                    Turn {
+                        id: turn_id,
+                        prompt: prompt.into(),
+                        answer: answer.into(),
+                        model: identity.model.clone(),
+                        profile: identity.account_id.clone(),
+                        outcome,
+                        meta: None,
+                        error: None,
+                        actor: Some(actor.clone()),
+                        tool_records: vec![],
+                        invocations: vec![record],
+                        context_messages: vec![],
+                        needs_reconciliation: false,
+                    }
+                    .into(),
+                )
                 .await
                 .unwrap();
         });

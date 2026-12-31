@@ -16,24 +16,13 @@ struct Fixture {
 }
 
 impl Provider for Fixture {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("identity-aware call required")) })
-    }
-
-    fn invoke<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        _: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let tools = call.request().tools();
         Box::pin(async move {
+            let context = call
+                .context()
+                .ok_or(Error::Protocol("identity-aware call required"))?;
             assert!(
                 tools.is_empty(),
                 "auxiliary inference must never receive tools"
@@ -42,19 +31,19 @@ impl Provider for Fixture {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.contexts.lock().unwrap().push(context.clone());
             if self.oversized {
-                sink(&"x".repeat(1024))?;
+                out.text(&"x".repeat(1024))?;
             } else {
-                sink("auxiliary answer")?;
+                out.text("auxiliary answer")?;
             }
-            Ok(ModelReply {
-                meta: CompletionMeta {
+            ModelReply::from_parts(
+                CompletionMeta {
                     finish_reason: "stop".into(),
                     usage: Usage {
                         input_tokens: Some(7),
                         output_tokens: Some(3),
                     },
                 },
-                tool_calls: if self.tool {
+                if self.tool {
                     vec![ToolCall {
                         id: "bad".into(),
                         name: "bash".into(),
@@ -63,8 +52,8 @@ impl Provider for Fixture {
                 } else {
                     Vec::new()
                 },
-                provider_context: None,
-            })
+                None,
+            )
         })
     }
 }
@@ -393,19 +382,22 @@ async fn synchronous_auxiliary_hook_cancellation_preserves_only_factual_usage() 
 
 struct SourceJournal(Arc<AtomicBool>);
 impl TurnJournal for SourceJournal {
-    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
+    fn begin(&self, _: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
         Box::pin(async { panic!("auxiliary must not begin a Turn") })
+    }
+    fn start_invocation(&self, _: u64, _: InvocationStart) -> JournalFuture<'_, JournalAppend> {
+        panic!("unexpected Turn invocation")
     }
     fn append<'a>(&'a self, _: u64, _: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async { panic!("auxiliary must not append Turn history") })
     }
-    fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+    fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async { panic!("auxiliary must not finish a Turn") })
     }
     fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {
         Box::pin(async { panic!("auxiliary must not acknowledge a Turn") })
     }
-    fn validate_context(&self) -> JournalFuture<'_, ()> {
+    fn validate_context<'a>(&'a self, _: ContextCheck<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async {
             if self.0.load(Ordering::SeqCst) {
                 Ok(())

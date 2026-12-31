@@ -41,6 +41,9 @@ struct Utf8Probe {
 }
 impl Utf8Probe {
     fn check(&mut self, bytes: &[u8]) -> Result<(), ReadError> {
+        if super::text::has_binary_control(bytes) {
+            return Err(ReadError::Denied("binary file; use bread"));
+        }
         let mut offset = 0;
         if self.len > 0 {
             let head = self.pending[0];
@@ -54,11 +57,12 @@ impl Utf8Probe {
             self.pending[self.len..self.len + take].copy_from_slice(&bytes[..take]);
             self.len += take;
             offset += take;
-            if self.len < need {
-                return Ok(());
+            if let Err(error) = std::str::from_utf8(&self.pending[..self.len]) {
+                if error.error_len().is_none() {
+                    return Ok(());
+                }
+                return Err(ReadError::Denied("file is not UTF-8 text; use bread"));
             }
-            std::str::from_utf8(&self.pending[..need])
-                .map_err(|_| ReadError::Denied("file is not UTF-8 text; use bread"))?;
             self.len = 0;
         }
         if offset < bytes.len() {
@@ -86,12 +90,20 @@ impl Utf8Probe {
         }
     }
 }
-fn skip_line(
+enum Line {
+    Eof,
+    Whole(usize),
+    TooLong,
+}
+
+/// Validate the same raw chunks whether retaining or skipping the line.
+fn scan_line(
     reader: &mut impl BufRead,
-    scanned: &mut usize,
+    cap: usize,
     stop: &dyn Fn() -> bool,
-) -> Result<bool, ReadError> {
-    let mut seen = false;
+    mut retain: impl FnMut(&[u8]),
+) -> Result<Line, ReadError> {
+    let mut size = 0;
     let mut utf8 = Utf8Probe::default();
     loop {
         if stop() {
@@ -100,48 +112,47 @@ fn skip_line(
         let buf = reader.fill_buf()?;
         if buf.is_empty() {
             utf8.complete()?;
-            return Ok(seen);
+            return Ok(if size == 0 {
+                Line::Eof
+            } else {
+                Line::Whole(size)
+            });
         }
-        let newline = buf.iter().position(|&b| b == b'\n');
+        let newline = memchr::memchr(b'\n', buf);
         let take = newline.map_or(buf.len(), |at| at + 1);
-        if super::text::has_binary_control(&buf[..take]) {
-            return Err(ReadError::Denied("binary file; use bread"));
-        }
         utf8.check(&buf[..take])?;
-        *scanned = scanned.saturating_add(take);
-        if *scanned > MAX_OFFSET_SCAN_BYTES {
-            return Err(ReadError::Limit(
-                "read offset requires scanning more than 32 MiB",
-            ));
-        }
-        reader.consume(take);
         if newline.is_some() {
             utf8.complete()?;
-            return Ok(true);
         }
-        seen = true;
-    }
-}
-fn next_line(reader: &mut impl BufRead, cap: usize) -> Result<Option<Vec<u8>>, ReadError> {
-    let mut line = Vec::new();
-    loop {
-        let buf = reader.fill_buf()?;
-        if buf.is_empty() {
-            return Ok(if line.is_empty() { None } else { Some(line) });
+        if take > cap - size {
+            return Ok(Line::TooLong);
         }
-        let newline = buf.iter().position(|&b| b == b'\n');
-        let take = newline.map_or(buf.len(), |at| at + 1);
-        if take > cap.saturating_sub(line.len()) {
-            return Err(ReadError::Limit("one line exceeds tool byte limit"));
-        }
-        line.extend_from_slice(&buf[..take]);
+        retain(&buf[..take]);
         reader.consume(take);
+        size += take;
         if newline.is_some() {
-            return Ok(Some(line));
+            return Ok(Line::Whole(size));
         }
     }
 }
-/// The caller opens a safe pinned regular file and owns cancellation/limits.
+fn skip_line(
+    reader: &mut impl BufRead,
+    scanned: &mut usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, ReadError> {
+    match scan_line(reader, MAX_OFFSET_SCAN_BYTES - *scanned, stop, |_| {})? {
+        Line::Eof => Ok(false),
+        Line::Whole(size) => {
+            *scanned += size;
+            Ok(true)
+        }
+        Line::TooLong => Err(ReadError::Limit(
+            "read offset requires scanning more than 32 MiB",
+        )),
+    }
+}
+/// Whole lines only. An oversized first line fails; later ones are left
+/// for a fresh request. Use `page` for continuation inside a line.
 pub fn window(
     reader: &mut impl BufRead,
     offset: usize,
@@ -160,55 +171,56 @@ pub fn window(
         }
     }
     let mut output = Vec::new();
-    let mut truncated = false;
+    let mut line = Vec::new();
+    let mut has_more = false;
     for row in 0..=limit {
-        if stop() {
-            return Err(ReadError::Cancelled);
-        }
         if row == limit {
-            truncated = !reader.fill_buf()?.is_empty();
+            if stop() {
+                return Err(ReadError::Cancelled);
+            }
+            has_more = !reader.fill_buf()?.is_empty();
             break;
         }
-        let Some(line) = next_line(reader, cap)? else {
-            if row == 0 && offset != 1 {
+        line.clear();
+        match scan_line(reader, cap, stop, |chunk| line.extend_from_slice(chunk))? {
+            Line::Eof if row == 0 && offset != 1 => {
                 return Err(ReadError::Denied("read offset is past the end of file"));
             }
-            break;
-        };
+            Line::Eof => break,
+            Line::TooLong => {
+                has_more = true;
+                break;
+            }
+            Line::Whole(_) => {}
+        }
         let prefix = if numbered {
-            format!("{}\t", offset.saturating_add(row)).into_bytes()
-        } else {
-            Vec::new()
-        };
-        let body = if numbered {
-            let mut end = line.len();
-            if end > 0 && line[end - 1] == b'\n' {
-                end -= 1;
+            if line.last() == Some(&b'\n') {
+                line.pop();
             }
-            if end > 0 && line[end - 1] == b'\r' {
-                end -= 1;
+            if line.last() == Some(&b'\r') {
+                line.pop();
             }
-            let mut result = line[..end].to_vec();
-            result.push(b'\n');
-            result
+            line.push(b'\n');
+            format!("{}\t", offset + row)
         } else {
-            line
+            String::new()
         };
-        if output
-            .len()
-            .saturating_add(prefix.len())
-            .saturating_add(body.len())
-            > cap
-        {
-            truncated = true;
+        if prefix.len() + line.len() > cap - output.len() {
+            has_more = true;
             break;
         }
-        output.extend(prefix);
-        output.extend(body);
+        output.extend_from_slice(prefix.as_bytes());
+        output.extend_from_slice(&line);
+    }
+    if has_more && stop() {
+        return Err(ReadError::Cancelled);
+    }
+    if has_more && output.is_empty() {
+        return Err(ReadError::Limit("one line exceeds tool byte limit"));
     }
     let text =
         String::from_utf8(output).map_err(|_| ReadError::Denied("file is not UTF-8 text"))?;
-    Ok((text, truncated))
+    Ok((text, has_more))
 }
 
 #[cfg(test)]
@@ -224,6 +236,35 @@ mod tests {
         let numbered = window(&mut Cursor::new(text), 2, 2, 1024, true, &|| false).unwrap();
         assert_eq!(numbered.0, "2\tbeta\n3\tgamma\n");
         assert!(!numbered.1);
+    }
+    #[test]
+    fn window_clips_only_after_a_whole_line() {
+        for numbered in [false, true] {
+            let mut reader = io::BufReader::with_capacity(1, Cursor::new("é\r\n123456\n"));
+            let (prefix, more) = window(&mut reader, 1, 2, 5, numbered, &|| false).unwrap();
+            assert_eq!(prefix, if numbered { "1\té\n" } else { "é\r\n" });
+            assert!(more);
+            assert!(matches!(
+                window(&mut Cursor::new(b"123456\n"), 1, 1, 5, numbered, &|| false),
+                Err(ReadError::Limit(_))
+            ));
+        }
+        assert!(matches!(
+            window(&mut Cursor::new(b"abc"), 1, 1, 5, true, &|| false),
+            Err(ReadError::Limit(_))
+        ));
+    }
+    #[test]
+    fn clipping_never_hides_observed_binary_or_invalid_text() {
+        for bad in [0, 0x0c, 0xff] {
+            let source = [b'a', b'\n', b'b', b'b', bad, b'\n', b'c'];
+            for (offset, cap) in [(1, 2), (2, 16), (3, 16)] {
+                assert!(matches!(
+                    window(&mut Cursor::new(source), offset, 2, cap, false, &|| false),
+                    Err(ReadError::Denied(_))
+                ));
+            }
+        }
     }
     #[test]
     fn reject_binary_skipped_prefix_and_past_eof() {
@@ -271,6 +312,8 @@ pub struct Page {
     pub io_fault: bool,
 }
 const STATUS_RESERVE: usize = 160;
+/// Smallest source page with room for a number, a scalar and status.
+pub const MIN_PAGE_BYTES: usize = STATUS_RESERVE + 16;
 fn end_capped(
     reader: &mut impl BufRead,
     data: String,
@@ -329,7 +372,7 @@ pub fn page(
     if line == 0
         || lines == 0
         || lines > 65_536
-        || !(STATUS_RESERVE + 16..=MAX_WINDOW_BYTES).contains(&cap)
+        || !(MIN_PAGE_BYTES..=MAX_WINDOW_BYTES).contains(&cap)
         || byte > MAX_OFFSET_SCAN_BYTES
     {
         return Err(ReadError::Limit(
@@ -358,9 +401,6 @@ pub fn page(
         let take = (byte - advanced).min(buf.len());
         if buf[..take].contains(&b'\n') {
             return Err(ReadError::Denied("read byte past logical line boundary"));
-        }
-        if super::text::has_binary_control(&buf[..take]) {
-            return Err(ReadError::Denied("binary file; use bread"));
         }
         skipped_utf8.check(&buf[..take])?;
         last_skipped_cr = buf[take - 1] == b'\r';
@@ -666,6 +706,24 @@ mod page_tests {
             result.next, None,
             "EOF after complete page has no continuation"
         );
+    }
+    #[test]
+    fn whole_line_prefix_does_not_hide_io_or_cancellation() {
+        let mut reader =
+            io::BufReader::new(IoCursor::new(b"ok\n").chain(FailsAfterData { state: 0 }));
+        assert!(matches!(
+            window(&mut reader, 1, 2, 6, false, &|| false),
+            Err(ReadError::Io(_))
+        ));
+        let mut reader = io::BufReader::with_capacity(3, IoCursor::new(b"ok\nabcdefg"));
+        let calls = std::cell::Cell::new(0);
+        assert!(matches!(
+            window(&mut reader, 1, 2, 5, false, &|| {
+                calls.set(calls.get() + 1);
+                calls.get() == 3
+            }),
+            Err(ReadError::Cancelled)
+        ));
     }
     #[test]
     fn mid_read_fault_returns_useful_prefix_with_error_state() {

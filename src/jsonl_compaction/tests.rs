@@ -1,7 +1,7 @@
 use super::*;
 use aw_agent_core::{
-    AccountDescriptor, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Message,
-    PrincipalId, Provider, ProviderAccounts,
+    AccountDescriptor, AgentOptions, ModelCall, ModelFuture, ModelOutput, ModelReply, PrincipalId,
+    Provider, ProviderAccounts,
 };
 use aw_store_api::{SessionBackend, SessionBinding};
 use aw_store_jsonl::JsonlStore;
@@ -13,19 +13,11 @@ use std::{
 #[derive(Default)]
 struct LocalEcho(AtomicUsize);
 impl Provider for LocalEcho {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::SeqCst);
-            sink("fixture answer")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                ..Default::default()
-            })
+            out.text("fixture answer")?;
+            Ok(ModelReply::answer(Default::default()))
         })
     }
 }

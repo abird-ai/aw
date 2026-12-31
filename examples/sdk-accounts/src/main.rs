@@ -3,21 +3,13 @@ use aw_agent_core::*;
 use std::{collections::BTreeSet, future::pending, sync::Arc};
 struct Fixture(&'static str);
 impl Provider for Fixture {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
-            sink(self.0)?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Usage {
-                    input_tokens: Some(4),
-                    output_tokens: Some(2),
-                },
-            })
+            out.text(self.0)?;
+            Ok(ModelReply::answer(Usage {
+                input_tokens: Some(4),
+                output_tokens: Some(2),
+            }))
         })
     }
 }
@@ -72,13 +64,15 @@ async fn main() -> Result<()> {
     ] {
         let selected = accounts.select(actor, account, "fixture")?;
         let turn = conversation
-            .prompt_as(&selected, "Continue this shared thread.", pending(), |_| {
-                Ok(())
-            })
+            .generate(
+                Generate::text("Continue this shared thread.").using(&selected),
+                pending(),
+                |_| {},
+            )
             .await?;
         println!(
             "{}",
-            serde_json::to_string(&turn.invocations)
+            serde_json::to_string(&turn.turn().invocations)
                 .map_err(|_| Error::Protocol("example serialization"))?
         );
     }

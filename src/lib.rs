@@ -1,11 +1,5 @@
 //! aw application facade. Rust library consumers should normally depend directly
 //! on `aw-agent-core` (and, when needed, `aw-providers`), not on the CLI package.
-use aw_agent_core::provider::{CompletionFuture, DeltaSink, Provider};
-#[cfg(feature = "durable")]
-use aw_agent_core::provider::{InvocationContext, ModelFuture, TurnOptions};
-use aw_agent_core::Message;
-#[cfg(feature = "durable")]
-use aw_agent_core::ToolSpec;
 pub use aw_agent_core::{
     agent, budget, completion, conversation, error, extension, input_history, limits, retry,
 };
@@ -17,6 +11,9 @@ pub use aw_agent_core::{
     Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOptions, CancellationToken, Error,
     Extension, Hook, Result,
 };
+use aw_agent_core::{ModelCall, ModelFuture, ModelOutput, Provider};
+#[cfg(feature = "durable")]
+use aw_agent_core::{ModelIntent, RequestSupport};
 pub use aw_providers::{catalog, config, discovery, metering, provider};
 #[cfg(feature = "durable")]
 use aw_store::SessionStore;
@@ -72,12 +69,7 @@ pub use aw_surfaces as surfaces;
 
 struct UnconfiguredProvider;
 impl Provider for UnconfiguredProvider {
-    fn stream<'a>(
-        &'a self,
-        _messages: &'a [Message],
-        _model: &'a str,
-        _sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async {
             Err(Error::Config(
                 "configure a provider/model in Settings before sending".into(),
@@ -136,103 +128,26 @@ impl Provider for SecretStoreHttpProvider {
     ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
         Ok(Some(self.profile.resolve_model(model)?.model_facts()))
     }
-    fn supports_tools(&self) -> bool {
-        self.profile.supports_tools()
+
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        self.profile.preflight(intent)
     }
 
-    fn invoke<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
-            self.invoke_with_options(
-                context,
-                messages,
-                model,
-                tools,
-                sink,
-                &TurnOptions::default(),
-            )
-            .await
-        })
-    }
-    fn validate_turn_options(&self, options: &TurnOptions) -> Result<()> {
-        self.profile.validate_turn_options(options)
-    }
-    fn validate_model_options(&self, model: &str, options: &TurnOptions) -> Result<()> {
-        self.profile.validate_model_options(model, options)
-    }
-    fn validate_model_request(
-        &self,
-        model: &str,
-        options: &TurnOptions,
-    ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
-        self.profile
-            .validate_model_request(model, options)
-            .map(Some)
-    }
-    fn request_tool_limit(
-        &self,
-        options: &TurnOptions,
-        facts: &aw_agent_core::provider::target::ModelFacts,
-    ) -> aw_agent_core::provider::ToolInputLimit {
-        self.profile.request_tool_limit(options, facts)
-    }
-
-    fn invoke_with_options<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-        options: &'a TurnOptions,
-    ) -> ModelFuture<'a> {
-        Box::pin(async move {
-            self.profile
-                .validate_invocation(model, messages, tools, Some((context, options)))?;
-            if context.identity.account_id != self.account_id
-                || context.identity.credential_version != Some(self.expected_version)
-                || context.identity.actor != self.actor
-            {
+            out.check()?;
+            self.profile.validate_invocation(&call)?;
+            if call.context().is_some_and(|context| {
+                context.identity.account_id != self.account_id
+                    || context.identity.credential_version != Some(self.expected_version)
+                    || context.identity.actor != self.actor
+            }) {
                 return Err(Error::Denied(
                     "provider invocation identity does not match the selected SecretStore account/version",
                 ));
             }
-            self.resolve(model)?
-                .invoke_with_options(context, messages, model, tools, sink, options)
-                .await
-        })
-    }
-
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
-        Box::pin(async move {
-            self.profile.validate_generation(model, messages, tools)?;
-            let provider = self.resolve(model)?;
-            provider.stream_tools(messages, model, tools, sink).await
-        })
-    }
-
-    fn stream<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async move {
-            self.profile.validate_generation(model, messages, &[])?;
-            let provider = self.resolve(model)?;
-            provider.stream(messages, model, sink).await
+            let provider = self.resolve(call.request().model())?;
+            provider.invoke(call, out).await
         })
     }
 }
@@ -282,13 +197,15 @@ impl OAuthStoreHttpProvider {
         })
     }
 
-    async fn resolve(&self) -> Result<provider::HttpProvider> {
+    async fn resolve(&self, call: &ModelCall<'_>) -> Result<provider::HttpProvider> {
         let id = Self::connector_id(&self.profile)?;
         // Refresh tokens rotate. Serialize access-token refresh for one
         // registered ChatGPT account so concurrent callers cannot race and
         // invalidate each other's replacement refresh token.
         let _refresh_guard = self.refresh_lock.lock().await;
+        call.revalidate()?;
         let token = oidc_flow::chatgpt_plan_access_token(&self.store, &self.actor, id).await?;
+        call.revalidate()?;
         provider::HttpProvider::new_with_credential(self.profile.clone(), token, self.idle_timeout)
     }
 }
@@ -301,49 +218,17 @@ impl Provider for OAuthStoreHttpProvider {
     ) -> Result<Option<aw_agent_core::provider::target::ModelFacts>> {
         Ok(Some(self.profile.resolve_model(model)?.model_facts()))
     }
-    fn supports_tools(&self) -> bool {
-        self.profile.supports_tools()
+
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        self.profile.preflight(intent)
     }
 
-    fn invoke<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
-            self.profile.validate_generation(model, messages, tools)?;
-            let provider = self.resolve().await?;
-            provider.invoke(context, messages, model, tools, sink).await
-        })
-    }
-
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
-        Box::pin(async move {
-            self.profile.validate_generation(model, messages, tools)?;
-            let provider = self.resolve().await?;
-            provider.stream_tools(messages, model, tools, sink).await
-        })
-    }
-
-    fn stream<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async move {
-            self.profile.validate_generation(model, messages, &[])?;
-            let provider = self.resolve().await?;
-            provider.stream(messages, model, sink).await
+            out.check()?;
+            self.profile.validate_invocation(&call)?;
+            let provider = self.resolve(&call).await?;
+            provider.invoke(call, out).await
         })
     }
 }

@@ -2,11 +2,14 @@
 //! trusted adapter proof: Transport/Timeout/HTTP/stream fragments cannot
 //! enable automatic hidden replay, and tool effects are never retried.
 use aw_agent_core::{
-    journal::{JournalEntry, JournalFuture, TurnJournal, TurnStart},
+    journal::{
+        AdmittedInputSource, InvocationStart, JournalAppend, JournalEntry, JournalFuture,
+        TurnAdmission, TurnJournal, TurnSettlement,
+    },
     provider::{target::ModelFacts, ModelFuture},
-    Agent, AgentEvent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Error,
-    InvocationContext, Message, Outcome, Provider, Result, Tool, ToolContext,
-    ToolDeclarationEvidence, ToolEffect, ToolFuture, ToolSpec, TurnOptions, Usage,
+    Agent, AgentEvent, AgentOptions, Error, ModelCall, ModelIntent, ModelOutput, ModelReply,
+    Outcome, Provider, RequestSupport, Result, Tool, ToolContext, ToolDeclarationEvidence,
+    ToolEffect, ToolFuture, ToolSpec, TurnOptions, Usage,
 };
 use serde_json::Value;
 use std::{
@@ -27,45 +30,31 @@ struct ProviderFixture {
     generation: Option<u32>,
 }
 impl Provider for ProviderFixture {
-    fn supports_tools(&self) -> bool {
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        let _ = intent.options().generation::<u32>()?;
         if let Some(pool) = self.revoke_on_support.lock().unwrap().take() {
             pool.revoke("p").unwrap();
         }
-        true
+        Ok(RequestSupport::text(true))
     }
+
     fn recorded_inference(&self, _: &str) -> Result<Option<ModelFacts>> {
         self.metadata_reads.fetch_add(1, Ordering::SeqCst);
         Err(Error::Unavailable("missing model metadata"))
     }
-    fn validate_model_options(&self, _: &str, options: &TurnOptions) -> Result<()> {
-        options.generation::<u32>().map(|_| ())
-    }
-    fn invoke_with_options<'a>(
-        &'a self,
-        context: &'a InvocationContext,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-        options: &'a TurnOptions,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let tools = call.request().tools();
+        let options = call.request().options();
         assert!(tools.is_empty(), "tool preflight must precede dispatch");
         assert_eq!(
             options.generation::<u32>().unwrap().copied(),
             self.generation
         );
-        self.invoke(context, messages, model, tools, sink)
-    }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _model: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
         Box::pin(async move {
             let index = self.attempts.fetch_add(1, Ordering::SeqCst);
             if self.partial {
-                sink("partial")?;
+                out.text("partial")?;
             }
             if self.ambiguous {
                 return Err(Error::Transport("request may have been dispatched"));
@@ -73,37 +62,37 @@ impl Provider for ProviderFixture {
             if index < self.predispatch {
                 return Err(Error::BeforeDispatch("no bytes dispatched"));
             }
-            sink("complete")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Usage::default(),
-            })
+            out.text("complete")?;
+            Ok(ModelReply::answer(Usage::default()))
         })
     }
 }
 #[derive(Default)]
 struct Journal(Arc<Mutex<Vec<String>>>);
 impl TurnJournal for Journal {
-    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
         Box::pin(async move {
+            let (_, source) = input.into_plain()?;
             self.0.lock().unwrap().push("turn".into());
-            Ok(())
+            Ok(source.into())
+        })
+    }
+    fn start_invocation(&self, _: u64, start: InvocationStart) -> JournalFuture<'_, JournalAppend> {
+        Box::pin(async move {
+            let ordinal = start.ordinal();
+            assert_eq!(start.is_opening_retry(), ordinal > 1);
+            assert_eq!(
+                start.tool_declarations(),
+                Some(ToolDeclarationEvidence::from_specs(&[]).unwrap())
+            );
+            self.0.lock().unwrap().push(format!("start:{ordinal}"));
+            Ok(JournalAppend::Committed)
         })
     }
     fn append<'a>(&'a self, _: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             let value = match entry {
-                JournalEntry::InvocationStarted {
-                    ordinal,
-                    tool_declarations,
-                    ..
-                } => {
-                    assert_eq!(
-                        tool_declarations,
-                        Some(ToolDeclarationEvidence::from_specs(&[]).unwrap())
-                    );
-                    format!("start:{ordinal}")
-                }
+                JournalEntry::InvocationStarted { .. } => unreachable!("typed start required"),
                 JournalEntry::InvocationFinished { record } => {
                     assert_eq!(
                         record.tool_declarations,
@@ -127,7 +116,7 @@ impl TurnJournal for Journal {
             Ok(())
         })
     }
-    fn finish<'a>(&'a self, _: aw_agent_core::Turn) -> JournalFuture<'a, ()> {
+    fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             self.0.lock().unwrap().push("finished".into());
             Ok(())
@@ -166,10 +155,16 @@ fn agent(
 async fn generation_override_is_not_accepted_by_a_journal() {
     let request = TurnOptions::default().with_generation(42u32);
     let (mut durable, count, audit) = agent(0, false, false, 0);
-    assert!(durable
-        .prompt_with_options("no", &request, pending(), |_| Ok(()))
-        .await
-        .is_err());
+    use aw_agent_core::{ContentType, Generate, OutputSpec};
+    let mixed = Generate::text("no").output(OutputSpec::allow([ContentType::Image]));
+    for submission in [request.generate("no"), mixed] {
+        assert!(durable
+            .generate(submission, pending(), |_| panic!(
+                "no event before admission"
+            ))
+            .await
+            .is_err());
+    }
     assert!(audit.lock().unwrap().is_empty());
     assert_eq!(count.load(Ordering::SeqCst), 0);
 }
@@ -224,8 +219,9 @@ async fn generation_override_retries_without_metadata_until_tools_are_visible() 
     options.retry = aw_agent_core::PreDispatchRetryPolicy::new(1)?;
     let mut live = Agent::builder(provider.clone(), options).build()?;
     let turn = live
-        .prompt_with_options("hello", &request, pending(), |_| Ok(()))
-        .await?;
+        .generate(request.generate("hello"), pending(), |_| {})
+        .await?
+        .into_turn();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(provider.attempts.load(Ordering::SeqCst), 2);
     assert_eq!(provider.metadata_reads.load(Ordering::SeqCst), 0);
@@ -233,9 +229,8 @@ async fn generation_override_retries_without_metadata_until_tools_are_visible() 
     live.register_host_tool(Arc::new(Status))?;
     assert_eq!(live.tool_specs().len(), 1);
     let result = live
-        .prompt_with_options("status", &request, pending(), |event| {
+        .generate(request.generate("status"), pending(), |event| {
             assert!(!matches!(event, AgentEvent::Started { .. }));
-            Ok(())
         })
         .await;
     assert!(matches!(

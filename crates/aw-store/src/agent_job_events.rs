@@ -277,7 +277,7 @@ impl SessionStore {
 mod tests {
     use super::*;
     use aw_agent_core::{
-        Agent, AgentOptions, CompletionFuture, DeltaSink, EventTypeRegistry, Message, Outcome,
+        Agent, AgentOptions, EventTypeRegistry, ModelCall, ModelFuture, ModelOutput, Outcome,
         Provider, Turn, TurnJournal, TurnStart,
     };
     use aw_store_api::SessionBinding;
@@ -291,12 +291,7 @@ mod tests {
     }
 
     impl Provider for UnusedProvider {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(aw_agent_core::Error::Protocol("unused provider")) })
         }
     }
@@ -326,11 +321,14 @@ mod tests {
         let (session, branch) = store.create(&actor, "events", binding()).unwrap();
         let (_, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "event source".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "event source".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
 
@@ -542,21 +540,24 @@ mod tests {
         };
 
         journal
-            .finish(Turn {
-                id: 1,
-                prompt: "event source".into(),
-                answer: "done".into(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(actor.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
+            .finish(
+                Turn {
+                    id: 1,
+                    prompt: "event source".into(),
+                    answer: "done".into(),
+                    model: identity.model.clone(),
+                    profile: identity.account_id.clone(),
+                    outcome: Outcome::Completed,
+                    meta: None,
+                    error: None,
+                    actor: Some(actor.clone()),
+                    tool_records: Vec::new(),
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
 
@@ -825,11 +826,14 @@ mod tests {
             .bind_event_input(bound_input.clone())
             .unwrap();
         target_journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "event input turn".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "event input turn".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let raw_model = target_journal
@@ -881,21 +885,24 @@ mod tests {
         }
 
         target_journal
-            .finish(Turn {
-                id: 1,
-                prompt: "event input turn".into(),
-                answer: "causal done".into(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(actor.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
+            .finish(
+                Turn {
+                    id: 1,
+                    prompt: "event input turn".into(),
+                    answer: "causal done".into(),
+                    model: identity.model.clone(),
+                    profile: identity.account_id.clone(),
+                    outcome: Outcome::Completed,
+                    meta: None,
+                    error: None,
+                    actor: Some(actor.clone()),
+                    tool_records: Vec::new(),
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
 

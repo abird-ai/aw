@@ -1,8 +1,8 @@
 //! R10 genuine JSONL durable summaries / active-tail/500+ turn proof.
 use aw_agent_core::{
-    Agent, AgentOptions, CompactionPlan, CompactionPolicy, CompletionFuture, CompletionMeta,
-    DeltaSink, InvocationIdentity, Outcome, PrincipalId, Provider, ProviderSelection, Result, Turn,
-    TurnStart, Usage,
+    Agent, AgentOptions, CompactionPlan, CompactionPolicy, CompletionMeta, InvocationIdentity,
+    ModelCall, ModelFuture, ModelOutput, ModelReply, Outcome, PrincipalId, Provider,
+    ProviderSelection, Result, Turn, TurnStart, Usage,
 };
 use aw_store_api::{SessionBackend, SessionBinding, SessionCursor};
 use aw_store_jsonl::JsonlStore;
@@ -114,31 +114,28 @@ fn stored_turn(id: u64, actor: &InvocationIdentity) -> Turn {
 }
 fn append_turn(cursor: &Arc<dyn SessionCursor>, id: u64, who: &InvocationIdentity) {
     let journal = cursor.journal();
-    futures_lite::future::block_on(journal.begin(TurnStart {
-        turn_id: id,
-        prompt: format!("User prompt {id}"),
-        identity: who.clone(),
-    }))
+    futures_lite::future::block_on(
+        journal.begin(
+            TurnStart {
+                turn_id: id,
+                prompt: format!("User prompt {id}"),
+                identity: who.clone(),
+            }
+            .into(),
+        ),
+    )
     .unwrap();
-    futures_lite::future::block_on(journal.finish(stored_turn(id, who))).unwrap();
+    futures_lite::future::block_on(journal.finish(stored_turn(id, who).into())).unwrap();
 }
 struct FakeSummary(Arc<AtomicUsize>);
 impl Provider for FakeSummary {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [aw_agent_core::Message],
-        _model: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
             self.0.fetch_add(1, Ordering::SeqCst);
-            sink(
+            out.text(
                 "Compacted evidence of earlier complete turns. Preserve uncertainty and decisions.",
             )?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Usage::default(),
-            })
+            Ok(ModelReply::answer(Usage::default()))
         })
     }
 }

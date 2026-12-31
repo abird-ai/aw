@@ -6,36 +6,19 @@ use aw_agent_core::{ComponentVersion, Error, Result, Usage};
 struct MeteredCounter(AtomicUsize);
 
 impl Provider for MeteredCounter {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
 
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        panic!("expected Tool-capable invocation")
-    }
-
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        specs: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
-            let mut reply = CounterProvider
-                .stream_tools(messages, model, specs, sink)
-                .await?;
-            reply.meta.usage = Usage {
+            let (mut meta, calls, context) = CounterProvider.invoke(call, out).await?.into_parts();
+            meta.usage = Usage {
                 input_tokens: Some(7),
                 output_tokens: Some(3),
             };
-            Ok(reply)
+            ModelReply::from_parts(meta, calls, context)
         })
     }
 }

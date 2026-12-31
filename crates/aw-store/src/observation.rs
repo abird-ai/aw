@@ -961,11 +961,14 @@ mod tests {
             grant_revision: 1,
         };
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "observe".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "observe".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let (running, value) = snapshot(read(&owner, &turn_ref, Some(&absent)).unwrap());
@@ -1042,21 +1045,24 @@ mod tests {
             ObservationOutcome::Unchanged { .. }
         ));
         journal
-            .finish(Turn {
-                id: 1,
-                prompt: "observe".into(),
-                answer: "retained answer".into(),
-                model: identity.model.clone(),
-                profile: identity.account_id.clone(),
-                outcome: Outcome::Completed,
-                meta: None,
-                error: None,
-                actor: Some(owner.clone()),
-                tool_records: Vec::new(),
-                invocations: Vec::new(),
-                context_messages: Vec::new(),
-                needs_reconciliation: false,
-            })
+            .finish(
+                Turn {
+                    id: 1,
+                    prompt: "observe".into(),
+                    answer: "retained answer".into(),
+                    model: identity.model.clone(),
+                    profile: identity.account_id.clone(),
+                    outcome: Outcome::Completed,
+                    meta: None,
+                    error: None,
+                    actor: Some(owner.clone()),
+                    tool_records: Vec::new(),
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let (_, value) = snapshot(
@@ -1230,7 +1236,7 @@ mod tests {
         let (active, begun) = tokio::join!(
             biased;
             tokio::time::timeout(std::time::Duration::from_secs(5), watch(&agent, &idle)),
-            journal.begin(TurnStart { turn_id: 2, prompt: "observe active source".into(), identity }),
+            journal.begin(TurnStart { turn_id: 2, prompt: "observe active source".into(), identity }.into()),
         );
         begun.unwrap();
         let (active_version, value) = snapshot(active.unwrap().unwrap());

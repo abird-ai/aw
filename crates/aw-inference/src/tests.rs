@@ -11,8 +11,8 @@ use crate::{
     Result,
 };
 use aw_agent_core::{
-    provider::target::ModelFacts, CancellationToken, CompletionFuture, CompletionMeta, DeltaSink,
-    Message, ModelFuture, ModelReply, Provider, Role, ToolCall, ToolSpec,
+    provider::target::ModelFacts, CancellationToken, CompletionMeta, Message, ModelCall,
+    ModelFuture, ModelIntent, ModelOutput, ModelReply, Provider, RequestSupport, Role, ToolCall,
 };
 use std::{
     path::PathBuf,
@@ -29,13 +29,17 @@ struct Fake {
     grant_path: PathBuf,
 }
 impl Provider for Fake {
-    fn supports_tools(&self) -> bool {
+    fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
         if self.kind == "revoke-on-support" {
             std::fs::remove_file(&self.grant_path).unwrap();
-            return true;
+            return intent.text(true);
         }
-        matches!(self.kind, "tools" | "model-denied" | "revoke-on-metadata")
+        intent.text(matches!(
+            self.kind,
+            "tools" | "model-denied" | "revoke-on-metadata"
+        ))
     }
+
     fn recorded_inference(&self, model: &str) -> Result<Option<ModelFacts>> {
         assert_eq!(model, "fixture");
         assert_ne!(self.kind, "revoke-on-support", "metadata after revocation");
@@ -57,76 +61,38 @@ impl Provider for Fake {
             ..Default::default()
         }))
     }
-    fn stream<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let tools = call.request().tools();
         Box::pin(async move {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            let step = self.calls.fetch_add(1, Ordering::SeqCst);
             match self.kind {
                 "model-denied" if messages.iter().any(|m| m.role == Role::Tool) => {
-                    Err(crate::Error::Unavailable("model rejects tool history"))
+                    return Err(crate::Error::Unavailable("model rejects tool history"));
                 }
-                "slow" => std::future::pending::<Result<CompletionMeta>>().await,
-                "large" => {
-                    sink(&"x".repeat(9000))?;
-                    Ok(CompletionMeta {
-                        finish_reason: "stop".into(),
-                        ..Default::default()
-                    })
+                "slow" => return std::future::pending().await,
+                "large" => out.text(&"x".repeat(9000))?,
+                "tools" => {
+                    assert_eq!(tools.len(), 1);
+                    if step == 0 {
+                        out.text("inspect")?;
+                        return ModelReply::from_parts(
+                            CompletionMeta {
+                                finish_reason: "tool_calls".into(),
+                                ..Default::default()
+                            },
+                            vec![read_call()],
+                            Some("PRIVATE_CONTINUATION_ONLY_ON_DEVICE".into()),
+                        );
+                    }
+                    assert!(messages.iter().any(|m| m.provider_context.as_deref()
+                        == Some("PRIVATE_CONTINUATION_ONLY_ON_DEVICE")));
+                    out.text("done")?;
                 }
-                _ => {
-                    sink("fixture ✓")?;
-                    Ok(CompletionMeta {
-                        finish_reason: "stop".into(),
-                        ..Default::default()
-                    })
-                }
+                _ => out.text("fixture ✓")?,
             }
-        })
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
-        Box::pin(async move {
-            if self.kind != "tools" {
-                return Ok(ModelReply {
-                    meta: self.stream(messages, model, sink).await?,
-                    tool_calls: vec![],
-                    provider_context: None,
-                });
-            }
-            let step = self.calls.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(tools.len(), 1);
-            if step == 0 {
-                sink("inspect")?;
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "tool_calls".into(),
-                        ..Default::default()
-                    },
-                    tool_calls: vec![read_call()],
-                    provider_context: Some("PRIVATE_CONTINUATION_ONLY_ON_DEVICE".into()),
-                })
-            } else {
-                assert!(messages.iter().any(|m| m.provider_context.as_deref()
-                    == Some("PRIVATE_CONTINUATION_ONLY_ON_DEVICE")));
-                sink("done")?;
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "stop".into(),
-                        ..Default::default()
-                    },
-                    tool_calls: vec![],
-                    provider_context: None,
-                })
-            }
+            Ok(ModelReply::answer(Default::default()))
         })
     }
 }
@@ -525,6 +491,29 @@ async fn model_tool_metadata_conflict_is_not_an_attempt() {
         ),
         "{events:?}"
     );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn rejected_tool_batch_keeps_the_provider_receipt() {
+    let mut g = grant();
+    // The text fits, but the full proposal does not.
+    g.max_output_bytes = "inspect".len();
+    let mut r = request(&g);
+    r.tools.push(read_schema());
+    let mut h = Harness::start_custom("tools", Some((g, r))).await;
+    h.tx.send(&h.request).await.unwrap();
+    assert!(matches!(
+        h.events().await.last(),
+        Some(Event::Failed {
+            code: Failure::Limit,
+            ..
+        })
+    ));
+    let ledger = ReceiptBook::inspect(&h.dir.join("receipts.json")).unwrap();
+    let receipt = &ledger.receipts[&h.request.id];
+    assert_eq!(receipt.state, State::Failed);
+    assert_eq!(receipt.meta.as_ref().unwrap().finish_reason, "tool_calls");
     h.close().await;
 }
 

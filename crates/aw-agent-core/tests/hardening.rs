@@ -25,20 +25,15 @@ struct IgnoringSink {
     fragments: Vec<&'static str>,
 }
 impl Provider for IgnoringSink {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             // Deliberately violate the Provider contract. The core must keep a
             // sticky rejection instead of accepting a later success response.
             for fragment in &self.fragments {
-                let _ignored = sink(fragment);
+                let _ignored = out.text(fragment);
             }
-            Ok(meta())
+            ModelReply::from_parts(meta(), Vec::new(), None)
         })
     }
 }
@@ -429,7 +424,7 @@ struct TurnGate {
     revoke_source_at_model_intent: bool,
 }
 impl TurnJournal for TurnGate {
-    fn validate_context(&self) -> JournalFuture<'_, ()> {
+    fn validate_context<'a>(&'a self, _: ContextCheck<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             if self.allowed.load(Ordering::SeqCst) {
                 Ok(())
@@ -438,23 +433,25 @@ impl TurnJournal for TurnGate {
             }
         })
     }
-    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
+        Box::pin(async move { Ok(input.into_plain()?.1.into()) })
     }
-    fn append<'a>(&'a self, _: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
+    fn start_invocation(&self, _: u64, start: InvocationStart) -> JournalFuture<'_, JournalAppend> {
         Box::pin(async move {
-            if let JournalEntry::InvocationStarted { identity, .. } = entry {
-                if let Some(accounts) = &self.accounts {
-                    accounts.revoke(&identity.account_id)?;
-                }
-                if self.revoke_source_at_model_intent {
-                    self.allowed.store(false, Ordering::SeqCst);
-                }
+            if let Some(accounts) = &self.accounts {
+                accounts.revoke(&start.identity().account_id)?;
             }
-            Ok(())
+            if self.revoke_source_at_model_intent {
+                self.allowed.store(false, Ordering::SeqCst);
+            }
+            Ok(JournalAppend::Committed)
         })
     }
-    fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+    fn append<'a>(&'a self, _: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
+        assert!(!matches!(entry, JournalEntry::InvocationStarted { .. }));
+        Box::pin(async { Ok(()) })
+    }
+    fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
     fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {
@@ -503,37 +500,20 @@ async fn chat_source_revoked_in_model_intent_never_enters_provider() {
 
 struct ProposeTool;
 impl Provider for ProposeTool {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("tool fixture requires stream_tools")) })
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
-    fn supports_tools(&self) -> bool {
-        true
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a [ToolSpec],
-        _: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async {
-            Ok(ModelReply {
-                meta: CompletionMeta {
-                    finish_reason: "tool_calls".into(),
-                    usage: Usage::default(),
-                },
-                tool_calls: vec![ToolCall {
+            ModelReply::calls(
+                vec![ToolCall {
                     id: "call_1".into(),
                     name: "count".into(),
                     arguments: serde_json::json!({}),
                 }],
-                provider_context: None,
-            })
+                Usage::default(),
+            )
         })
     }
 }

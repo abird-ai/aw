@@ -454,39 +454,56 @@ impl McpToolResult {
         })
     }
 
-    fn into_text_output(self) -> Result<ToolOutput> {
-        let mut content = String::new();
-        for item in self.content {
-            let ContentBlock::Text(text) = item else {
-                return Err(Error::Denied(
-                    "non-text MCP tool output requires explicit media handler",
-                ));
-            };
-            if content.len().saturating_add(text.text.len() + 1) > MAX_TOOL_RESULT_BYTES {
-                return Err(Error::Limit("MCP response exceeds 128 KiB"));
-            }
-            if !content.is_empty() {
-                content.push('\n');
-            }
-            content.push_str(&text.text);
+    fn into_text_output(self, budget: usize) -> Result<ToolOutput> {
+        let blocks = self.content.into_iter().map(|block| match block {
+            ContentBlock::Text(text) => Ok(text.text),
+            _ => Err(Error::Denied(
+                "non-text MCP tool output requires explicit media handler",
+            )),
+        });
+        let structured = self.structured_content.into_iter().map(|value| {
+            let bytes =
+                aw_agent_core::limits::bounded_json(&value, budget.min(MAX_TOOL_RESULT_BYTES))
+                    .map_err(|_| {
+                        Error::Limit("MCP structured output exceeds tool result budget")
+                    })?;
+            String::from_utf8(bytes).map_err(|_| Error::Protocol("invalid structured MCP result"))
+        });
+        text_projection(blocks.chain(structured), self.is_error, budget)
+    }
+}
+
+/// The serialized MCP ceiling and this invocation's text budget are independent.
+/// Return all selected parts in order or refuse; never cut a structured tail.
+fn text_projection(
+    parts: impl Iterator<Item = Result<String>>,
+    is_error: bool,
+    budget: usize,
+) -> Result<ToolOutput> {
+    let budget = budget.min(MAX_TOOL_RESULT_BYTES);
+    let mut content = String::new();
+    for (index, part) in parts.enumerate() {
+        let text = part?;
+        let remaining = budget.saturating_sub(content.len());
+        if text.len() + usize::from(index != 0) > remaining {
+            return Err(Error::Limit("MCP text exceeds tool result budget"));
         }
-        if let Some(value) = self.structured_content {
-            let text = serde_json::to_string(&value)
-                .map_err(|_| Error::Protocol("invalid structured MCP result"))?;
-            if content.len().saturating_add(text.len() + 1) > MAX_TOOL_RESULT_BYTES {
-                return Err(Error::Limit("MCP structured output too large"));
-            }
-            if !content.is_empty() {
-                content.push('\n');
-            }
+        if index == 0 {
+            content = text;
+        } else {
+            content.push('\n');
             content.push_str(&text);
         }
-        Ok(ToolOutput {
-            content,
-            is_error: self.is_error,
-            truncated: false,
-        })
     }
+    let output = ToolOutput {
+        content,
+        is_error,
+        truncated: false,
+    };
+    if output.model_content().len() > budget {
+        return Err(Error::Limit("MCP error exceeds tool result budget"));
+    }
+    Ok(output)
 }
 
 impl TryFrom<CallToolResponse> for McpToolResult {
@@ -502,8 +519,8 @@ impl TryFrom<CallToolResponse> for McpToolResult {
     }
 }
 
-fn tool_output_from_response(response: CallToolResponse) -> Result<ToolOutput> {
-    McpToolResult::try_from(response)?.into_text_output()
+fn tool_output_from_response(response: CallToolResponse, budget: usize) -> Result<ToolOutput> {
+    McpToolResult::try_from(response)?.into_text_output(budget)
 }
 
 #[derive(Clone)]
@@ -570,7 +587,7 @@ impl RemoteBridge {
             outcome=tokio::time::timeout(TOOL_TIMEOUT,call)=>
                 outcome.map_err(|_|Error::Timeout)??,
         };
-        tool_output_from_response(response)
+        tool_output_from_response(response, ctx.result_budget_bytes)
     }
 
     pub async fn call_read(
@@ -749,7 +766,7 @@ impl Tool for RemoteTool {
             // Notifications during a remote call invalidate its cached
             // descriptor, rather than silently applying it after the fact.
             self.validate(args)?;
-            tool_output_from_response(response)
+            tool_output_from_response(response, ctx.result_budget_bytes)
         })
     }
 }
@@ -806,24 +823,10 @@ impl Tool for RemoteResource {
                     result.map_err(|_| Error::Timeout)??,
             };
             self.validate(args)?; // notifications during the read invalidate its result
-            let mut content = String::new();
-            for row in rows {
-                let Some(text) = row.text else {
-                    return Err(Error::Protocol("invalid resource text"));
-                };
-                if content.len().saturating_add(text.len() + 1) > MAX_TOOL_RESULT_BYTES {
-                    return Err(Error::Limit("MCP resource text exceeds tool result limit"));
-                }
-                if !content.is_empty() {
-                    content.push('\n');
-                }
-                content.push_str(&text);
-            }
-            Ok(ToolOutput {
-                content,
-                is_error: false,
-                truncated: false,
-            })
+            let parts = rows
+                .into_iter()
+                .map(|row| row.text.ok_or(Error::Protocol("invalid resource text")));
+            text_projection(parts, false, ctx.result_budget_bytes)
         })
     }
 }
@@ -1424,9 +1427,35 @@ mod tests {
             "audio/wav",
         )]));
         assert!(
-            tool_output_from_response(media).is_err(),
+            tool_output_from_response(media, MAX_TOOL_RESULT_BYTES).is_err(),
             "text-only Agent path must not silently flatten typed media"
         );
+    }
+
+    #[test]
+    fn text_projection_counts_separators_and_preserves_whole_structured_tail() {
+        let mut result = CallToolResult::success(vec![
+            ContentBlock::text("first"),
+            ContentBlock::text(""),
+            ContentBlock::text("雪"),
+        ]);
+        result.structured_content = Some(json!({"ok":true}));
+        let expected = "first\n\n雪\n{\"ok\":true}";
+        let typed = McpToolResult::from_complete(result).unwrap();
+        let exact = typed.clone().into_text_output(expected.len()).unwrap();
+        assert_eq!(exact.content, expected);
+        assert!(!exact.truncated);
+        assert!(matches!(
+            typed.into_text_output(expected.len() - 1),
+            Err(Error::Limit(_))
+        ));
+
+        let mixed = CallToolResult::success(vec![
+            ContentBlock::text("visible"),
+            ContentBlock::image("aW1hZ2U=", "image/png"),
+        ]);
+        let typed = McpToolResult::from_complete(mixed).unwrap();
+        assert!(matches!(typed.into_text_output(7), Err(Error::Denied(_))));
     }
 
     #[test]
@@ -1654,13 +1683,13 @@ mod tests {
             }),
         )
         .await
-        .into_text_output()
+        .into_text_output(MAX_TOOL_RESULT_BYTES)
         .unwrap();
         assert!(!graph.is_error, "{}", graph.content);
         let job = job_ref(&graph);
         let status = call("jobs_get", json!({"ref":job,"wait_ms":1000}))
             .await
-            .into_text_output()
+            .into_text_output(MAX_TOOL_RESULT_BYTES)
             .unwrap();
         assert!(status.content.contains("settled"), "{}", status.content);
         let node = format!("{job}/n:1");

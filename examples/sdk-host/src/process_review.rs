@@ -1,8 +1,8 @@
 //! One installed TypeScript review package, a local model fixture and the original Store owners.
 use aw_agent_core::{
-    AccountDescriptor, Agent, AgentOptions, CancellationToken, CompletionFuture, DeltaSink, Error,
-    ExtensionRegistry, Message, ModelFuture, ModelReply, Outcome, PrincipalId, Provider, Role,
-    SourceKind, StateKey, ToolCall, ToolSource, ToolSpec, ToolStatus,
+    AccountDescriptor, Agent, AgentOptions, CancellationToken, Error, ExtensionRegistry, Message,
+    ModelCall, ModelFuture, ModelIntent, ModelOutput, ModelReply, Outcome, PrincipalId, Provider,
+    RequestSupport, Role, SourceKind, StateKey, ToolCall, ToolSource, ToolSpec, ToolStatus,
 };
 use aw_control::process_extension::{
     Body, Declaration, DefinitionRef, Fault, Role as Member, Token,
@@ -29,45 +29,34 @@ const FIXTURE: &str = "fn main() {  \r\n    run();\n}\n";
 // Only inference is simulated. The veto, Tool, journal and follow-up are live.
 struct Reviewer;
 impl Provider for Reviewer {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        unreachable!("expected a Tool-enabled Turn")
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        tools: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let tools = call.request().tools();
         Box::pin(async move {
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0].name, TOOL);
-            let mut reply = ModelReply::default();
             let last = messages.last().unwrap();
             if last.role == Role::Tool {
-                sink(&format!("Lines with trailing whitespace: {}", last.content))?;
-                reply.meta.finish_reason = "stop".into();
+                out.text(&format!("Lines with trailing whitespace: {}", last.content))?;
+                Ok(ModelReply::answer(Default::default()))
             } else {
                 let source = last
                     .content
                     .strip_prefix("Review:\n")
                     .ok_or(Error::Protocol("expected a review prompt"))?;
-                reply.tool_calls.push(ToolCall {
-                    id: "review".into(),
-                    name: TOOL.into(),
-                    arguments: json!({"text":source}),
-                });
-                reply.meta.finish_reason = "tool_calls".into();
+                ModelReply::calls(
+                    vec![ToolCall {
+                        id: "review".into(),
+                        name: TOOL.into(),
+                        arguments: json!({"text":source}),
+                    }],
+                    Default::default(),
+                )
             }
-            Ok(reply)
         })
     }
 }

@@ -506,11 +506,16 @@ pub(super) fn exercise(
             model: "fixture".into(),
             grant_revision: 1,
         };
-        let result = runtime.block_on(handle.begin(TurnStart {
-            turn_id: view.history.next_turn_id,
-            prompt: "must not dispatch".into(),
-            identity,
-        }));
+        let result = runtime.block_on(
+            handle.begin(
+                TurnStart {
+                    turn_id: view.history.next_turn_id,
+                    prompt: "must not dispatch".into(),
+                    identity,
+                }
+                .into(),
+            ),
+        );
         assert!(
             matches!(result, Err(aw_agent_core::Error::Denied(_))),
             "{result:?}"

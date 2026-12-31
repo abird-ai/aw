@@ -12,12 +12,8 @@ impl Provider for Delegated {
             executor_id: "laptop".into(),
         })
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async { Err(Error::Denied("unscoped fixture never runs")) })
     }
 }
@@ -42,13 +38,9 @@ impl Provider for Local {
         }
         None
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Ok(CompletionMeta::default()) })
+
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        Box::pin(async { Ok(ModelReply::new(Finish::Incomplete, Default::default())) })
     }
 }
 fn person() -> PrincipalId {

@@ -12,6 +12,8 @@ use globset::{GlobBuilder, GlobMatcher};
 use regex::{Regex, RegexBuilder};
 use std::{
     collections::BinaryHeap,
+    fmt::Write as _,
+    ops::ControlFlow,
     time::{Duration, Instant},
 };
 
@@ -169,6 +171,8 @@ pub struct GrepLimits {
     pub scan_bytes: usize,
     pub scan_files: usize,
     pub text_file_bytes: usize,
+    /// `grep_with`: raw path (once per item) and logical line bytes.
+    /// `grep`: complete encoded result including labels and status.
     pub output_bytes: usize,
     pub duration: Duration,
 }
@@ -185,13 +189,12 @@ impl GrepLimits {
         }
     }
 
-    /// Context may be zero, but every search needs nonzero work and output budgets.
+    /// Work is independent of typed or encoded output capacity.
     pub fn has_work_budget(self) -> bool {
         self.candidates != 0
             && self.scan_bytes != 0
             && self.scan_files != 0
             && self.text_file_bytes != 0
-            && self.output_bytes != 0
             && !self.duration.is_zero()
     }
 }
@@ -255,10 +258,56 @@ pub enum GrepError<E> {
 pub struct GrepPage {
     pub content: String,
     pub truncated: bool,
+    pub next_offset: Option<usize>,
+    pub incomplete: Incomplete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrepLine<'a> {
+    /// One-based source line, not a page-relative row.
+    pub number: usize,
+    /// Logical text without the LF or CRLF terminator.
+    pub text: &'a str,
+    pub primary: bool,
+}
+
+/// Paths are projected into the requested namespace, without label escaping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrepItem<'a> {
+    File {
+        path: &'a str,
+    },
+    Count {
+        path: &'a str,
+        hits: usize,
+    },
+    /// One atomic hit/context group. A clipped out-of-page match inside
+    /// the group leaves a gap in `number`; never count it as a primary.
+    Lines {
+        path: &'a str,
+        lines: &'a [GrepLine<'a>],
+        /// Disjoint from a previous group on this page with context enabled.
+        gap_before: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrepSummary {
+    /// Visible walk entries (or the visible explicit file), before glob filtering.
+    pub entries_examined: usize,
+    /// Admitted content reads, including failures and continuation probes.
+    pub files_started: usize,
+    /// Successful content bytes, including non-text; not backend I/O accounting.
+    pub content_bytes: usize,
+    /// Accepted primary lines in content mode, otherwise matching files.
+    pub emitted: usize,
+    /// Absence of a continuation does not imply complete coverage.
+    pub next_offset: Option<usize>,
     pub incomplete: Incomplete,
 }
 
 struct CompiledQuery {
+    window: filesystem::OffsetWindow,
     regex: Regex,
     glob: Option<(GlobMatcher, bool)>,
 }
@@ -279,12 +328,9 @@ fn compile_query(options: &GrepOptions<'_>) -> Result<CompiledQuery, QueryError>
     {
         return Err(QueryError::InvalidContext);
     }
-    if !(1..=MAX_GREP_HITS).contains(&options.limit)
-        || options.offset.checked_add(options.limit).is_none()
-    {
-        return Err(QueryError::InvalidPage);
-    }
-    if !options.limits.has_work_budget() {
+    let window = filesystem::OffsetWindow::new(options.offset, options.limit, usize::MAX)
+        .ok_or(QueryError::InvalidPage)?;
+    if !options.limits.has_work_budget() || options.limits.output_bytes == 0 {
         return Err(QueryError::InvalidLimits);
     }
 
@@ -317,10 +363,28 @@ fn compile_query(options: &GrepOptions<'_>) -> Result<CompiledQuery, QueryError>
                 .map_err(|_| QueryError::InvalidGlob)
         })
         .transpose()?;
-    Ok(CompiledQuery { regex, glob })
+    Ok(CompiledQuery {
+        window,
+        regex,
+        glob,
+    })
+}
+
+impl GrepMode {
+    pub(crate) fn min_render_bytes(self) -> usize {
+        filesystem::status::QUERY_RESERVE
+            + match self {
+                Self::Content => "f:1:\n".len(),
+                Self::Count => "1  f\n".len(),
+                Self::Files => "f\n".len(),
+            }
+    }
 }
 
 pub fn validate_grep(options: &GrepOptions<'_>) -> Result<(), QueryError> {
+    if options.limits.output_bytes < options.mode.min_render_bytes() {
+        return Err(QueryError::InvalidLimits);
+    }
     compile_query(options).map(|_| ())
 }
 
@@ -351,28 +415,99 @@ fn hidden_path(path: &str) -> bool {
     path.split('/').any(|part| part.starts_with('.'))
 }
 
-struct ContextGroup {
-    text: String,
-    primaries: usize,
-}
-
-fn context_intervals(selected_hits: &[usize], before: usize, after: usize) -> Vec<(usize, usize)> {
-    let mut intervals = Vec::<(usize, usize)>::with_capacity(selected_hits.len());
-    let context_enabled = before != 0 || after != 0;
-    for &hit in selected_hits {
+/// One interval per independent group. Adjacent hits stay independently
+/// pageable when context is disabled.
+fn context_intervals(
+    selected_hits: &[usize],
+    before: usize,
+    after: usize,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut hits = selected_hits.iter().copied().peekable();
+    std::iter::from_fn(move || {
+        let hit = hits.next()?;
         let start = hit.saturating_sub(before);
-        let end = hit.saturating_add(after).saturating_add(1);
-        if let Some(last) = intervals.last_mut() {
-            let overlaps = start < last.1;
-            let touches_with_context = context_enabled && start == last.1;
-            if overlaps || touches_with_context {
-                last.1 = last.1.max(end);
-                continue;
+        let mut end = hit + after + 1;
+        if before != 0 || after != 0 {
+            while let Some(hit) = hits.next_if(|next| next.saturating_sub(before) <= end) {
+                end = hit + after + 1;
             }
         }
-        intervals.push((start, end));
+        Some((start, end))
+    })
+}
+
+struct Delivery<V> {
+    visit: V,
+    remaining: usize,
+    emitted: usize,
+}
+impl<E, V> Delivery<V>
+where
+    V: FnMut(GrepItem<'_>) -> Result<ControlFlow<()>, GrepError<E>>,
+{
+    fn accept(
+        &mut self,
+        item: GrepItem<'_>,
+        bytes: usize,
+        units: usize,
+    ) -> Result<bool, GrepError<E>> {
+        if bytes > self.remaining || (self.visit)(item)?.is_break() {
+            return Ok(false);
+        }
+        self.remaining -= bytes;
+        self.emitted += units;
+        Ok(true)
     }
-    intervals
+
+    fn groups(
+        &mut self,
+        path: &str,
+        text: &str,
+        regex: &Regex,
+        selected_hits: &[usize],
+        options: &GrepOptions<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool, GrepError<E>> {
+        let mut selected = selected_hits.iter().copied().peekable();
+        let mut source = text.lines().enumerate().peekable();
+        let mut group = Vec::new();
+        for (start, end) in context_intervals(selected_hits, options.before, options.after) {
+            if cancelled() {
+                return Err(GrepError::Cancelled);
+            }
+            while source.peek().is_some_and(|(row, _)| *row < start) {
+                source.next();
+            }
+            group.clear();
+            let mut bytes = path.len();
+            let mut primaries = 0;
+            while let Some((row, text)) = source.next_if(|(row, _)| *row < end) {
+                let primary = selected.next_if_eq(&row).is_some();
+                if !primary && regex.is_match(text) {
+                    continue;
+                }
+                bytes += text.len();
+                if bytes > self.remaining {
+                    return Ok(false);
+                }
+                primaries += usize::from(primary);
+                group.push(GrepLine {
+                    number: row + 1,
+                    text,
+                    primary,
+                });
+            }
+            let item = GrepItem::Lines {
+                path,
+                lines: &group,
+                gap_before: self.emitted != 0 && (options.before != 0 || options.after != 0),
+            };
+            if !self.accept(item, bytes, primaries)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 fn decimal_len(mut value: usize) -> usize {
@@ -384,98 +519,51 @@ fn decimal_len(mut value: usize) -> usize {
     digits
 }
 
-fn push_context_line(
-    out: &mut String,
-    label: &str,
-    row: usize,
-    source: &str,
-    primary: bool,
-    limit: usize,
-) -> bool {
-    let number = row.saturating_add(1);
-    let needed = label
-        .len()
-        .saturating_add(decimal_len(number))
-        .saturating_add(source.len())
-        .saturating_add(3);
-    if out.len().saturating_add(needed) > limit {
-        return false;
-    }
-    use std::fmt::Write as _;
-    let separator = if primary { ':' } else { '-' };
-    writeln!(out, "{label}{separator}{number}{separator}{source}")
-        .expect("String formatting is infallible");
-    true
-}
-
-/// Render bounded merged context groups with one sequential line iterator.
-/// Matching lines outside the selected logical page are clipped, creating a
-/// real gap instead of leaking a free primary as context.
-fn visit_context_groups(
-    path: &str,
-    text: &str,
-    regex: &Regex,
-    selected_hits: &[usize],
-    context: (usize, usize),
-    max_group_bytes: usize,
-    mut visit: impl FnMut(ContextGroup) -> bool,
-) -> Result<(), ()> {
-    if selected_hits.is_empty() {
-        return Ok(());
-    }
-    let (before, after) = context;
-    let mut selected = selected_hits.iter().copied().peekable();
-    let intervals = context_intervals(selected_hits, before, after);
-    let context_enabled = before != 0 || after != 0;
-    let label = content_path_label(path);
-    let mut lines = text.lines().enumerate().peekable();
-
-    for (start, end) in intervals {
-        while lines.peek().is_some_and(|(row, _)| *row < start) {
-            lines.next();
-        }
-        let mut group = ContextGroup {
-            text: String::new(),
-            primaries: 0,
-        };
-        let mut previous_visible = None;
-        let mut gap_pending = false;
-        while lines.peek().is_some_and(|(row, _)| *row < end) {
-            let (row, source) = lines.next().expect("peeked line");
-            let primary = selected.next_if_eq(&row).is_some();
-            if !primary && regex.is_match(source) {
-                gap_pending |= !group.text.is_empty();
-                previous_visible = None;
-                continue;
-            }
-            if context_enabled
-                && (gap_pending || previous_visible.is_some_and(|previous| row != previous + 1))
-                && !group.text.is_empty()
-            {
-                if group.text.len().saturating_add(3) > max_group_bytes {
-                    return Err(());
+fn render_item(out: &mut String, item: GrepItem<'_>, limit: usize) -> bool {
+    match item {
+        GrepItem::File { path } | GrepItem::Count { path, .. } => {
+            let label = filesystem::label(path);
+            let row_bytes = label.len() + 1;
+            if let GrepItem::Count { hits, .. } = item {
+                if decimal_len(hits) + 2 + row_bytes > limit - out.len() {
+                    return false;
                 }
-                group.text.push_str("--\n");
+                write!(out, "{hits}  ").expect("writing to String");
+            } else if row_bytes > limit - out.len() {
+                return false;
             }
-            gap_pending = false;
-            if !push_context_line(
-                &mut group.text,
-                &label,
-                row,
-                source,
-                primary,
-                max_group_bytes,
-            ) {
-                return Err(());
-            }
-            group.primaries += usize::from(primary);
-            previous_visible = Some(row);
+            out.push_str(&label);
+            out.push('\n');
         }
-        if !visit(group) {
-            return Ok(());
+        GrepItem::Lines {
+            path,
+            lines,
+            gap_before,
+        } => {
+            let label = filesystem::label(path);
+            let mut previous = None;
+            for &GrepLine {
+                number,
+                text,
+                primary,
+            } in lines
+            {
+                let gap = previous.map_or(gap_before, |n| number != n + 1);
+                let needed =
+                    label.len() + decimal_len(number) + text.len() + 3 + if gap { 3 } else { 0 };
+                if needed > limit - out.len() {
+                    return false;
+                }
+                if gap {
+                    out.push_str("--\n");
+                }
+                let sep = if primary { ':' } else { '-' };
+                writeln!(out, "{label}{sep}{number}{sep}{text}").expect("writing to String");
+                previous = Some(number);
+            }
         }
     }
-    Ok(())
+    true
 }
 
 fn progress_flags(progress: walk::Progress) -> Incomplete {
@@ -493,7 +581,53 @@ pub fn grep<B: MetadataBackend>(
     options: GrepOptions<'_>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<GrepPage, GrepError<B::Error>> {
+    let ceiling = options
+        .limits
+        .output_bytes
+        .min(filesystem::MAX_RENDER_BYTES);
+    if ceiling < options.mode.min_render_bytes() {
+        return Err(GrepError::Query(QueryError::InvalidLimits));
+    }
+    let mut out = String::new();
+    let budget = ceiling - filesystem::status::QUERY_RESERVE;
+    let summary = grep_with(backend, options, cancelled, |item| {
+        let start = out.len();
+        if render_item(&mut out, item, budget) {
+            Ok(ControlFlow::Continue(()))
+        } else {
+            out.truncate(start);
+            Ok(ControlFlow::Break(()))
+        }
+    })?;
+    filesystem::status::append_query(
+        &mut out,
+        summary.next_offset,
+        compact_reasons(summary.incomplete).as_deref(),
+        ceiling,
+    )
+    .map_err(GrepError::ResultLimit)?;
+    Ok(GrepPage {
+        content: out,
+        truncated: summary.next_offset.is_some() || summary.incomplete.any(),
+        next_offset: summary.next_offset,
+        incomplete: summary.incomplete,
+    })
+}
+
+/// Visit borrowed, atomic results. `Continue` accepts the entire item;
+/// `Break` stops before it (a limit error on the first item). Budget your
+/// encoding separately and discard all provisional visits on any scan error.
+pub fn grep_with<B: MetadataBackend>(
+    backend: &B,
+    options: GrepOptions<'_>,
+    cancelled: &dyn Fn() -> bool,
+    visit: impl FnMut(GrepItem<'_>) -> Result<ControlFlow<()>, GrepError<B::Error>>,
+) -> Result<GrepSummary, GrepError<B::Error>> {
     let query = compile_query(&options).map_err(GrepError::Query)?;
+    if cancelled() {
+        return Err(GrepError::Cancelled);
+    }
+    let mut entries_examined = 0;
     let backend_root = options.backend_path.unwrap_or(options.path);
     let mut candidates = BinaryHeap::<String>::new();
     let mut candidate_capped = false;
@@ -522,6 +656,7 @@ pub fn grep<B: MetadataBackend>(
                 } else {
                     false
                 };
+                entries_examined = usize::from(!ignored);
                 let name = options.path.rsplit('/').next().unwrap_or(options.path);
                 if !ignored
                     && query
@@ -542,6 +677,7 @@ pub fn grep<B: MetadataBackend>(
                 options.gitignore,
                 cancelled,
                 |entry| {
+                    entries_examined += 1;
                     if entry.kind == Kind::File
                         && query.glob.as_ref().is_none_or(|glob| {
                             matches_path(glob, &entry.path, &entry.name, backend_root)
@@ -571,11 +707,16 @@ pub fn grep<B: MetadataBackend>(
         options.limits.scan_files,
     );
     let mut skip = options.offset;
-    let mut emitted = 0usize;
+    let mut delivery = Delivery {
+        visit,
+        remaining: options
+            .limits
+            .output_bytes
+            .min(filesystem::MAX_RENDER_BYTES),
+        emitted: 0,
+    };
+    let mut selected = Vec::new();
     let mut more = false;
-    let mut out = String::new();
-    // Leave room for a continuation and all simultaneous incomplete reasons.
-    let data_budget = options.limits.output_bytes.saturating_sub(128);
 
     for file in candidates {
         if cancelled() {
@@ -631,6 +772,9 @@ pub fn grep<B: MetadataBackend>(
             flags.content_budget = true;
             break;
         }
+        if cancelled() {
+            return Err(GrepError::Cancelled);
+        }
         let Some(text) = crate::text::text_bytes(&bytes) else {
             // Binary/control/invalid-UTF8 files are outside grep's text domain,
             // not incomplete coverage.
@@ -650,7 +794,7 @@ pub fn grep<B: MetadataBackend>(
             continue;
         };
         // One additional primary proves the continuation, even across files.
-        if emitted == options.limit {
+        if delivery.emitted == options.limit {
             more = true;
             break;
         }
@@ -661,63 +805,36 @@ pub fn grep<B: MetadataBackend>(
                     skip -= 1;
                     continue;
                 }
-                let label = filesystem::safe_label(&display_file);
-                let row = if options.mode == GrepMode::Count {
-                    format!("{}  {label}\n", hits.count())
-                } else {
-                    format!("{label}\n")
-                };
-                if row.len() > data_budget.saturating_sub(out.len()) {
-                    if out.is_empty() {
-                        return Err(GrepError::ResultLimit(
-                            "first grep result exceeds result ceiling; narrow path",
-                        ));
+                let path = display_file.as_str();
+                let item = if options.mode == GrepMode::Count {
+                    GrepItem::Count {
+                        path,
+                        hits: hits.count(),
                     }
+                } else {
+                    GrepItem::File { path }
+                };
+                if !delivery.accept(item, path.len(), 1)? {
                     more = true;
                     break;
                 }
-                out.push_str(&row);
-                emitted += 1;
             }
             GrepMode::Content => {
                 skip -= hits.by_ref().take(skip).count();
-                let selected = hits
-                    .by_ref()
-                    .take(options.limit - emitted)
-                    .collect::<Vec<_>>();
+                selected.clear();
+                selected.extend(hits.by_ref().take(options.limit - delivery.emitted));
                 if selected.is_empty() {
                     continue;
                 }
-                let expected = emitted + selected.len();
-
-                let context_enabled = options.before != 0 || options.after != 0;
-                let render = visit_context_groups(
+                if !delivery.groups(
                     &display_file,
                     text,
                     &query.regex,
                     &selected,
-                    (options.before, options.after),
-                    data_budget,
-                    |group| {
-                        let separator = context_enabled && !out.is_empty();
-                        let needed = group.text.len() + if separator { 3 } else { 0 };
-                        if needed > data_budget.saturating_sub(out.len()) {
-                            return false;
-                        }
-                        if separator {
-                            out.push_str("--\n");
-                        }
-                        out.push_str(&group.text);
-                        emitted += group.primaries;
-                        true
-                    },
-                );
-                if render.is_err() && out.is_empty() {
-                    return Err(GrepError::ResultLimit(
-                        "grep hit/context exceeds result ceiling; use context=0, read, or narrow path",
-                    ));
-                }
-                if emitted < expected || hits.next().is_some() {
+                    &options,
+                    cancelled,
+                )? || hits.next().is_some()
+                {
                     more = true;
                     break;
                 }
@@ -725,19 +842,30 @@ pub fn grep<B: MetadataBackend>(
         }
     }
 
-    let next = more.then(|| options.offset + emitted);
-    let reasons = compact_reasons(flags);
-    if let Some(status) = filesystem::status::query(next, reasons.as_deref()) {
-        if out.len() + status.len() > options.limits.output_bytes {
-            return Err(GrepError::ResultLimit(
-                "grep status exceeds result ceiling; narrow query",
-            ));
-        }
-        out.push_str(&status);
+    if cancelled() {
+        return Err(GrepError::Cancelled);
     }
-    Ok(GrepPage {
-        content: out,
-        truncated: more || flags.any(),
+    let emitted = delivery.emitted;
+    let next_offset = if !more {
+        None
+    } else if emitted == 0 {
+        return Err(GrepError::ResultLimit(match options.mode {
+            GrepMode::Content => {
+                "grep hit/context exceeds result ceiling; use context=0, read, or narrow path"
+            }
+            _ => "first grep result exceeds result ceiling; narrow path",
+        }));
+    } else {
+        Some(query.window.next(emitted).ok_or(GrepError::ResultLimit(
+            "grep continuation exceeds offset limit",
+        ))?)
+    };
+    Ok(GrepSummary {
+        entries_examined,
+        files_started: options.limits.scan_files - work.remaining_files(),
+        content_bytes: options.limits.scan_bytes - work.remaining_bytes(),
+        emitted,
+        next_offset,
         incomplete: flags,
     })
 }
@@ -972,6 +1100,25 @@ mod tests {
     }
 
     #[test]
+    fn labelled_minimum_is_not_the_typed_byte_budget() {
+        let mut fs = FakeFs::default();
+        fs.files.insert("f".into(), b"hit\n".to_vec());
+        let mut query = options("hit");
+        query.path = "f";
+        query.mode = GrepMode::Files;
+        query.limits.output_bytes = filesystem::status::QUERY_RESERVE;
+        assert!(matches!(
+            grep(&fs, query, &|| panic!("must reject before scanning")),
+            Err(GrepError::Query(QueryError::InvalidLimits))
+        ));
+        query.limits.output_bytes = 1;
+        let summary = grep_with(&fs, query, &|| false, |_| Ok(ControlFlow::Continue(()))).unwrap();
+        assert_eq!((summary.entries_examined, summary.emitted), (1, 1));
+        query.limits.output_bytes = filesystem::status::QUERY_RESERVE + 2;
+        assert_eq!(grep(&fs, query, &|| false).unwrap().content, "f\n");
+    }
+
+    #[test]
     fn file_pages_resume_by_emitted_rows_not_hit_counts() {
         let mut fs = FakeFs::default();
         fs.dirs
@@ -1027,16 +1174,8 @@ mod tests {
         let first = page(0, 160);
         assert!(first.content.contains("f.txt:1:hit first"));
         assert!(first.truncated);
-        let marker = first
-            .content
-            .lines()
-            .find(|line| line.starts_with("more offset="))
-            .expect("continuation marker");
-        let offset = marker
-            .strip_prefix("more offset=")
-            .unwrap()
-            .parse::<usize>()
-            .unwrap();
+        let offset = first.next_offset.expect("continuation");
+        assert!(first.content.ends_with(&format!("more offset={offset}\n")));
         assert!((1..3).contains(&offset), "{offset}: {}", first.content);
 
         let resumed = page(offset, 4096);
@@ -1065,63 +1204,166 @@ mod tests {
     }
 
     #[test]
-    fn touching_context_intervals_remain_one_group_without_false_separator() {
-        let regex = Regex::new("hit").unwrap();
-        let mut groups = Vec::new();
-        visit_context_groups(
-            "f",
-            "hit\nctx\nhit\n",
-            &regex,
-            &[0, 2],
-            (0, 1),
-            4096,
-            |group| {
-                groups.push(group.text);
-                true
-            },
-        )
+    fn touching_groups_merge_and_clipped_hits_leave_a_real_gap() {
+        let mut fs = FakeFs::default();
+        fs.files.insert(
+            "f".into(),
+            b"hit\r\nctx\nhit\nhit next-page\ntail\n".to_vec(),
+        );
+        let mut query = options("hit");
+        query.path = "f";
+        query.after = 1;
+        query.limit = 2;
+        let mut groups = 0;
+        let summary = grep_with(&fs, query, &|| false, |item| {
+            let GrepItem::Lines {
+                lines, gap_before, ..
+            } = item
+            else {
+                panic!()
+            };
+            groups += 1;
+            assert!(!gap_before);
+            assert_eq!(lines.len(), 3);
+            assert_eq!(lines[0].text, "hit");
+            assert!(lines[0].primary && !lines[1].primary && lines[2].primary);
+            Ok(ControlFlow::Continue(()))
+        })
         .unwrap();
-        assert_eq!(groups, ["f:1:hit\nf-2-ctx\nf:3:hit\n"]);
+        assert_eq!(groups, 1);
+        assert_eq!((summary.emitted, summary.next_offset), (2, Some(2)));
+        query.after = 2;
+        let page = grep(&fs, query, &|| false).unwrap();
+        assert_eq!(
+            page.content,
+            "f:1:hit\nf-2-ctx\nf:3:hit\n--\nf-5-tail\nmore offset=2\n"
+        );
+        assert_eq!(page.next_offset, summary.next_offset);
     }
 
     #[test]
-    fn clipped_out_of_page_match_keeps_context_gap_explicit() {
-        let regex = Regex::new("hit").unwrap();
-        let mut groups = Vec::new();
-        visit_context_groups(
-            "f",
-            "hit selected\nhit next-page\ntail\n",
-            &regex,
-            &[0],
-            (0, 2),
-            4096,
-            |group| {
-                groups.push(group.text);
-                true
-            },
-        )
+    fn visitor_and_renderer_resume_before_the_whole_rejected_group() {
+        let mut fs = FakeFs::default();
+        fs.files
+            .insert("f:a".into(), b"hit\na\nspace\nhit\nb\n".to_vec());
+        let mut query = options("hit");
+        query.path = "f:a";
+        query.after = 1;
+        let first = "\"f:a\":1:hit\n\"f:a\"-2-a\n";
+        let full = grep(&fs, query, &|| false).unwrap();
+        assert_eq!(
+            full.content,
+            format!("{first}--\n\"f:a\":4:hit\n\"f:a\"-5-b\n")
+        );
+        let summary = grep_with(&fs, query, &|| false, |item| {
+            let GrepItem::Lines {
+                path,
+                lines,
+                gap_before,
+            } = item
+            else {
+                panic!()
+            };
+            assert_eq!(path, "f:a");
+            assert_eq!(lines.len(), 2);
+            assert_eq!(gap_before, lines[0].number == 4);
+            Ok(if gap_before {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })
         .unwrap();
-        assert_eq!(groups, ["f:1:hit selected\n--\nf-3-tail\n"]);
+        assert_eq!((summary.emitted, summary.next_offset), (1, Some(1)));
+        query.limits.output_bytes = filesystem::status::QUERY_RESERVE + full.content.len() - 1;
+        let page = grep(&fs, query, &|| false).unwrap();
+        assert_eq!(page.next_offset, summary.next_offset);
+        assert_eq!(page.content, format!("{first}more offset=1\n"));
+        query.offset = summary.next_offset.unwrap();
+        assert_eq!(
+            grep(&fs, query, &|| false).unwrap().content,
+            "\"f:a\":4:hit\n\"f:a\"-5-b\n"
+        );
+        query.limits.output_bytes = "f:a".len() + "hit".len();
+        assert!(matches!(
+            grep_with(&fs, query, &|| false, |_| panic!()),
+            Err(GrepError::ResultLimit(_))
+        ));
+        query.limits.output_bytes += 1;
+        assert!(matches!(
+            grep_with(&fs, query, &|| false, |_| Ok(ControlFlow::Break(()))),
+            Err(GrepError::ResultLimit(_))
+        ));
+        let exact = grep_with(&fs, query, &|| false, |_| Ok(ControlFlow::Continue(()))).unwrap();
+        assert_eq!((exact.emitted, exact.next_offset), (1, None));
     }
 
     #[test]
-    fn streaming_context_clips_unselected_matching_lines() {
-        let regex = Regex::new("hit").unwrap();
-        let mut groups = Vec::new();
-        visit_context_groups(
-            "f",
-            "hit\nhit\ntail\n",
-            &regex,
-            &[1],
-            (1, 1),
-            4096,
-            |group| {
-                groups.push(group.text);
-                true
-            },
-        )
+    fn typed_counts_include_non_text_and_keep_coverage_separate_from_paging() {
+        let mut fs = FakeFs::default();
+        fs.dirs.insert(
+            "".into(),
+            vec![
+                file("a", "a"),
+                file("b", "b"),
+                file("c", "c"),
+                dir("missing", "missing"),
+            ],
+        );
+        fs.files.insert("a".into(), vec![0xff]);
+        fs.files.insert("b".into(), b"hit\nhit\n".to_vec());
+        fs.files.insert("c".into(), b"hit\n".to_vec());
+        let mut query = options("hit");
+        query.mode = GrepMode::Count;
+        query.limit = 1;
+        let summary = grep_with(&fs, query, &|| false, |item| {
+            assert_eq!(item, GrepItem::Count { path: "b", hits: 2 });
+            Ok(ControlFlow::Continue(()))
+        })
         .unwrap();
-        assert_eq!(groups, ["f:2:hit\nf-3-tail\n"]);
+        assert_eq!(
+            (
+                summary.entries_examined,
+                summary.files_started,
+                summary.content_bytes
+            ),
+            (4, 3, 13)
+        );
+        assert_eq!((summary.emitted, summary.next_offset), (1, Some(1)));
+        assert!(summary.incomplete.traversal_error);
+        let page = grep(&fs, query, &|| false).unwrap();
+        assert_eq!(page.incomplete, summary.incomplete);
+        assert_eq!(page.content, "2  b\nmore offset=1 incomplete=walk\n");
+        query.mode = GrepMode::Files;
+        query.limits.scan_files = 2;
+        let partial = grep_with(&fs, query, &|| false, |item| {
+            assert_eq!(item, GrepItem::File { path: "b" });
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap();
+        assert!(partial.incomplete.content_budget && partial.next_offset.is_none());
+        assert_eq!(
+            grep(&fs, query, &|| false).unwrap().content,
+            "b\nincomplete budget,walk\n"
+        );
+    }
+
+    #[test]
+    fn cancellation_or_visitor_error_after_a_visit_aborts_the_scan() {
+        let mut fs = FakeFs::default();
+        fs.files.insert("f".into(), b"hit\nhit\n".to_vec());
+        let mut query = options("hit");
+        query.path = "f";
+        let cancel = std::cell::Cell::new(false);
+        let result = grep_with(&fs, query, &|| cancel.get(), |_| {
+            assert!(!cancel.replace(true));
+            Ok(ControlFlow::Continue(()))
+        });
+        assert!(matches!(result, Err(GrepError::Cancelled)));
+        assert!(matches!(
+            grep_with(&fs, query, &|| false, |_| Err(GrepError::Source("visitor"))),
+            Err(GrepError::Source("visitor"))
+        ));
     }
 
     #[test]

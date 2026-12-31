@@ -106,8 +106,12 @@ fn private_blocks(
             "Anthropic private continuation exceeds 512 KiB",
         ));
     }
-    let saved: Value = serde_json::from_str(raw)
-        .map_err(|_| Error::Protocol("invalid Anthropic private continuation"))?;
+    let saved = aw_agent_core::json::object(
+        raw.as_bytes(),
+        MAX_PRIVATE_CONTEXT,
+        aw_agent_core::json::MAX_DEPTH,
+    )
+    .map_err(|_| Error::Protocol("invalid Anthropic private continuation"))?;
     if saved["provider"] != "anthropic"
         || saved["model"] != model
         || saved["endpoint"] != profile.base_url
@@ -407,7 +411,7 @@ impl Decoder {
         data: &str,
         observation: Option<&mut crate::metering::Observation>,
     ) -> Result<Decoded> {
-        let value: Value = serde_json::from_str(data)
+        let value = super::decode::event_object(data)
             .map_err(|_| Error::Protocol("invalid Anthropic streaming JSON"))?;
         let kind = str_field(&value, "type")?;
         if self.ended {
@@ -634,10 +638,7 @@ impl Decoder {
             && !self.meta.complete()
             && self.meta.finish_reason != "tool_calls"
         {
-            return Ok(ModelReply {
-                meta: self.meta,
-                ..Default::default()
-            });
+            return ModelReply::from_parts(self.meta, Vec::new(), None);
         }
         let mut calls = Vec::new();
         let mut blocks = Vec::new();
@@ -657,8 +658,7 @@ impl Decoder {
                     let arguments = if arguments.is_empty() {
                         Value::Object(input.ok_or(Error::Protocol("Anthropic tool input missing"))?)
                     } else {
-                        let data: Value = serde_json::from_str(&arguments)
-                            .map_err(|_| Error::Protocol("incomplete Anthropic tool input JSON"))?;
+                        let data = super::decode::joined_arguments(&arguments)?;
                         let object = data
                             .as_object()
                             .ok_or(Error::Protocol("Anthropic tool input must be an object"))?;
@@ -730,11 +730,7 @@ impl Decoder {
             }
             Some(raw)
         };
-        Ok(ModelReply {
-            meta: self.meta,
-            tool_calls: calls,
-            provider_context,
-        })
+        ModelReply::from_parts(self.meta, calls, provider_context)
     }
 }
 
@@ -1022,7 +1018,7 @@ mod tests {
             );
             decoder.event(&delta).unwrap();
             decoder.event(&stop).unwrap();
-            let usage = decoder.finish().unwrap().meta.usage;
+            let usage = decoder.finish().unwrap().meta().usage;
             assert_eq!(
                 (usage.input_tokens, usage.output_tokens),
                 (expected, Some(7))
@@ -1047,10 +1043,10 @@ mod tests {
         events.extend(end("end_turn"));
         assert_eq!(pass(&mut decoder, &events).unwrap(), "Hi there");
         let result = decoder.finish().unwrap();
-        assert_eq!(result.meta.finish_reason, "stop");
-        assert_eq!(result.meta.usage.input_tokens, Some(12));
-        assert_eq!(result.meta.usage.output_tokens, Some(7));
-        assert!(result.tool_calls.is_empty());
+        assert_eq!(result.meta().finish_reason, "stop");
+        assert_eq!(result.meta().usage.input_tokens, Some(12));
+        assert_eq!(result.meta().usage.output_tokens, Some(7));
+        assert!(result.tool_calls().is_empty());
         assert!(result.provider_context.is_none());
     }
     #[test]
@@ -1084,12 +1080,12 @@ mod tests {
         ];
         assert!(pass(&mut decoder, &events).unwrap().is_empty());
         let mut result = decoder.finish().unwrap();
-        assert_eq!(result.meta.finish_reason, "tool_calls");
-        assert_eq!(result.tool_calls.len(), 1);
-        assert_eq!(result.tool_calls[0].id, "toolu_123");
-        assert_eq!(result.tool_calls[0].arguments, json!({"path":"a.txt"}));
+        assert_eq!(result.meta().finish_reason, "tool_calls");
+        assert_eq!(result.tool_calls().len(), 1);
+        assert_eq!(result.tool_calls()[0].id, "toolu_123");
+        assert_eq!(result.tool_calls()[0].arguments, json!({"path":"a.txt"}));
         let mut assistant = Message::text(1, Role::Assistant, "");
-        assistant.tool_calls = result.tool_calls.clone();
+        assistant.tool_calls = result.tool_calls().to_vec();
         assistant.provider_context = result.provider_context.clone();
         let mut answer = Message::text(2, Role::Tool, "the contents");
         answer.tool_call_id = Some("toolu_123".into());
@@ -1245,7 +1241,7 @@ mod tests {
         assert_eq!(text, "First next ");
         let result = stream.finish().unwrap();
         let mut assistant = Message::text(1, Role::Assistant, text);
-        assistant.tool_calls = result.tool_calls;
+        assistant.tool_calls = result.tool_calls().to_vec();
         assistant.provider_context = result.provider_context;
         let payload = body(&profile, &[assistant.clone()], "claude-test", &[tool()]).unwrap();
         let blocks = payload["messages"][0]["content"].as_array().unwrap();
@@ -1290,10 +1286,10 @@ mod tests {
         for (stop, reason) in [("max_tokens", "length"), ("refusal", "refusal")] {
             for (initial, delta) in [(Some(json!({})), partial), (None, "")] {
                 let reply = decode(initial, delta, stop).unwrap();
-                assert_eq!(reply.meta.finish_reason, reason);
-                assert_eq!(reply.meta.usage.input_tokens, Some(12));
-                assert_eq!(reply.meta.usage.output_tokens, Some(7));
-                assert!(reply.tool_calls.is_empty() && reply.provider_context.is_none());
+                assert_eq!(reply.meta().finish_reason, reason);
+                assert_eq!(reply.meta().usage.input_tokens, Some(12));
+                assert_eq!(reply.meta().usage.output_tokens, Some(7));
+                assert!(reply.tool_calls().is_empty() && reply.provider_context.is_none());
             }
         }
         assert!(matches!(
@@ -1306,6 +1302,7 @@ mod tests {
             Err(Error::Limit(_))
         ));
         assert!(decode(Some(json!({})), partial, "tool_use").is_err());
+        assert!(decode(None, r#"{"x":1,"\u0078":2}"#, "tool_use").is_err());
         let complete = r#"{"path":"a"}"#;
         assert!(decode(Some(json!({"path":"b"})), complete, "tool_use").is_err());
         for (initial, delta, expected) in [
@@ -1314,8 +1311,8 @@ mod tests {
             (Some(json!({"path":"a"})), complete, json!({"path":"a"})),
         ] {
             let reply = decode(initial, delta, "tool_use").unwrap();
-            assert_eq!(reply.tool_calls.len(), 1);
-            assert_eq!(reply.tool_calls[0].arguments, expected);
+            assert_eq!(reply.tool_calls().len(), 1);
+            assert_eq!(reply.tool_calls()[0].arguments, expected);
         }
     }
 

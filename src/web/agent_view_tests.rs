@@ -701,7 +701,7 @@ async fn reader_admission_busy_history_and_expired_transport_fail_closed() {
             turn_id: 1,
             prompt: "held".into(),
             identity,
-        })
+        }.into())
         .await
         .unwrap();
     assert_eq!(

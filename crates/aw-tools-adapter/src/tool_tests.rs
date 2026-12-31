@@ -873,12 +873,7 @@ async fn staging_stale_snapshot_and_cancel_leave_old_bytes() {
 fn job_runtime_config_rejects_spool_that_cannot_retain_one_maximum_graph() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -923,12 +918,7 @@ fn job_runtime_config_rejects_spool_that_cannot_retain_one_maximum_graph() {
 fn shell_only_selection_reserves_one_node_not_an_unexposed_max_graph() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -973,12 +963,7 @@ fn shell_only_selection_reserves_one_node_not_an_unexposed_max_graph() {
 fn empty_trusted_selection_includes_shell_in_graph_spool_preflight() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -1017,12 +1002,7 @@ fn empty_trusted_selection_includes_shell_in_graph_spool_preflight() {
 fn serial_host_policy_configures_job_runtime_without_revalidation_drift() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -1058,12 +1038,7 @@ fn serial_host_policy_configures_job_runtime_without_revalidation_drift() {
 fn direct_only_configuration_ignores_uninstantiated_job_capacity() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -1104,12 +1079,7 @@ fn direct_only_configuration_ignores_uninstantiated_job_capacity() {
 fn selected_tool_limits_ignore_dormant_capabilities_but_validate_when_enabled() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -1152,12 +1122,7 @@ fn selected_tool_limits_ignore_dormant_capabilities_but_validate_when_enabled() 
 fn selected_graph_native_limits_ignore_unregistered_node_capabilities() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -1188,12 +1153,7 @@ fn selected_graph_native_limits_ignore_unregistered_node_capabilities() {
 fn direct_only_result_budget_can_be_below_job_status_minimum() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -1298,12 +1258,7 @@ fn local_tool_concurrency_graph_width_is_narrowing_only() {
 fn local_tools_off_preserves_embedding_host_tool_policy_and_ignores_local_limits() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -1340,12 +1295,7 @@ fn local_tools_off_preserves_embedding_host_tool_policy_and_ignores_local_limits
 fn configured_parallel_ceiling_cannot_be_widened_after_build() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -1990,12 +1940,7 @@ async fn grep_total_scan_budget_is_reported_and_not_silent() {
 fn selected_job_surface_without_explicit_producer_fails_closed() {
     struct ProviderFixture;
     impl aw_agent_core::Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut aw_agent_core::DeltaSink<'_>,
-        ) -> aw_agent_core::CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(aw_agent_core::Error::Protocol("provider unused")) })
         }
     }
@@ -2038,12 +1983,7 @@ fn selected_job_surface_without_explicit_producer_fails_closed() {
 fn selecting_shell_implicitly_includes_only_required_job_controls() {
     struct ProviderFixture;
     impl aw_agent_core::Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut aw_agent_core::DeltaSink<'_>,
-        ) -> aw_agent_core::CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(aw_agent_core::Error::Protocol("provider unused")) })
         }
     }
@@ -2084,12 +2024,7 @@ fn selecting_shell_implicitly_includes_only_required_job_controls() {
 fn trusted_batch_schema_includes_only_prepared_bash_shellnode() {
     struct ProviderFixture;
     impl aw_agent_core::Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut aw_agent_core::DeltaSink<'_>,
-        ) -> aw_agent_core::CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(aw_agent_core::Error::Protocol("provider unused")) })
         }
     }
@@ -2172,16 +2107,32 @@ fn trusted_batch_schema_includes_only_prepared_bash_shellnode() {
         .is_ok());
 }
 
+#[tokio::test]
+async fn reviewed_write_refuses_direct_execution() {
+    let tree = Tree::new();
+    let write = approval::ReviewedTool::new(
+        approval::Reviewed::Write(Arc::new(native(tree.root(), FsTool::Write))),
+        &tree.0,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let args = json!({"path":"bypass.txt","content":"must not be written"});
+    write.validate(&args).unwrap();
+    let mut ctx = context();
+    ctx.effect = aw_agent_core::ToolEffect::Write;
+    assert!(matches!(
+        write.execute(ctx, &args).await,
+        Err(Error::Denied(_))
+    ));
+    assert!(!tree.path("bypass.txt").exists());
+}
+
 #[test]
 fn graph_excludes_read_only_mutations_and_direct_approval_writes() {
     struct ProviderFixture;
     impl aw_agent_core::Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut aw_agent_core::DeltaSink<'_>,
-        ) -> aw_agent_core::CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(aw_agent_core::Error::Protocol("provider unused")) })
         }
     }
@@ -2240,12 +2191,7 @@ fn graph_excludes_read_only_mutations_and_direct_approval_writes() {
 async fn event_tools_are_exact_host_grants_and_route_only_current_context() {
     struct ProviderFixture;
     impl aw_agent_core::Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut aw_agent_core::DeltaSink<'_>,
-        ) -> aw_agent_core::CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(aw_agent_core::Error::Protocol("provider unused")) })
         }
     }
@@ -2383,12 +2329,7 @@ async fn event_tools_are_exact_host_grants_and_route_only_current_context() {
 fn canonical_job_surface_uses_flat_jobs_without_start_or_restart() {
     struct ProviderFixture;
     impl aw_agent_core::Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut aw_agent_core::DeltaSink<'_>,
-        ) -> aw_agent_core::CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(aw_agent_core::Error::Protocol("provider unused")) })
         }
     }
@@ -3390,12 +3331,7 @@ async fn lifecycle_delete_preflights_all_roots_and_does_not_follow_links() {
 
 struct RegistrationProvider;
 impl Provider for RegistrationProvider {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async { Err(Error::Protocol("provider unused")) })
     }
 }
@@ -3773,12 +3709,7 @@ async fn sealed_grep_context_and_copy_recursive_default() {
 fn final_unix_local_catalog_schema_footprint_is_measured() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -3877,12 +3808,7 @@ fn dl150_schema_and_compact_rendering_budgets_are_measured() {
 fn volatile_workspace_configuration_omits_rm_and_selected_rm_fails_closed() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }
@@ -3919,12 +3845,7 @@ fn volatile_workspace_configuration_omits_rm_and_selected_rm_fails_closed() {
 fn durable_private_state_enables_rm_for_direct_and_graph_surfaces() {
     struct ProviderFixture;
     impl Provider for ProviderFixture {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }

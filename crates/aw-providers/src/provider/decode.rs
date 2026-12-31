@@ -1,6 +1,9 @@
 //! Bounded decoders. Tools are buffered until an explicit complete response;
 //! streamed argument fragments are never execution notifications.
-use super::continuation::MAX_REASONING;
+use super::{
+    codec::{DecodedResponse, ProposalFault},
+    continuation::MAX_REASONING,
+};
 use crate::{config::Dialect, Error, Result};
 pub use aw_agent_core::completion::{CompletionMeta, Usage};
 use aw_agent_core::{
@@ -13,6 +16,24 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+pub(super) fn event_object(data: &str) -> Result<Value> {
+    aw_agent_core::json::object(
+        data.as_bytes(),
+        super::framing::MAX_FRAME_BYTES,
+        aw_agent_core::json::MAX_DEPTH,
+    )
+}
+
+// Only after joining all fragments. ToolCall also bounds the compact encoding.
+pub(super) fn joined_arguments(data: &str) -> Result<Value> {
+    aw_agent_core::json::object(
+        data.as_bytes(),
+        MAX_TOOL_ARGUMENT_BYTES,
+        aw_agent_core::json::MAX_DEPTH,
+    )
+    .map_err(|_| Error::Protocol("incomplete/malformed tool arguments; no execution"))
+}
 
 /// Disjoint cumulative counters can arrive in separate events. Replace only
 /// reported components. The first (ordinary) count is required for a total.
@@ -97,9 +118,119 @@ struct Fragments {
     // Responses can confirm one slot while others are still streaming.
     arguments_done: bool,
 }
+
+// Additional evidence for a prepared token contract only. Never reconstruct
+// these facts from the final reply or apply them to ordinary HTTP.
+struct ChatEvidence {
+    model: String,
+    id: Option<String>,
+    offered: Vec<String>,
+    reported: bool,
+}
+
+impl ChatEvidence {
+    fn event(
+        &mut self,
+        root: &Value,
+        finished: bool,
+        observation: &mut crate::metering::Observation,
+    ) -> Result<()> {
+        let id = root["id"]
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 256
+                    && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+            })
+            .ok_or(Error::Protocol("missing or invalid Chat response ID"))?;
+        if self.id.get_or_insert_with(|| id.to_owned()).as_str() != id
+            || root["model"].as_str() != Some(self.model.as_str())
+            || observation.conflicting_route
+        {
+            return Err(Error::Protocol("conflicting Chat response identity"));
+        }
+        if root
+            .get("object")
+            .is_some_and(|v| v != "chat.completion.chunk")
+            || !root["tool_calls"].is_null()
+            || !root["refusal"].is_null()
+            || !root["finish_reason"].is_null()
+        {
+            return Err(Error::Protocol("invalid Chat chunk envelope"));
+        }
+        let choices = root["choices"]
+            .as_array()
+            .ok_or(Error::Protocol("missing choices"))?;
+        let terminal = match choices.as_slice() {
+            [] if finished && !root["usage"].is_null() => true,
+            [choice] if !finished && choice["index"].as_u64() == Some(0) => {
+                let delta = &choice["delta"];
+                if !delta.is_object()
+                    || !choice["message"].is_null()
+                    || !choice["tool_calls"].is_null()
+                    || !choice["refusal"].is_null()
+                    || !choice["error"].is_null()
+                    || !choice["usage"].is_null()
+                    || !delta["error"].is_null()
+                    || !delta["audio"].is_null()
+                    || !delta["images"].is_null()
+                    || delta["refusal"] == ""
+                    || !delta["usage"].is_null()
+                    || !delta["finish_reason"].is_null()
+                    || (!delta["role"].is_null() && delta["role"] != "assistant")
+                {
+                    return Err(Error::Protocol("invalid Chat choice"));
+                }
+                !choice["finish_reason"].is_null()
+            }
+            _ => return Err(Error::Protocol("ambiguous Chat choice or usage")),
+        };
+        if !root["usage"].is_null() {
+            if !terminal {
+                return Err(Error::Protocol("nonterminal Chat usage"));
+            }
+            observation.require_chat_usage(&root["usage"])?;
+            self.reported = true;
+        }
+        Ok(())
+    }
+
+    fn fragment(
+        calls: &BTreeMap<u64, Fragments>,
+        index: u64,
+        first_in_delta: bool,
+        call: &Value,
+    ) -> Result<()> {
+        let next = calls.len() as u64;
+        let function = &call["function"];
+        if index == next {
+            let id = call["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or(Error::Protocol("missing Chat call ID"))?;
+            if call["type"] != "function"
+                || function["name"].as_str().is_none_or(str::is_empty)
+                || calls.values().any(|prior| prior.id == id)
+            {
+                return Err(Error::Protocol("invalid or duplicate Chat function call"));
+            }
+        } else if index + 1 != next
+            || !first_in_delta
+            || !call["id"].is_null()
+            || !function["name"].is_null()
+            || !function["arguments"].is_string()
+        {
+            // Never concatenate two IDs, reopen a slot, or fill an earlier gap.
+            return Err(Error::Protocol("ambiguous Chat tool-call fragment"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct OpenAiDecoder {
     pub meta: CompletionMeta,
+    metered: Option<Box<ChatEvidence>>,
     allow_tools: bool,
     calls: BTreeMap<u64, Fragments>,
     ended: bool,
@@ -112,6 +243,28 @@ pub struct OpenAiDecoder {
     reasoning: String,
 }
 impl OpenAiDecoder {
+    pub(super) fn require_metering(&mut self, model: &str, tools: &[aw_agent_core::ToolSpec]) {
+        self.metered = Some(Box::new(ChatEvidence {
+            model: model.to_owned(),
+            id: None,
+            offered: tools.iter().map(|tool| tool.name.clone()).collect(),
+            reported: false,
+        }));
+    }
+
+    pub(super) fn check_sse_line(&self, line: &str) -> Result<()> {
+        // A named error event or an unframed record must not disappear as
+        // ignored SSE metadata in a metered proof. Allow keepalive comments.
+        if self.metered.is_some()
+            && !line.is_empty()
+            && !line.starts_with(':')
+            && !line.starts_with("data:")
+        {
+            return Err(Error::Protocol("unexpected metered Chat SSE field"));
+        }
+        Ok(())
+    }
+
     pub(super) fn for_chat(allow_tools: bool, format: Dialect) -> Self {
         Self {
             extended_finish: format == Dialect::Zai,
@@ -138,6 +291,20 @@ impl OpenAiDecoder {
             return Err(Error::Protocol("data after provider completion"));
         }
         if data.trim() == "[DONE]" {
+            if let Some(proof) = &self.metered {
+                if data != "[DONE]" || !proof.reported {
+                    return Err(Error::Protocol("missing terminal Chat evidence"));
+                }
+                match self.meta.finish_reason.as_str() {
+                    "tool_calls" if !self.refused && !self.calls.is_empty() => {}
+                    "stop" | "content_filter" if self.refused && self.calls.is_empty() => {
+                        self.meta.finish_reason = "refusal".into();
+                    }
+                    "stop" if self.saw_text && self.calls.is_empty() => {}
+                    "length" | "content_filter" if !self.refused && self.calls.is_empty() => {}
+                    _ => return Err(Error::Protocol("inconsistent Chat finish")),
+                }
+            }
             if self.structured_answer {
                 if self.refused || self.meta.finish_reason == "content_filter" {
                     self.meta.finish_reason = "refusal".into();
@@ -162,11 +329,10 @@ impl OpenAiDecoder {
                 done: true,
             });
         }
-        if data.is_empty() {
+        if data.is_empty() && self.metered.is_none() {
             return Ok(Decoded::default());
         }
-        let o: Value = serde_json::from_str(data)
-            .map_err(|_| Error::Protocol("invalid chat-completions JSON"))?;
+        let o = event_object(data).map_err(|_| Error::Protocol("invalid chat-completions JSON"))?;
         let choices = o.get("choices").and_then(Value::as_array);
         let choice = choices.and_then(|items| single_choice(items));
         let delta = choice.and_then(|c| c.get("delta"));
@@ -174,6 +340,11 @@ impl OpenAiDecoder {
             .and_then(|d| d.get("reasoning_content"))
             .filter(|v| !v.is_null());
         if let Some(obs) = observation {
+            if self.metered.as_ref().is_some_and(|proof| proof.reported) {
+                // Keep the first report. A second one is ambiguous even if identical.
+                obs.invalid_usage |= !o["usage"].is_null();
+                return Err(Error::Protocol("data after terminal Chat usage"));
+            }
             obs.openai(&o, data, false);
             // A rejected frame can still report inclusive output. Observe
             // the split evidence without accepting or retaining the delta.
@@ -181,6 +352,9 @@ impl OpenAiDecoder {
                 && reasoning
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty());
+            if let Some(proof) = &mut self.metered {
+                proof.event(&o, !self.meta.finish_reason.is_empty(), obs)?;
+            }
         }
         if o.get("error").is_some_and(|v| !v.is_null()) {
             return Err(Error::Protocol("provider error event (body withheld)"));
@@ -201,7 +375,7 @@ impl OpenAiDecoder {
         }
         let choice = choice.ok_or(Error::Protocol("multiple choices unsupported"))?;
         let d = delta.ok_or(Error::Protocol("missing delta"))?;
-        if self.structured_answer {
+        if self.structured_answer || self.metered.is_some() {
             if let Some(part) = d.get("refusal").filter(|v| !v.is_null()) {
                 self.refused |= !part
                     .as_str()
@@ -231,7 +405,7 @@ impl OpenAiDecoder {
             if !array.is_empty() && !self.allow_tools {
                 return Err(Error::Protocol("tools not enabled"));
             }
-            for call in array {
+            for (position, call) in array.iter().enumerate() {
                 let index = call
                     .get("index")
                     .and_then(Value::as_u64)
@@ -240,6 +414,9 @@ impl OpenAiDecoder {
                     return Err(Error::Limit("too many tool calls"));
                 }
                 check_function_kind(call)?;
+                if self.metered.is_some() {
+                    ChatEvidence::fragment(&self.calls, index, position == 0, call)?;
+                }
                 let f = self.calls.entry(index).or_default();
                 append(&mut f.id, call.get("id"), 128)?;
                 if let Some(fun) = call.get("function") {
@@ -271,6 +448,10 @@ impl OpenAiDecoder {
         Ok(Decoded { text, done: false })
     }
     pub fn finish(self) -> Result<ModelReply> {
+        self.finish_response()?.into_reply()
+    }
+
+    pub(super) fn finish_response(self) -> Result<DecodedResponse> {
         if !self.ended {
             return Err(Error::Protocol(
                 "stream ended without its completion marker",
@@ -281,32 +462,47 @@ impl OpenAiDecoder {
                 "Chat returned private reasoning without a visible answer",
             ));
         }
-        let mut calls = Vec::new();
+        let call_count = self.calls.len();
+        let mut calls = Vec::with_capacity(call_count);
         for (index, c) in self.calls {
             if index != calls.len() as u64 {
                 return Err(Error::Protocol("missing Chat tool-call fragment"));
             }
-            let arguments = serde_json::from_str(&c.arguments).map_err(|_| {
-                Error::Protocol("incomplete/malformed tool arguments; no execution")
-            })?;
-            let call = ToolCall {
+            let arguments = match joined_arguments(&c.arguments) {
+                Ok(arguments) => arguments,
+                Err(_) if self.metered.is_some() => {
+                    return Ok(DecodedResponse::Rejected {
+                        call_count,
+                        fault: ProposalFault::InvalidArguments,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+            calls.push(ToolCall {
                 id: c.id,
                 name: c.name,
                 arguments,
-            };
-            call.validate_envelope()?;
-            calls.push(call);
+            });
         }
         if self.meta.finish_reason == "tool_calls" && calls.is_empty() {
             return Err(Error::Protocol("tool finish without a call"));
         }
         let provider_context =
             (!calls.is_empty() && !self.reasoning.is_empty()).then_some(self.reasoning);
-        Ok(ModelReply {
-            meta: self.meta,
-            tool_calls: calls,
-            provider_context,
-        })
+        let reply = ModelReply::from_parts(self.meta, calls, provider_context)?;
+        if let Some(proof) = self.metered {
+            if reply
+                .tool_calls()
+                .iter()
+                .any(|c| !proof.offered.contains(&c.name))
+            {
+                return Ok(DecodedResponse::Rejected {
+                    call_count,
+                    fault: ProposalFault::UnofferedFunction,
+                });
+            }
+        }
+        Ok(DecodedResponse::Reply(reply))
     }
 }
 #[derive(Default)]
@@ -467,8 +663,8 @@ impl ResponsesDecoder {
         if data.trim().is_empty() {
             return Ok(Decoded::default());
         }
-        let event: Value = serde_json::from_str(data)
-            .map_err(|_| Error::Protocol("invalid Responses API event JSON"))?;
+        let event =
+            event_object(data).map_err(|_| Error::Protocol("invalid Responses API event JSON"))?;
         if let Some(response) = event.get("response") {
             if let Some(obs) = observation {
                 obs.openai(response, data, true);
@@ -657,9 +853,7 @@ impl ResponsesDecoder {
             if call.id.is_empty() || call.name.is_empty() {
                 return Err(Error::Protocol("incomplete Responses function call"));
             }
-            let arguments = serde_json::from_str(&call.arguments).map_err(|_| {
-                Error::Protocol("incomplete/malformed tool arguments; no execution")
-            })?;
+            let arguments = joined_arguments(&call.arguments)?;
             let call = ToolCall {
                 id: call.id,
                 name: call.name,
@@ -683,11 +877,7 @@ impl ResponsesDecoder {
             reasoning.push(']');
             Some(reasoning)
         };
-        Ok(ModelReply {
-            meta: self.meta,
-            tool_calls: calls,
-            provider_context,
-        })
+        ModelReply::from_parts(self.meta, calls, provider_context)
     }
 }
 
@@ -763,8 +953,7 @@ impl OllamaDecoder {
         if self.ended {
             return Err(Error::Protocol("data after Ollama completion"));
         }
-        let o: Value =
-            serde_json::from_str(line).map_err(|_| Error::Protocol("invalid Ollama JSON"))?;
+        let o = event_object(line).map_err(|_| Error::Protocol("invalid Ollama JSON"))?;
         if o.get("error").is_some_and(|v| !v.is_null()) {
             return Err(Error::Protocol("Ollama error (body withheld)"));
         }
@@ -877,12 +1066,9 @@ impl OllamaDecoder {
                 "Ollama returned private reasoning without a visible answer; ordinary aw turns request think=false",
             ));
         }
-        Ok(ModelReply {
-            meta: self.meta,
-            provider_context: (!self.calls.is_empty() && !self.thinking.is_empty())
-                .then_some(self.thinking),
-            tool_calls: self.calls,
-        })
+        let private =
+            (!self.calls.is_empty() && !self.thinking.is_empty()).then_some(self.thinking);
+        ModelReply::from_parts(self.meta, self.calls, private)
     }
 }
 
@@ -912,9 +1098,9 @@ mod tests {
             "generic cost has no established units"
         );
         let reply = decoder.finish().unwrap();
-        assert_eq!(reply.meta.usage.input_tokens, Some(7));
-        assert_eq!(reply.meta.usage.output_tokens, Some(2));
-        assert_eq!(reply.meta.finish_reason, "stop");
+        assert_eq!(reply.meta().usage.input_tokens, Some(7));
+        assert_eq!(reply.meta().usage.output_tokens, Some(2));
+        assert_eq!(reply.meta().finish_reason, "stop");
     }
 
     #[test]
@@ -944,10 +1130,10 @@ mod tests {
             decoder.event(r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"}"}"#).unwrap();
             assert!(decoder.event(terminal).unwrap().done);
             let reply = decoder.finish().unwrap();
-            assert!(reply.tool_calls.is_empty());
-            assert_eq!(reply.meta.finish_reason, reason);
-            assert_eq!(reply.meta.usage.input_tokens, Some(13));
-            assert_eq!(reply.meta.usage.output_tokens, Some(output));
+            assert!(reply.tool_calls().is_empty());
+            assert_eq!(reply.meta().finish_reason, reason);
+            assert_eq!(reply.meta().usage.input_tokens, Some(13));
+            assert_eq!(reply.meta().usage.output_tokens, Some(output));
         }
     }
 
@@ -964,7 +1150,7 @@ mod tests {
         decoder
             .event(r#"{"type":"response.completed","response":{"status":"completed"}}"#)
             .unwrap();
-        assert_eq!(decoder.finish().unwrap().meta.finish_reason, "refusal");
+        assert_eq!(decoder.finish().unwrap().meta().finish_reason, "refusal");
     }
 
     #[test]
@@ -1035,8 +1221,8 @@ mod tests {
             decode(&[&other, done], complete),
         ] {
             let reply = reply.unwrap();
-            assert_eq!(reply.tool_calls.len(), 1);
-            assert_eq!(reply.tool_calls[0].id, "c1");
+            assert_eq!(reply.tool_calls().len(), 1);
+            assert_eq!(reply.tool_calls()[0].id, "c1");
         }
         let bad_arguments =
             r#"{"type":"response.function_call_arguments.done","output_index":0,"arguments":{}}"#;
@@ -1052,7 +1238,7 @@ mod tests {
         let second_suffix =
             r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"}"}"#;
         let both = decode(&[second, done, second_suffix], complete).unwrap();
-        assert_eq!(both.tool_calls.len(), 2);
+        assert_eq!(both.tool_calls().len(), 2);
 
         let empty_args = args_done.replace("{}", "");
         assert!(matches!(
@@ -1133,7 +1319,7 @@ mod tests {
             .event(r#"{"type":"response.completed","response":{"usage":{}}}"#)
             .unwrap();
         let reply = decoder.finish().unwrap();
-        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls().len(), 1);
         let private = reply.provider_context.unwrap();
         assert!(private.contains("encrypted_content"));
         assert!(private.contains("opaque"));
@@ -1212,7 +1398,7 @@ mod tests {
         let done =
             r#"{"done":true,"prompt_eval_count":false,"eval_count":0,"message":{"content":"ok"}}"#;
         decoder.line_observed(done, Some(&mut obs)).unwrap();
-        assert_eq!(decoder.finish().unwrap().meta.usage, obs.usage.totals);
+        assert_eq!(decoder.finish().unwrap().meta().usage, obs.usage.totals);
         assert_eq!(obs.usage.totals.output_tokens, Some(0));
         assert!(obs.invalid_usage);
     }
@@ -1259,7 +1445,7 @@ mod tests {
             .unwrap();
             chat.event("[DONE]").unwrap();
             let finishes = [ollama.finish().unwrap(), chat.finish().unwrap()]
-                .map(|reply| reply.meta.finish_reason);
+                .map(|reply| reply.meta().finish_reason);
             assert_eq!(finishes, [expected, expected], "{reason}");
         }
     }
@@ -1282,8 +1468,28 @@ mod tool_tests {
         d.event(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.txt\"}"}}]},"finish_reason":"tool_calls"}]}).to_string()).unwrap();
         d.event("[DONE]").unwrap();
         let r = d.finish().unwrap();
-        assert_eq!(r.tool_calls[0].arguments, json!({"path":"a.txt"}));
+        assert_eq!(r.tool_calls()[0].arguments, json!({"path":"a.txt"}));
     }
+    #[test]
+    fn duplicate_keys_in_frames_and_joined_arguments_are_rejected() {
+        let mut native = OllamaDecoder::with_tools(true);
+        assert!(native
+            .line(r#"{"message":{"tool_calls":[{"function":{"name":"read","arguments":{"x":1,"\u0078":2}}}]},"done":true}"#)
+            .is_err());
+
+        let mut chat = OpenAiDecoder::with_tools(true);
+        let first = json!({"index":0,"id":"c","function":{
+            "name":"read","arguments":r#"{"path":0,"\u00"#
+        }});
+        let last = json!({"index":0,"function":{"arguments":r#"70ath":1}"#}});
+        for (call, finish) in [(first, None), (last, Some("tool_calls"))] {
+            let event = json!({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":finish}]});
+            chat.event(&event.to_string()).unwrap();
+        }
+        chat.event("[DONE]").unwrap();
+        assert!(chat.finish().is_err());
+    }
+
     #[test]
     fn incomplete_tool_json_is_never_executable() {
         let mut d = OpenAiDecoder::with_tools(true);
@@ -1297,7 +1503,7 @@ mod tool_tests {
             let mut decoder = OllamaDecoder::with_tools(true);
             let item = json!({"type":kind,"function":{"name":"read","arguments":{}}});
             decoder.line(&json!({"message":{"tool_calls":[item]},"done":true}).to_string())?;
-            Ok(decoder.finish()?.tool_calls.len())
+            Ok(decoder.finish()?.tool_calls().len())
         };
         assert_eq!(decode(Value::Null).unwrap(), 1);
         assert_eq!(decode(json!("function")).unwrap(), 1);
@@ -1369,7 +1575,7 @@ mod tool_tests {
         assert!(x.text.is_none());
         let r = d.finish().unwrap();
         assert_eq!(r.provider_context.as_deref(), Some("private-continuation"));
-        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.tool_calls().len(), 1);
         assert!(!serde_json::to_string(&r)
             .unwrap()
             .contains("private-continuation"));
@@ -1385,6 +1591,6 @@ mod tool_tests {
         .unwrap();
         d.event("[DONE]").unwrap();
         let r = d.finish().unwrap();
-        assert_eq!(r.meta.usage.input_tokens, Some(9));
+        assert_eq!(r.meta().usage.input_tokens, Some(9));
     }
 }

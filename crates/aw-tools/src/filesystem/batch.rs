@@ -2,6 +2,7 @@
 //! dependency graph; it neither registers a model tool nor executes effects.
 //! A host must supply its own original-journal subcall replay ledger before
 //! mutation-capable execution may be exposed.
+pub use super::status::Status;
 use super::{schema::Tool, status::Primary};
 use crate::operation::OperationId;
 use serde_json::Value;
@@ -180,12 +181,6 @@ pub enum Expr {
     Atom { step: usize, predicate: Predicate },
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Status {
-    pub primary: Primary,
-    pub more: bool,
-    pub incomplete: bool,
 }
 impl Status {
     fn matches(self, predicate: Predicate) -> bool {

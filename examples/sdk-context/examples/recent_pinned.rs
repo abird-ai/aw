@@ -3,8 +3,8 @@
 //! Run: `cargo run --locked --offline -j2 -p aw-context-example --example recent_pinned`.
 use aw_agent_core::{
     context_program::{PinnedContextDecision, RecentPinnedContext},
-    Agent, AgentOptions, CompletionFuture, CompletionMeta, ContextFuture, ContextInput,
-    ContextProgram, DeltaSink, Message, Outcome, Provider, Result, Role, TurnJournal,
+    Agent, AgentOptions, ContextFuture, ContextInput, ContextProgram, ModelCall, ModelFuture,
+    ModelOutput, ModelReply, Outcome, Provider, Result, Role, TurnJournal,
 };
 use aw_store::{
     ApplyContext, ApplyMode, PlanKind, PrepareContext, Selection, SessionBinding, SessionStore,
@@ -18,22 +18,15 @@ use std::{
 #[derive(Default)]
 struct Fixture(Mutex<Vec<(Role, String)>>);
 impl Provider for Fixture {
-    fn stream<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
         Box::pin(async move {
             *self.0.lock().unwrap() = messages
                 .iter()
                 .map(|m| (m.role, m.content.clone()))
                 .collect();
-            sink("Fixture answer")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                usage: Default::default(),
-            })
+            out.text("Fixture answer")?;
+            Ok(ModelReply::answer(Default::default()))
         })
     }
 }
@@ -167,7 +160,10 @@ async fn compare() -> Result<()> {
         let (view, journal) = store.activate(&actor, &session.id, &target.id)?;
         // Use the owner's order, not insertion order or lexicographic artifact IDs.
         let capture = journal
-            .prepare_context_for_segment(&agent.default_identity()?, None)
+            .prepare_context(aw_agent_core::ContextRead::Segment(
+                &agent.default_identity()?,
+                None,
+            ))
             .await?;
         assert_eq!(capture.blocks.len(), 7);
         let newest = |artifact: &str| {

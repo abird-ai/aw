@@ -648,12 +648,11 @@ mod phase48_tests {
 
     struct NoopProvider;
     impl aw_agent_core::Provider for NoopProvider {
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            _messages: &'a [aw_agent_core::Message],
-            _model: &'a str,
-            _sink: &'a mut aw_agent_core::DeltaSink<'_>,
-        ) -> aw_agent_core::CompletionFuture<'a> {
+            _: aw_agent_core::ModelCall<'a>,
+            _: &'a mut aw_agent_core::ModelOutput<'_>,
+        ) -> aw_agent_core::ModelFuture<'a> {
             Box::pin(async { Err(Error::Protocol("provider unused")) })
         }
     }

@@ -36,10 +36,7 @@ pub(crate) fn finish_control_output(
     canonical_ref: Option<&str>,
     output: ToolOutput,
 ) -> ToolOutput {
-    let receipt = ControlReplayReceipt {
-        canonical_ref: canonical_ref.map(str::to_owned),
-        output: output.clone(),
-    };
+    let receipt = ControlReplayReceipt::new(canonical_ref.map(str::to_owned), output.clone());
     if runtime.finish_control_replay(key, receipt).is_err() {
         runtime.mark_control_replay_unknown(key);
         ToolOutput::error("unknown control receipt; inspect before retry")

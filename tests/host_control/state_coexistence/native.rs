@@ -1,10 +1,10 @@
 use aw_agent_core::{
-    provider::{CompletionFuture, DeltaSink, Provider},
     publication, AccountDescriptor, Agent, AgentOptions, ComponentVersion, ContextFuture,
     ContextInput, ContextProgram, ContextProjection, Error, ExtensionRegistry, Hook, HookContext,
-    HookEvent, HookFlow, HookFuture, HookStage, LoopStrategy, Message, ModelFuture, ModelReply,
-    NativeStateWriter, NativeToolWrite, PrincipalId, Result, Role, StateContract, StateScope, Tool,
-    ToolCall, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec, Usage,
+    HookEvent, HookFlow, HookFuture, HookStage, LoopStrategy, ModelCall, ModelFuture, ModelIntent,
+    ModelOutput, ModelReply, NativeStateWriter, NativeToolCall, PrincipalId, Provider,
+    RequestSupport, Result, Role, StateContract, StateScope, Tool, ToolCall, ToolContext,
+    ToolEffect, ToolFuture, ToolOutput, ToolSpec, Usage,
 };
 use aw_agent_kernel::hook_contract::Continuation;
 use aw_control::{ComponentBinding, ComponentRef, ComponentRole, HarnessDefinition, HarnessLimits};
@@ -38,52 +38,38 @@ pub(super) enum Behavior<'a> {
 
 pub(super) struct CounterProvider;
 impl Provider for CounterProvider {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
 
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("expected Tool-capable invocation")) })
-    }
-
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        specs: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let specs = call.request().tools();
         Box::pin(async move {
             let last = messages
                 .last()
                 .ok_or(Error::Protocol("empty counter prompt"))?;
-            let mut reply = ModelReply::default();
-            reply.meta.usage = Usage {
+            let usage = Usage {
                 input_tokens: Some(7),
                 output_tokens: Some(3),
             };
-            reply.meta.finish_reason = match last.role {
+            match last.role {
                 Role::User if matches!(specs, [tool] if tool.name == INCREMENT) => {
-                    reply.tool_calls.push(ToolCall {
-                        id: format!("increment-{}", last.id),
-                        name: INCREMENT.into(),
-                        arguments: json!({}),
-                    });
-                    "tool_calls"
+                    ModelReply::calls(
+                        vec![ToolCall {
+                            id: format!("increment-{}", last.id),
+                            name: INCREMENT.into(),
+                            arguments: json!({}),
+                        }],
+                        usage,
+                    )
                 }
                 Role::Tool if last.name.as_deref() == Some(INCREMENT) => {
-                    sink(&last.content)?;
-                    "stop"
+                    out.text(&last.content)?;
+                    Ok(ModelReply::answer(usage))
                 }
-                _ => return Err(Error::Protocol("expected increment prompt or result")),
+                _ => Err(Error::Protocol("expected increment prompt or result")),
             }
-            .into();
-            Ok(reply)
         })
     }
 }
@@ -114,7 +100,7 @@ impl Tool for Increment {
         Box::pin(async { Err(Error::Denied("requires journaled Write")) })
     }
 
-    fn execute_write<'a>(&'a self, mut call: NativeToolWrite<'a>, _: &'a Value) -> ToolFuture<'a> {
+    fn execute_write<'a>(&'a self, mut call: NativeToolCall<'a>, _: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
             let writer = self
                 .writer

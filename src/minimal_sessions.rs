@@ -297,7 +297,7 @@ mod tests {
                 turn_id: 1,
                 prompt: "touch the file".into(),
                 identity: agent.default_identity().unwrap(),
-            }))
+            }.into()))
             .unwrap();
         // Mirror the actual Agent: first persist the original provider
         // Assistant proposal, then the irreversible Write intent.

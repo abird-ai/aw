@@ -1,10 +1,7 @@
 //! R9 actual hosted parallel-read wave tests. Never infer concurrency from
 //! source inspection: barriers prove simultaneous dispatch, bounded count,
 //! deterministic journal/continuation order and absence of detached effects.
-use aw_agent_core::{
-    journal::{JournalEntry, JournalFuture, TurnJournal, TurnStart},
-    *,
-};
+use aw_agent_core::*;
 use aw_agent_kernel::turn::Event;
 use serde_json::{json, Value};
 use std::{
@@ -212,24 +209,13 @@ struct Script {
     proof: Arc<Proof>,
 }
 impl Provider for Script {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("unexpected text-only provider")) })
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        specs: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let specs = call.request().tools();
         Box::pin(async move {
             self.proof.provider_calls.fetch_add(1, Ordering::SeqCst);
             self.requests.lock().unwrap().push(messages.to_vec());
@@ -252,22 +238,11 @@ impl Provider for Script {
                 {
                     return Err(Error::BeforeDispatch("post-Tool request not sent"));
                 }
-                sink("complete")?;
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "stop".into(),
-                        usage: Usage::default(),
-                    },
-                    ..Default::default()
-                })
+                out.text("complete")?;
+                Ok(ModelReply::answer(Usage::default()))
             } else {
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "tool_calls".into(),
-                        usage: Usage::default(),
-                    },
-                    tool_calls: self
-                        .names
+                ModelReply::calls(
+                    self.names
                         .iter()
                         .filter(|(name, _)| {
                             proposed.as_ref().is_none_or(|names| names.contains(name))
@@ -285,8 +260,8 @@ impl Provider for Script {
                             },
                         })
                         .collect(),
-                    ..Default::default()
-                })
+                    Usage::default(),
+                )
             }
         })
     }
@@ -300,13 +275,14 @@ struct Journal {
     harness: Option<Arc<Mutex<HarnessExecutionPin>>>,
 }
 impl TurnJournal for Journal {
-    fn validate_harness<'a>(
-        &'a self,
-        _: &'a InvocationIdentity,
-        _: &'a str,
-        harness: Option<&'a HarnessExecutionPin>,
-    ) -> JournalFuture<'a, ()> {
+    fn validate_context<'a>(&'a self, check: ContextCheck<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async move {
+            let harness = match check {
+                ContextCheck::Proposed { harness, .. } | ContextCheck::Admitted { harness, .. } => {
+                    harness
+                }
+                _ => return Ok(()),
+            };
             if harness.is_some() && self.proof.harness_revoked.load(Ordering::SeqCst) {
                 return Err(Error::Denied("fixture harness access revoked"));
             }
@@ -319,51 +295,53 @@ impl TurnJournal for Journal {
             Ok(())
         })
     }
-    fn begin_with_harness<'a>(
-        &'a self,
-        start: TurnStart,
-        harness: HarnessExecutionPin,
-    ) -> JournalFuture<'a, ()> {
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
         Box::pin(async move {
-            self.validate_harness(&start.identity, &start.prompt, Some(&harness))
-                .await?;
-            self.proof
-                .emit(format!("harness:{}", harness.binding_revision));
-            self.begin(start).await
+            let harness = input.harness();
+            self.validate_context(ContextCheck::Proposed {
+                identity: &input.start().identity,
+                prompt: &input.start().prompt,
+                harness,
+            })
+            .await?;
+            if let Some(harness) = harness {
+                self.proof
+                    .emit(format!("harness:{}", harness.binding_revision));
+            }
+            let (_, source) = input.with_harness(None).into_plain()?;
+            self.proof.emit("turn.begin");
+            Ok(source.into())
         })
     }
-    fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
+    fn start_invocation(
+        &self,
+        turn: u64,
+        start: InvocationStart,
+    ) -> JournalFuture<'_, JournalAppend> {
         Box::pin(async move {
-            self.proof.emit("turn.begin");
-            Ok(())
+            self.proof.invocation_evidence.lock().unwrap().push((
+                turn,
+                true,
+                start.ordinal(),
+                start
+                    .tool_declarations()
+                    .expect("actual original declaration"),
+            ));
+            self.proof.emit("model.start");
+            Ok(JournalAppend::Committed)
         })
     }
     fn append<'a>(&'a self, turn: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
         Box::pin(async move {
-            match &entry {
-                JournalEntry::InvocationStarted {
-                    ordinal,
-                    tool_declarations,
-                    ..
-                } => {
-                    self.proof.invocation_evidence.lock().unwrap().push((
-                        turn,
-                        true,
-                        *ordinal,
-                        tool_declarations.expect("actual original declaration"),
-                    ));
-                }
-                JournalEntry::InvocationFinished { record } => {
-                    self.proof.invocation_evidence.lock().unwrap().push((
-                        turn,
-                        false,
-                        record.ordinal,
-                        record
-                            .tool_declarations
-                            .expect("original declaration settlement"),
-                    ));
-                }
-                _ => {}
+            if let JournalEntry::InvocationFinished { record } = &entry {
+                self.proof.invocation_evidence.lock().unwrap().push((
+                    turn,
+                    false,
+                    record.ordinal,
+                    record
+                        .tool_declarations
+                        .expect("original declaration settlement"),
+                ));
             }
             let name = match entry {
                 JournalEntry::ToolStarted { record, source } => {
@@ -389,7 +367,7 @@ impl TurnJournal for Journal {
                     return Ok(());
                 }
                 JournalEntry::Assistant { .. } => "assistant",
-                JournalEntry::InvocationStarted { .. } => "model.start",
+                JournalEntry::InvocationStarted { .. } => unreachable!("typed start required"),
                 JournalEntry::InvocationFinished { .. } => "model.finish",
                 JournalEntry::ToolDenied { .. } => "tool.denied",
                 JournalEntry::ToolRevised { .. } => "tool.revised",
@@ -402,7 +380,7 @@ impl TurnJournal for Journal {
             Ok(())
         })
     }
-    fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+    fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async move {
             self.proof.emit("turn.finish");
             Ok(())

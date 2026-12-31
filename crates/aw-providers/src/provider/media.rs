@@ -1,7 +1,7 @@
 //! Native user-message parts. Media stays on its original projected message.
 use super::UserParts;
 use crate::config::{Adapter, Dialect, PromptFormat, Protocol};
-use aw_agent_core::{Error, Message, PromptPart, Result, TurnOptions};
+use aw_agent_core::{Error, InputDescriptor, Message, PromptPart, Result, TurnOptions};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 
@@ -18,7 +18,7 @@ enum Encoding {
 }
 
 impl Encoding {
-    fn select(adapter: Adapter, mime: &str, bytes: &[u8]) -> Result<Self> {
+    fn select(adapter: Adapter, mime: &str, bytes: usize) -> Result<Self> {
         let image = matches!(
             mime,
             "image/png" | "image/jpeg" | "image/webp" | "image/gif"
@@ -31,7 +31,7 @@ impl Encoding {
             (Protocol::Ollama, "image/png" | "image/jpeg") => Ok(Self::OllamaImage),
             (Protocol::Messages, _) if image => {
                 // Direct Messages API limit is measured after base64 encoding.
-                if bytes.len().div_ceil(3) * 4 > 10 * 1024 * 1024 {
+                if bytes.div_ceil(3) > 10 * 1024 * 1024 / 4 {
                     return Err(Error::Limit(
                         "Anthropic image exceeds 10 MiB of base64 data",
                     ));
@@ -124,26 +124,26 @@ impl Encoding {
     }
 }
 
-pub(super) fn validate(adapter: Adapter, options: &TurnOptions) -> Result<()> {
+pub(super) fn validate(
+    adapter: Adapter,
+    inputs: impl Iterator<Item = InputDescriptor>,
+) -> Result<()> {
     if adapter.prompt == PromptFormat::TextOnly {
         return Err(Error::Unavailable(
             "selected provider adapter requires a plain text prompt",
         ));
     }
-    if let Some(image) = &options.image {
-        Encoding::select(adapter, "image/png", image.bytes())?;
-    }
-    for (index, part) in options.parts.iter().enumerate() {
+    for (index, part) in inputs.enumerate() {
         match part {
-            PromptPart::Media(media) => {
-                Encoding::select(adapter, media.mime_type(), media.bytes())?;
+            InputDescriptor::Media { mime, bytes } => {
+                Encoding::select(adapter, mime, bytes)?;
             }
-            PromptPart::Text(_) if adapter.protocol == Protocol::Ollama && index != 0 => {
+            InputDescriptor::Text if adapter.protocol == Protocol::Ollama && index != 0 => {
                 return Err(Error::Unavailable(
                     "native Ollama accepts at most one text part before the images",
                 ));
             }
-            PromptPart::Text(_) => {}
+            InputDescriptor::Text => {}
         }
     }
     Ok(())
@@ -165,7 +165,7 @@ pub(super) fn user_parts(
         Protocol::Chat | Protocol::Messages => blocks.push(json!({"type":"text","text":text})),
     };
     let encode = |mime: &str, bytes: &[u8]| -> Result<Value> {
-        Ok(Encoding::select(adapter, mime, bytes)?.encode(mime, bytes))
+        Ok(Encoding::select(adapter, mime, bytes.len())?.encode(mime, bytes))
     };
     if let Some(image) = &options.image {
         add_text(&mut blocks, &message.content);
@@ -220,7 +220,7 @@ mod tests {
             ("audio/mp4", "m4a"),
             ("audio/webm", "webm"),
         ] {
-            let select = |name: &str| Encoding::select(profiles[name].adapter(), mime, &[]);
+            let select = |name: &str| Encoding::select(profiles[name].adapter(), mime, 0);
             let part = select("openrouter").unwrap().encode(mime, b"sample");
             assert_eq!(part["input_audio"]["format"], format);
             for name in ["openrouter-responses", "openai"] {
@@ -300,18 +300,19 @@ mod tests {
             )
         };
         let mut messages = vec![Message::text(1024, Role::User, "[attachment image/png]")];
-        let mut reply = ModelReply {
-            tool_calls: vec![ToolCall {
+        let mut reply = ModelReply::calls(
+            vec![ToolCall {
                 id: "a".into(),
                 name: "read".into(),
                 arguments: json!({}),
             }],
-            provider_context: Some("private fixture".into()),
-            ..Default::default()
-        };
+            Default::default(),
+        )
+        .unwrap();
+        reply.provider_context = Some("private fixture".into());
         scope(PNG, &messages)?.bind(&mut reply)?;
         let mut assistant = Message::text(1025, Role::Assistant, "");
-        assistant.tool_calls = reply.tool_calls;
+        assistant.tool_calls = reply.tool_calls().to_vec();
         assistant.provider_context = reply.provider_context;
         messages.push(assistant);
         let replay = |png| Continuation::replay(Some(&scope(png, &messages)?), 1, &messages[1]);

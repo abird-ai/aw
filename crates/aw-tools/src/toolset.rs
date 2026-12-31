@@ -572,6 +572,9 @@ impl ToolsetBuilder {
         if !grep.limits.has_work_budget() {
             return Err(ToolsetError::Invalid("invalid grep work limits"));
         }
+        if grep.limits.output_bytes < crate::search::GrepMode::Content.min_render_bytes() {
+            return Err(ToolsetError::Invalid("invalid grep result ceiling"));
+        }
         let mut texts = BTreeMap::new();
         for (op, mut text) in self.texts {
             let template = text.uses_limits().then(|| Box::new(text.clone()));

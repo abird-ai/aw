@@ -8,7 +8,8 @@ use crate::{
         PreflightDecision, PreparedProviderInfo, ProviderHook, SelectedProviderHook,
     },
     CompletionMeta, Error, HarnessExecutionScope, Hook, HookContext, InvocationContext,
-    InvocationIdentity, JournalFuture, Message, Outcome, ProviderSelection, Result, Role,
+    InvocationIdentity, JournalFuture, Message, ModelCall, Outcome, ProviderSelection, Result,
+    Role, TurnOptions,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -400,7 +401,8 @@ impl SummaryExecutor {
     ) -> Result<SummaryResult> {
         let messages = input.messages()?;
         let mut selection_reader = selected.reader()?;
-        let mut sink_reader = selected.reader()?;
+        let options = TurnOptions::default();
+        selected.validate_turn_options(&options)?;
         selection_reader.revalidate()?;
         let context = HookContext::new(0, selected.identity());
         let timer = tokio::time::sleep(Duration::from_secs(input.timeout_seconds));
@@ -478,115 +480,69 @@ impl SummaryExecutor {
                     .await?
             }
         };
-        let mut text = String::new();
-        let mut sink_fault = None;
-        let result = {
-            let mut sink = |fragment: &str| -> Result<()> {
-                if sink_fault.is_some() {
-                    return Err(Error::Protocol("summary stream already rejected"));
+        let mut meta = None;
+        let answer = async {
+            delivery.revalidate().await?;
+            match &invocation.purpose {
+                InvocationPurpose::Summary {
+                    input_sha256,
+                    sources,
+                    ..
+                } if input_sha256 == &summary_message_digest(&messages)?
+                    && sources == &input.sources
+                    && &invocation.identity == selected.identity()
+                    && invocation.ordinal > 0 => {}
+                _ => {
+                    return Err(Error::Protocol(
+                        "journal supplied a mismatched summary invocation",
+                    ))
                 }
-                let accepted = sink_reader.revalidate().and_then(|()| {
-                    if text.len().saturating_add(fragment.len()) > input.max_output_bytes {
-                        return Err(Error::Limit(
-                            "summary output exceeded its complete-candidate budget",
-                        ));
-                    }
-                    Ok(())
-                });
-                if let Err(error) = accepted {
-                    sink_fault = Some(error);
-                    return Err(Error::Protocol("summary stream callback rejected"));
-                }
-                text.push_str(fragment);
-                Ok(())
-            };
-            async {
+            }
+            if let Some(hook) = provider_hook {
+                let request = PreparedProviderInfo {
+                    model: &selected.identity().model,
+                };
+                PreflightDecision::check(
+                    || hook.before_request(request),
+                    "native ProviderHook vetoed request",
+                    "native ProviderHook failed",
+                )?;
                 delivery.revalidate().await?;
-                match &invocation.purpose {
-                    InvocationPurpose::Summary {
-                        input_sha256,
-                        sources,
-                        ..
-                    } if input_sha256 == &summary_message_digest(&messages)?
-                        && sources == &input.sources
-                        && &invocation.identity == selected.identity()
-                        && invocation.ordinal > 0 => {}
-                    _ => {
-                        return Err(Error::Protocol(
-                            "journal supplied a mismatched summary invocation",
-                        ))
-                    }
-                }
-                if let Some(hook) = provider_hook {
-                    let request = PreparedProviderInfo {
-                        model: &selected.identity().model,
-                    };
-                    PreflightDecision::check(
-                        || hook.before_request(request),
-                        "native ProviderHook vetoed request",
-                        "native ProviderHook failed",
-                    )?;
-                    delivery.revalidate().await?;
-                }
-                delivery
-                    .window
-                    .run(async {
-                        selected
-                            .provider()
-                            .invoke(
-                                &invocation,
-                                &messages,
-                                &selected.identity().model,
-                                &[],
-                                &mut sink,
-                            )
-                            .await
-                    })
-                    .await
             }
+            crate::auxiliary::invoke_text(
+                &mut delivery,
+                selected.provider(),
+                ModelCall::bound(&invocation, &messages, &[], &options),
+                input.max_output_bytes,
+                "summary output exceeded its complete-candidate budget",
+                &mut meta,
+            )
             .await
-        };
-        // Preserve provider-reported metadata if it returned a reply despite a
-        // rejected sink. Such output is never a completed summary artifact.
-        let rejected_meta = result.as_ref().ok().map(|reply| reply.meta.clone());
-        let mut result = if let Some(error) = sink_fault {
-            SummaryResult {
-                outcome: Outcome::Failed,
+        }
+        .await;
+        let mut result = match answer {
+            Ok(Some(text)) if !text.trim().is_empty() => SummaryResult {
+                outcome: Outcome::Completed,
+                text,
+                meta,
+                error: None,
+            },
+            Ok(_) => SummaryResult {
+                outcome: Outcome::Incomplete,
                 text: String::new(),
-                meta: rejected_meta,
+                meta,
+                error: Some("summary did not finish as a nonempty tool-free answer".into()),
+            },
+            Err(error) => SummaryResult {
+                outcome: if matches!(error, Error::Cancelled) {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Failed
+                },
+                text: String::new(),
+                meta,
                 error: Some(error.to_string()),
-            }
-        } else {
-            match result {
-                Ok(reply)
-                    if reply.meta.complete()
-                        && reply.tool_calls.is_empty()
-                        && !text.trim().is_empty() =>
-                {
-                    SummaryResult {
-                        outcome: Outcome::Completed,
-                        text,
-                        meta: Some(reply.meta),
-                        error: None,
-                    }
-                }
-                Ok(reply) => SummaryResult {
-                    outcome: Outcome::Incomplete,
-                    text: String::new(),
-                    meta: Some(reply.meta),
-                    error: Some("summary did not finish as a nonempty tool-free answer".into()),
-                },
-                Err(error) => SummaryResult {
-                    outcome: if matches!(error, Error::Cancelled) {
-                        Outcome::Cancelled
-                    } else {
-                        Outcome::Failed
-                    },
-                    text: String::new(),
-                    meta: None,
-                    error: Some(error.to_string()),
-                },
-            }
+            },
         };
         if result.outcome == Outcome::Completed {
             let gate = delivery

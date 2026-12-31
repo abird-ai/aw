@@ -646,36 +646,32 @@ impl ProviderSelection {
         reader.revalidate()?;
         options.validate_input_parts()?;
         let model = &self.identity.model;
-        let result = if options.generation.is_some() {
-            self.provider.validate_model_request(model, options)
-        } else {
-            self.provider
-                .validate_model_options(model, options)
-                .map(|_| None)
-        };
+        let result = self
+            .provider
+            .preflight(crate::ModelIntent::new(model, options));
         reader.revalidate()?;
-        let effective = result?;
-        // Unknown support in an effective contract is not a reason to
-        // re-resolve the generation settings it superseded.
-        let checks = match &effective {
-            Some(facts) => {
-                let input_limit = self.provider.request_tool_limit(options, facts);
-                reader.revalidate()?;
-                TurnToolChecks {
-                    model_allows: Some(facts.supports_tools != Some(false)),
-                    input_limit,
-                    requires_tool_continuation: facts.requires_tool_continuation == Some(true),
-                }
-            }
-            None => TurnToolChecks::default(),
+        let support = result?;
+        if !options.output.is_text() && !support.rich_output {
+            return Err(Error::Unavailable(
+                "selected provider does not support requested output",
+            ));
+        }
+        let facts = support.facts.as_ref();
+        let checks = TurnToolChecks {
+            model_allows: if support.tools {
+                facts.map(|f| f.supports_tools != Some(false))
+            } else {
+                Some(false)
+            },
+            input_limit: support.limit,
+            requires_tool_continuation: facts
+                .is_some_and(|f| f.requires_tool_continuation == Some(true)),
         };
         #[cfg(feature = "prompt-image")]
         if options.image.is_some() || options.media().next().is_some() {
-            let facts = match effective {
-                Some(facts) => Some(facts),
-                None => self.recorded_inference()?,
-            };
             if let Some(facts) = facts {
+                options.check_model_input(facts)?;
+            } else if let Some(facts) = self.recorded_inference()? {
                 options.check_model_input(&facts)?;
             }
         }
@@ -683,21 +679,22 @@ impl ProviderSelection {
     }
 
     pub fn supports_tools(&self) -> Result<bool> {
-        self.supports_turn_tools(None)
+        let mut reader = self.reader()?;
+        reader.revalidate()?;
+        let result = self
+            .provider
+            .model_supports_tools_checked(&self.identity.model, || reader.revalidate());
+        reader.revalidate()?;
+        result
     }
 
     pub(crate) fn supports_turn_tools(&self, model_allows: Option<bool>) -> Result<bool> {
-        let mut reader = self.reader()?;
-        reader.revalidate()?;
-        let result = match model_allows {
-            Some(allowed) => Ok(allowed && self.provider.supports_tools()),
-            // The protocol callback can synchronously revoke the selection.
-            None => self
-                .provider
-                .model_supports_tools_checked(&self.identity.model, || reader.revalidate()),
-        };
-        reader.revalidate()?;
-        result
+        match model_allows {
+            Some(allowed) => Ok(allowed),
+            None => Ok(self
+                .recorded_inference()?
+                .is_none_or(|f| f.supports_tools != Some(false))),
+        }
     }
 
     pub(crate) fn provider(&self) -> &dyn Provider {
@@ -762,12 +759,11 @@ mod publication_tests {
 
     struct Unused;
     impl Provider for Unused {
-        fn stream<'a>(
+        fn invoke<'a>(
             &'a self,
-            _: &'a [crate::Message],
-            _: &'a str,
-            _: &'a mut crate::DeltaSink<'_>,
-        ) -> crate::CompletionFuture<'a> {
+            _: crate::ModelCall<'a>,
+            _: &'a mut crate::ModelOutput<'_>,
+        ) -> crate::ModelFuture<'a> {
             Box::pin(async { Err(Error::Denied("fixture provider must not run")) })
         }
     }
@@ -795,15 +791,16 @@ mod publication_tests {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 None
             }
-            fn supports_tools(&self) -> bool {
+
+            fn preflight(&self, _: crate::ModelIntent<'_>) -> crate::Result<crate::RequestSupport> {
                 panic!("route preparation must not query provider capabilities")
             }
-            fn stream<'a>(
+
+            fn invoke<'a>(
                 &'a self,
-                _: &'a [crate::Message],
-                _: &'a str,
-                _: &'a mut crate::DeltaSink<'_>,
-            ) -> crate::CompletionFuture<'a> {
+                _: crate::ModelCall<'a>,
+                _: &'a mut crate::ModelOutput<'_>,
+            ) -> crate::ModelFuture<'a> {
                 panic!("route preparation must not invoke the provider")
             }
         }
@@ -1228,12 +1225,12 @@ mod delegated_tests {
                 executor_id: "laptop".into(),
             })
         }
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            _: &'a [crate::Message],
-            _: &'a str,
-            _: &'a mut crate::DeltaSink<'_>,
-        ) -> crate::CompletionFuture<'a> {
+            _: crate::ModelCall<'a>,
+            _: &'a mut crate::ModelOutput<'_>,
+        ) -> crate::ModelFuture<'a> {
             Box::pin(async { Err(Error::Denied("fixture is metadata-only")) })
         }
     }

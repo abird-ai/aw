@@ -383,7 +383,7 @@ async fn publish_web(
             &branch.session_id,
             &branch.id,
             receipt.run_id,
-            handle.begin(start.clone()),
+            handle.begin(start.clone().into()),
         )
         .await?;
     let after = Some(start.turn_id);
@@ -395,7 +395,7 @@ async fn publish_web(
         &[("same", after), ("same", after), ("last", after)],
         browser.then_some(receipt.run_id),
     )?;
-    handle.finish(completed(&start)).await?;
+    handle.finish(completed(&start).into()).await?;
     store.actor_input_transition(owner, &input, Dispatching, Settled)?;
     Ok(())
 }
@@ -559,7 +559,7 @@ async fn reconcile_accepted_input_requires_original_permit_and_settles_once() ->
     use actor_admission::InputAdmissionState::{Accepted, Dispatching, Settled, Unknown};
     use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
     use aw_agent_core::input_history::View;
-    use aw_agent_core::{Agent, AgentOptions, CompletionFuture, DeltaSink, Message, Provider};
+    use aw_agent_core::{Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput, Provider};
     use aw_agent_kernel::message::{ActorMessage, ContentType, Kind, TurnTarget};
     use std::sync::Arc;
 
@@ -571,12 +571,7 @@ async fn reconcile_accepted_input_requires_original_permit_and_settles_once() ->
         Timeout,
     }
     impl Provider for Failure {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
                 Err(match self {
                     Self::Refused | Self::Budgeted | Self::Scheduled => {
@@ -850,7 +845,7 @@ async fn reconcile_accepted_input_requires_original_permit_and_settles_once() ->
             let mut start = turn_start(&owner);
             start.turn_id = turn.id + 1;
             assert!(matches!(
-                handle.begin(start).await,
+                handle.begin(start.into()).await,
                 Err(Error::Conflict(
                     "finalize the previous Queue delivery before advancing the Session"
                 ))
@@ -966,8 +961,8 @@ async fn unwitnessed_sibling_run_still_consumes_the_claimed_turn() -> Result<()>
     let sibling = store.fork(&owner, &session.id, "sibling", &branch.head)?;
     let (_, other) = store.activate(&owner, &session.id, &sibling.id)?;
     let start = turn_start(&owner);
-    other.begin(start.clone()).await?;
-    other.finish(completed(&start)).await?;
+    other.begin(start.clone().into()).await?;
+    other.finish(completed(&start).into()).await?;
     drop(other);
     lose_owner(store);
 
@@ -1018,9 +1013,9 @@ async fn missed_exact_turn_is_discard_only_at_the_displayed_revision() -> Result
     let (_, other) = store.activate(&owner, &session.id, &sibling.id)?;
     let scoped = enqueue("scoped", &sibling.id, 2)?;
     let start = turn_start(&owner);
-    other.begin(start.clone()).await?;
+    other.begin(start.clone().into()).await?;
     assert!(other.discard_pending_input("scoped", 1, epoch).is_err());
-    other.finish(completed(&start)).await?;
+    other.finish(completed(&start).into()).await?;
     assert!(other.discard_pending_input(id, 1, epoch).is_err());
     store.actor_queue_bind_execution_scope(&owner, &session.id, "scoped", epoch, "/owner")?;
     assert!(other.discard_pending_input("scoped", 1, epoch).is_err());
@@ -1067,8 +1062,8 @@ async fn turn_bound_followup_is_not_an_editor_input_or_move_anchor() -> Result<(
         .writer_epoch;
     let (_, handle) = store.activate(&owner, &session.id, &branch.id)?;
     let start = turn_start(&owner);
-    handle.begin(start.clone()).await?;
-    handle.finish(completed(&start)).await?;
+    handle.begin(start.clone().into()).await?;
+    handle.finish(completed(&start).into()).await?;
     publish(
         &store,
         &owner,

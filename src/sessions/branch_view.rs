@@ -193,43 +193,26 @@ mod tests {
     use super::*;
     use aw_agent_core::PrincipalId;
     use aw_agent_core::{
-        Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Message, Provider,
-        TurnJournal, TurnStart,
+        Agent, AgentOptions, CompletionMeta, ModelCall, ModelFuture, ModelOutput, ModelReply,
+        Provider, TurnJournal, TurnStart,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct FixtureProvider(Arc<AtomicUsize>, Arc<AtomicBool>);
     impl Provider for FixtureProvider {
-        fn stream_tools<'a>(
-            &'a self,
-            messages: &'a [Message],
-            model: &'a str,
-            _: &'a [aw_agent_core::ToolSpec],
-            sink: &'a mut DeltaSink<'_>,
-        ) -> aw_agent_core::ModelFuture<'a> {
-            Box::pin(async move {
-                let meta = self.stream(messages, model, sink).await?;
-                self.1.store(true, Ordering::Relaxed);
-                Ok(aw_agent_core::ModelReply {
-                    meta,
-                    tool_calls: vec![],
-                    provider_context: Some("provider-private-continuation-sentinel".into()),
-                })
-            })
-        }
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                sink("answer\u{1b}]52;c;data\u{7}")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    ..Default::default()
-                })
+                out.text("answer\u{1b}]52;c;data\u{7}")?;
+                self.1.store(true, Ordering::Relaxed);
+                ModelReply::from_parts(
+                    CompletionMeta {
+                        finish_reason: "stop".into(),
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                    Some("provider-private-continuation-sentinel".into()),
+                )
             })
         }
     }
@@ -322,11 +305,14 @@ mod tests {
     async fn metadata_authorization_never_relaxes_strict_active_run_reads() {
         let (reader, target, agent, calls, handle, _) = fixture();
         handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "held".into(),
-                identity: agent.default_identity().unwrap(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "held".into(),
+                    identity: agent.default_identity().unwrap(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         reader.authorize(&target).unwrap();

@@ -9,9 +9,10 @@ use aw_agent_core::{
         CompactionPrefix, Compactor,
     },
     tool::ToolContext,
-    Agent, AgentOptions, CompactionPolicy, Error, HistoryState, InvocationScope, JournalEntry,
-    JournalFuture, Outcome, PrincipalId, Result, Tool, ToolEffect, ToolFuture, ToolOutput,
-    ToolPolicy, ToolSpec, Turn, TurnJournal, TurnStart,
+    AdmittedInputSource, Agent, AgentOptions, CompactionPolicy, Error, HistoryState,
+    InvocationScope, InvocationStart, JournalAppend, JournalEntry, JournalFuture, Outcome,
+    PrincipalId, Result, Tool, ToolEffect, ToolFuture, ToolOutput, ToolPolicy, ToolSpec,
+    TurnAdmission, TurnJournal, TurnSettlement,
 };
 use serde_json::json;
 use std::sync::{
@@ -40,16 +41,19 @@ impl TurnJournal for Owner {
             branch_id: if moved { "other" } else { "main" }.into(),
         }))
     }
-    fn begin(&self, _: TurnStart) -> JournalFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
+        Box::pin(async move { Ok(input.into_plain()?.1.into()) })
+    }
+    fn start_invocation(&self, _: u64, _: InvocationStart) -> JournalFuture<'_, JournalAppend> {
+        self.starts.fetch_add(1, SeqCst);
+        Box::pin(async { Ok(JournalAppend::Committed) })
     }
     fn append(&self, _: u64, entry: JournalEntry) -> JournalFuture<'_, ()> {
-        if matches!(entry, JournalEntry::InvocationStarted { .. }) {
-            self.starts.fetch_add(1, SeqCst);
-        }
+        assert!(!matches!(entry, JournalEntry::InvocationStarted { .. }));
         Box::pin(async { Ok(()) })
     }
-    fn finish(&self, turn: Turn) -> JournalFuture<'_, ()> {
+    fn finish<'a>(&'a self, end: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
+        let (turn, _, _) = end.into_parts();
         assert!(!serde_json::to_string(&turn).unwrap().contains("opaque"));
         Box::pin(async { Ok(()) })
     }
@@ -338,9 +342,12 @@ async fn in_band_replays_from_latest_compaction_through_a_tool_and_accepted_turn
             .flat_map(|t| t.context_messages.clone()),
     );
     messages.push(Message::text(3072, Role::User, "copied"));
-    http.invoke(&copied, &messages, "demo", &[], &mut |_| Ok(()))
-        .await
-        .unwrap();
+    http.invoke(
+        aw_agent_core::ModelCall::bound(&copied, &messages, &[], &Default::default()),
+        &mut aw_agent_core::ModelOutput::new(&mut |_| Ok(())),
+    )
+    .await
+    .unwrap();
     switch_off(&mut agent).unwrap();
     ask(&mut agent, "ordinary", "switched").await;
     for request in requests {
@@ -378,8 +385,13 @@ async fn private_windows_do_not_follow_a_shared_http_client_across_accounts() ->
     let menu = Menu::new("native", |_| Ok(())).with("native", mode.method())?;
     agent.install_compaction(&other, menu)?;
     let turn = agent
-        .prompt_as(&other, "switch", pending(), |_| Ok(()))
-        .await?;
+        .generate(
+            aw_agent_core::Generate::text("switch").using(&other),
+            pending(),
+            |_| {},
+        )
+        .await?
+        .into_turn();
     assert_eq!(turn.answer, "second");
     let (_, body) = requests[1].try_recv().unwrap();
     assert!(body.get("context_management").is_some());
@@ -971,9 +983,14 @@ async fn live_methods_are_session_local_revocable_and_reversible() {
         .unwrap();
     agent.install_compaction(&alternate, menu).unwrap();
     let next = agent
-        .prompt_as(&alternate, "zeta", pending(), |_| Ok(()))
+        .generate(
+            aw_agent_core::Generate::text("zeta").using(&alternate),
+            pending(),
+            |_| {},
+        )
         .await
-        .unwrap();
+        .unwrap()
+        .into_turn();
     assert_eq!(next.answer, "six");
     assert_eq!(agent.compaction_choice(&selected).unwrap().unwrap(), reset);
     let mut requests = requests.into_iter().skip(2);

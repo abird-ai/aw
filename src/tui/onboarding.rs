@@ -294,7 +294,7 @@ impl Wizard {
         self.endpoint = preset.base_url.to_owned();
         self.api_key_env = preset.api_key_env.unwrap_or("").to_owned();
         self.key_entry = cfg!(feature = "durable")
-            && !std::env::var_os(&self.api_key_env).is_some_and(|v| !v.is_empty());
+            && std::env::var_os(&self.api_key_env).is_none_or(|v| v.is_empty());
         self.model.clear();
         self.models.clear();
         self.model_selected = 0;

@@ -163,7 +163,7 @@ mod tests {
         retry::Restart,
         Agent, AgentOptions, ProviderAccounts,
     };
-    use aw_agent_core::{CompletionFuture, DeltaSink, Message, Provider};
+    use aw_agent_core::{ModelCall, ModelFuture, ModelOutput, Provider};
     use aw_store::{
         ChatSpend, RetryCeilings, RetryMode, RetryPolicy, SessionBinding, SessionStore,
     };
@@ -175,12 +175,7 @@ mod tests {
 
     struct OutOfCredit;
     impl Provider for OutOfCredit {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [Message],
-            _: &'a str,
-            _: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async {
                 Err(Error::http_with_limit(
                     402,

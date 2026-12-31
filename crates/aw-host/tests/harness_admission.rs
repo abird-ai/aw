@@ -6,16 +6,16 @@ mod cold_state;
 mod preparation;
 
 use aw_agent_core::{
-    provider::{CompletionFuture, DeltaSink, Provider},
-    publication, AccountDescriptor, Agent, AgentOptions, CompletionMeta, ContextFuture,
-    ContextInput, ContextPrefix, ContextProgram, ContextProgramKey, ContextProjection,
-    ExtensionRegistration, ExtensionRegistry, Hook, HookContext, HookEvent, HookFlow, HookFuture,
-    HookKey, HookStage, InstructionFuture, InstructionHook, InstructionInput, InstructionProgram,
-    InstructionProjection, LoopStrategy, LoopStrategyKey, Message, ModelFuture, ModelReply,
-    NativeStateWriter, NativeToolWrite, Outcome, PrincipalId, ProviderAccounts, ProviderSelection,
-    Role, StateContract, StateScope, Tool, ToolCall, ToolContext, ToolEffect, ToolFuture,
-    ToolOutput, ToolParallelism, ToolPolicyLifecycle, ToolSelection, ToolSpec, ToolStatus,
-    ToolVisibilityScope, Turn, View, ViewFailure, ViewHandle,
+    publication, AccountDescriptor, Agent, AgentOptions, ContextFuture, ContextInput,
+    ContextPrefix, ContextProgram, ContextProgramKey, ContextProjection, ExtensionRegistration,
+    ExtensionRegistry, Hook, HookContext, HookEvent, HookFlow, HookFuture, HookKey, HookStage,
+    InstructionFuture, InstructionHook, InstructionInput, InstructionProgram,
+    InstructionProjection, LoopStrategy, LoopStrategyKey, Message, ModelCall, ModelFuture,
+    ModelIntent, ModelOutput, ModelReply, NativeStateWriter, NativeToolCall, Outcome, PrincipalId,
+    Provider, ProviderAccounts, ProviderSelection, RequestSupport, Role, StateContract, StateScope,
+    Tool, ToolCall, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolParallelism,
+    ToolPolicyLifecycle, ToolSelection, ToolSpec, ToolStatus, ToolVisibilityScope, Turn, View,
+    ViewFailure, ViewHandle,
 };
 use aw_control::{
     ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
@@ -51,20 +51,14 @@ struct RecordingProvider {
     models: Mutex<Vec<String>>,
 }
 impl Provider for RecordingProvider {
-    fn stream<'a>(
-        &'a self,
-        messages: &'a [Message],
-        model: &'a str,
-        sink: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let model = call.request().model();
         Box::pin(async move {
             self.prompts.lock().unwrap().push(messages.to_vec());
             self.models.lock().unwrap().push(model.to_owned());
-            sink("original loop result")?;
-            Ok(CompletionMeta {
-                finish_reason: "stop".into(),
-                ..CompletionMeta::default()
-            })
+            out.text("original loop result")?;
+            Ok(ModelReply::answer(Default::default()))
         })
     }
 }
@@ -1082,14 +1076,14 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert!(provider.prompts.lock().unwrap().is_empty());
 
     let turn = agent
-        .prompt_as(
-            &selected,
-            "first exact turn",
+        .generate(
+            aw_agent_core::Generate::text("first exact turn").using(&selected),
             std::future::pending(),
-            |_| Ok(()),
+            |_| {},
         )
         .await
-        .unwrap();
+        .unwrap()
+        .into_turn();
     assert_eq!(turn.answer, "original loop result");
     assert_eq!(turn.id, 1);
     assert_eq!(turn.prompt, "first exact turn");
@@ -2238,43 +2232,30 @@ const INCREMENT: &str = "increment";
 
 struct CounterProvider;
 impl Provider for CounterProvider {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+        intent.text(true)
     }
 
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(aw_agent_core::Error::Protocol("expected Tool invocation")) })
-    }
-
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        specs: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
+        let specs = call.request().tools();
         Box::pin(async move {
             let last = messages.last().unwrap();
-            let mut reply = ModelReply::default();
             if last.role == Role::User {
                 assert!(matches!(specs, [tool] if tool.name == INCREMENT));
-                reply.tool_calls.push(ToolCall {
-                    id: format!("increment-{}", last.id),
-                    name: INCREMENT.into(),
-                    arguments: serde_json::json!({}),
-                });
-                reply.meta.finish_reason = "tool_calls".into();
+                ModelReply::calls(
+                    vec![ToolCall {
+                        id: format!("increment-{}", last.id),
+                        name: INCREMENT.into(),
+                        arguments: serde_json::json!({}),
+                    }],
+                    Default::default(),
+                )
             } else {
                 assert_eq!(last.role, Role::Tool);
-                sink(&last.content)?;
-                reply.meta.finish_reason = "stop".into();
+                out.text(&last.content)?;
+                Ok(ModelReply::answer(Default::default()))
             }
-            Ok(reply)
         })
     }
 }
@@ -2305,7 +2286,7 @@ impl Tool for IncrementTool {
 
     fn execute_write<'a>(
         &'a self,
-        mut call: NativeToolWrite<'a>,
+        mut call: NativeToolCall<'a>,
         _: &'a serde_json::Value,
     ) -> ToolFuture<'a> {
         Box::pin(async move {

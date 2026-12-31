@@ -632,9 +632,10 @@ impl Failure {
     }
 }
 pub fn validate_reply(reply: &ModelReply, tools: &[WireTool]) -> Result<()> {
-    if reply.meta.finish_reason.len() > 64
-        || reply.meta.finish_reason.chars().any(char::is_control)
-        || reply.tool_calls.len() > 16
+    let meta = reply.meta();
+    if meta.finish_reason.len() > 64
+        || meta.finish_reason.chars().any(char::is_control)
+        || reply.tool_calls().len() > 16
     {
         return Err(Error::Protocol("invalid device completion"));
     }
@@ -645,13 +646,10 @@ pub fn validate_reply(reply: &ModelReply, tools: &[WireTool]) -> Result<()> {
     {
         return Err(Error::Limit("private continuation exceeds local budget"));
     }
-    let mut seen = std::collections::BTreeSet::new();
-    for call in &reply.tool_calls {
-        call.validate_envelope()?;
-        if !seen.insert(&call.id) || !tools.iter().any(|t| t.name == call.name) {
-            return Err(Error::Denied(
-                "unadvertised or duplicate device tool proposal",
-            ));
+    // CallBatch already checked envelopes and unique IDs, not the device offer.
+    for call in reply.tool_calls() {
+        if !tools.iter().any(|t| t.name == call.name) {
+            return Err(Error::Denied("unadvertised device tool proposal"));
         }
     }
     Ok(())

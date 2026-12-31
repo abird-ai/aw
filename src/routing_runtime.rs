@@ -220,7 +220,7 @@ where
     let default = agent.default_selection()?;
     persistent
         .handle
-        .validate_harness(default.identity(), prompt, agent.harness_execution_pin())
+        .validate_context(aw_agent_core::ContextCheck::Proposed { identity: default.identity(), prompt, harness: agent.harness_execution_pin() })
         .await?;
     // Don't admit a route or pay a classifier for a known-blocked Turn.
     if let Some(block) = persistent.handle.next_chat_budget_block()? {

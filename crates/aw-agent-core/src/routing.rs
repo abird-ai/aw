@@ -6,8 +6,8 @@
 
 use crate::{
     extension::validate_hooks, CompletionMeta, Error, HarnessExecutionScope, Hook, HookContext,
-    InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message, Outcome,
-    ProviderSelection, Result, Role,
+    InvocationContext, InvocationIdentity, InvocationPurpose, JournalFuture, Message, ModelCall,
+    Outcome, ProviderSelection, Result, Role, TurnOptions,
 };
 use aw_routing::{
     parse_proposal, PreparedRoutingEvidence, RoutingEvidence, RoutingProposal,
@@ -186,7 +186,8 @@ impl RoutingExecutor {
     {
         let prepared = input.prepare()?;
         let mut reader = selected.reader()?;
-        let mut sink_reader = selected.reader()?;
+        let options = TurnOptions::default();
+        selected.validate_turn_options(&options)?;
         reader.revalidate()?;
         let context = HookContext::new(0, selected.identity());
         let timer = tokio::time::sleep(Duration::from_secs(input.timeout_seconds));
@@ -227,118 +228,72 @@ impl RoutingExecutor {
         let invocation = journal
             .begin_with_harness(input, selected.identity(), harness)
             .await?;
-        let mut text = String::new();
-        let mut sink_fault = None;
-        let provider_result = {
-            let mut sink = |fragment: &str| -> Result<()> {
-                if sink_fault.is_some() {
-                    return Err(Error::Protocol("routing stream already rejected"));
+        let mut meta = None;
+        let answer = async {
+            delivery.revalidate().await?;
+            match &invocation.purpose {
+                InvocationPurpose::Routing {
+                    input_sha256,
+                    strategy_revision_id,
+                    candidate_ids_sha256,
+                    ..
+                } if input_sha256 == &prepared.sha256()
+                    && strategy_revision_id == &input.evidence.strategy_revision_id
+                    && candidate_ids_sha256
+                        == &prepared
+                            .candidate_ids_sha256()
+                            .map_err(|_| Error::Protocol("cannot digest routing candidates"))?
+                    && &invocation.identity == selected.identity()
+                    && invocation.ordinal > 0 => {}
+                _ => {
+                    return Err(Error::Protocol(
+                        "journal supplied a mismatched routing invocation",
+                    ))
                 }
-                let accepted = sink_reader.revalidate().and_then(|()| {
-                    if text.len().saturating_add(fragment.len()) > MAX_ROUTING_OUTPUT_BYTES {
-                        return Err(Error::Limit(
-                            "routing output exceeded its complete-candidate budget",
-                        ));
-                    }
-                    Ok(())
-                });
-                if let Err(error) = accepted {
-                    sink_fault = Some(error);
-                    return Err(Error::Protocol("routing stream callback rejected"));
-                }
-                text.push_str(fragment);
-                Ok(())
-            };
-            async {
-                delivery.revalidate().await?;
-                match &invocation.purpose {
-                    InvocationPurpose::Routing {
-                        input_sha256,
-                        strategy_revision_id,
-                        candidate_ids_sha256,
-                        ..
-                    } if input_sha256 == &prepared.sha256()
-                        && strategy_revision_id == &input.evidence.strategy_revision_id
-                        && candidate_ids_sha256
-                            == &prepared.candidate_ids_sha256().map_err(|_| {
-                                Error::Protocol("cannot digest routing candidates")
-                            })?
-                        && &invocation.identity == selected.identity()
-                        && invocation.ordinal > 0 => {}
-                    _ => {
-                        return Err(Error::Protocol(
-                            "journal supplied a mismatched routing invocation",
-                        ))
-                    }
-                }
-                let messages = routing_messages(prepared);
-                delivery
-                    .window
-                    .run(async {
-                        selected
-                            .provider()
-                            .invoke(
-                                &invocation,
-                                &messages,
-                                &selected.identity().model,
-                                &[],
-                                &mut sink,
-                            )
-                            .await
-                    })
-                    .await
             }
+            let messages = routing_messages(prepared);
+            crate::auxiliary::invoke_text(
+                &mut delivery,
+                selected.provider(),
+                ModelCall::bound(&invocation, &messages, &[], &options),
+                MAX_ROUTING_OUTPUT_BYTES,
+                "routing output exceeded its complete-candidate budget",
+                &mut meta,
+            )
             .await
-        };
-
-        let rejected_meta = provider_result
-            .as_ref()
-            .ok()
-            .map(|reply| reply.meta.clone());
-        let mut result = if let Some(error) = sink_fault {
-            RoutingResult {
-                outcome: Outcome::Failed,
-                proposal: None,
-                meta: rejected_meta,
-                error: Some(error.to_string()),
-            }
-        } else {
-            match provider_result {
-                Ok(reply) if reply.meta.complete() && reply.tool_calls.is_empty() => {
-                    match parse_proposal(&text, &input.evidence.candidates) {
-                        Ok(proposal) => RoutingResult {
-                            outcome: Outcome::Completed,
-                            proposal: Some(proposal),
-                            meta: Some(reply.meta),
-                            error: None,
-                        },
-                        Err(error) => RoutingResult {
-                            outcome: Outcome::Failed,
-                            proposal: None,
-                            meta: Some(reply.meta),
-                            error: Some(error.to_string()),
-                        },
-                    }
-                }
-                Ok(reply) => RoutingResult {
-                    outcome: Outcome::Incomplete,
-                    proposal: None,
-                    meta: Some(reply.meta),
-                    error: Some(
-                        "routing classifier did not finish as one tool-free proposal".into(),
-                    ),
+        }
+        .await;
+        let mut result = match answer {
+            Ok(Some(text)) => match parse_proposal(&text, &input.evidence.candidates) {
+                Ok(proposal) => RoutingResult {
+                    outcome: Outcome::Completed,
+                    proposal: Some(proposal),
+                    meta,
+                    error: None,
                 },
                 Err(error) => RoutingResult {
-                    outcome: if matches!(error, Error::Cancelled) {
-                        Outcome::Cancelled
-                    } else {
-                        Outcome::Failed
-                    },
+                    outcome: Outcome::Failed,
                     proposal: None,
-                    meta: None,
+                    meta,
                     error: Some(error.to_string()),
                 },
-            }
+            },
+            Ok(None) => RoutingResult {
+                outcome: Outcome::Incomplete,
+                proposal: None,
+                meta,
+                error: Some("routing classifier did not finish as one tool-free proposal".into()),
+            },
+            Err(error) => RoutingResult {
+                outcome: if matches!(error, Error::Cancelled) {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::Failed
+                },
+                proposal: None,
+                meta,
+                error: Some(error.to_string()),
+            },
         };
 
         if result.outcome == Outcome::Completed {
@@ -385,7 +340,7 @@ impl RoutingExecutor {
 mod tests {
     use super::*;
     use crate::{
-        AccountDescriptor, CompletionFuture, CompletionMeta, PrincipalId, Provider,
+        AccountDescriptor, ModelCall, ModelFuture, ModelOutput, ModelReply, PrincipalId, Provider,
         ProviderAccounts,
     };
     use aw_routing::RoutingCandidateOption;
@@ -393,18 +348,10 @@ mod tests {
 
     struct FixedProvider(&'static str);
     impl Provider for FixedProvider {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            sink: &'a mut crate::DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
-                sink(self.0)?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    ..CompletionMeta::default()
-                })
+                out.text(self.0)?;
+                Ok(ModelReply::answer(Default::default()))
             })
         }
     }

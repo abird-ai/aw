@@ -32,6 +32,33 @@ fn strict_schema_does_not_override_endpoint_or_dialect_limits() {
     }
 }
 
+#[test]
+fn selected_codec_checks_nested_assertions_before_dispatch() {
+    let schema = json!({
+        "type":"object","required":["pattern"],"additionalProperties":false,
+        "properties":{"pattern":{"type":"array","items":{"anyOf":[
+            {"type":"integer","minimum":1},{"type":"null"}
+        ]}}}
+    });
+    let check = |kind: ProviderKind, schema: &serde_json::Value| {
+        let profile = config::Profile::for_endpoint(kind, "https://example.invalid");
+        let mut options = TurnOptions::default().with_generation(RequestOptions {
+            schema_protocol: Some(kind.protocol()),
+            ..Default::default()
+        });
+        options.output_schema =
+            Some(OutputSchema::from_slice(schema.to_string().as_bytes()).unwrap());
+        profile.validate_turn_options(&options)
+    };
+    check(ProviderKind::Gemini, &schema).unwrap();
+    assert!(check(ProviderKind::Anthropic, &schema).is_err());
+    let mut with_length = schema;
+    with_length["properties"]["pattern"]["items"]["anyOf"][1] =
+        json!({"type":"string","minLength":1});
+    assert!(check(ProviderKind::Gemini, &with_length).is_err());
+    check(ProviderKind::Openai, &with_length).unwrap();
+}
+
 fn value_schema() -> aw::Result<OutputSchema> {
     OutputSchema::from_slice(
         br#"{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}"#,
@@ -96,9 +123,8 @@ async fn ollama_rejects_incompatible_tool_history_before_started() -> aw::Result
     let no_tools = TurnOptions::default().with_generation(admitted);
     for request in [&no_tools, &options] {
         let result = agent
-            .prompt_with_options("answer", request, pending(), |event| {
+            .generate(request.generate("answer"), pending(), |event| {
                 assert!(!matches!(event, AgentEvent::Started { .. }));
-                Ok(())
             })
             .await;
         assert!(result.is_err());
@@ -107,8 +133,9 @@ async fn ollama_rejects_incompatible_tool_history_before_started() -> aw::Result
 
     agent.reset()?;
     let turn = agent
-        .prompt_with_options("answer", &options, pending(), |_| Ok(()))
-        .await?;
+        .generate(options.generate("answer"), pending(), |_| {})
+        .await?
+        .into_turn();
     assert_eq!(
         schema.answer(&turn),
         Some(StructuredAnswer::Validated(json!({"value":1})))
@@ -136,13 +163,15 @@ async fn responses_aggregate_refusal_suppresses_a_confirmed_call() -> aw::Result
     .await;
     let (mut agent, rx) = super::metered_echo_agent(ProviderKind::OpenaiResponses, base)?;
     let schema = value_schema()?;
-    let options = TurnOptions {
-        output_schema: Some(schema.clone()),
-        ..Default::default()
-    };
-    let turn = agent
-        .prompt_with_options("go", &options, pending(), |_| Ok(()))
+    let result = agent
+        .generate(
+            aw_agent_core::Generate::text("go").schema(&schema),
+            pending(),
+            |_| {},
+        )
         .await?;
+    assert!(result.answer().is_none());
+    let turn = result.into_turn();
     let (_, body) = requests[0].try_recv().unwrap();
     assert_eq!(body["tools"][0]["name"], "echo");
     assert_eq!(body["text"]["format"]["strict"], true);
@@ -180,8 +209,9 @@ async fn messages_schema_requires_tool_input_before_dispatch() -> aw::Result<()>
     });
     options.output_schema = Some(value_schema()?);
     let turn = agent
-        .prompt_with_options("go", &options, pending(), |_| Ok(()))
-        .await?;
+        .generate(options.generate("go"), pending(), |_| {})
+        .await?
+        .into_turn();
     let (_, body) = requests[0].try_recv().unwrap();
     assert_eq!(body["tools"][0]["name"], "echo");
     assert_eq!(body["output_config"]["format"]["type"], "json_schema");
@@ -210,8 +240,9 @@ async fn empty_structured_answer_cannot_reuse_json_from_a_tool_round() -> aw::Re
     });
     options.output_schema = Some(schema.clone());
     let turn = agent
-        .prompt_with_options("go", &options, pending(), |_| Ok(()))
-        .await?;
+        .generate(options.generate("go"), pending(), |_| {})
+        .await?
+        .into_turn();
     assert_eq!(turn.invocations.len(), 2);
     assert_eq!(turn.context_messages[1].content, progress);
     assert_eq!(turn.context_messages[2].content, "from-tool");
@@ -273,8 +304,9 @@ async fn native_schema_spans_tools_but_not_the_next_turn() -> aw::Result<()> {
         profile.validate_model_options("writer", &options)?;
         let mut agent = echo_agent(profile)?;
         let turn = agent
-            .prompt_with_options("go", &options, pending(), |_| Ok(()))
-            .await?;
+            .generate(options.generate("go"), pending(), |_| {})
+            .await?
+            .into_turn();
         assert_eq!(
             schema.answer(&turn),
             Some(StructuredAnswer::Validated(json!({"value":1}))),
@@ -286,8 +318,9 @@ async fn native_schema_spans_tools_but_not_the_next_turn() -> aw::Result<()> {
             "plain"
         );
         let refused = agent
-            .prompt_with_options("decline", &options, pending(), |_| Ok(()))
-            .await?;
+            .generate(options.generate("decline"), pending(), |_| {})
+            .await?
+            .into_turn();
         assert_eq!(
             schema.answer(&refused),
             Some(StructuredAnswer::Refused),

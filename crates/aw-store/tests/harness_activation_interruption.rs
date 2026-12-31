@@ -6,7 +6,7 @@ mod temp;
 
 use aw_agent_core::{
     AccountOwner, BillingOwner, CredentialCustody, Error, HarnessExecutionPin, InvocationIdentity,
-    JournalEntry, PrincipalId, TurnJournal, TurnStart,
+    InvocationStart, PrincipalId, TurnJournal, TurnStart,
 };
 use aw_control::{
     ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole,
@@ -161,19 +161,14 @@ async fn interrupt_owner(root: &Path, actor: &PrincipalId) -> ! {
     let (_, journal) = store.activate(actor, &session.id, &branch.id).unwrap();
     let turn = start(actor, 1);
     journal
-        .begin_with_harness(turn.clone(), r1.clone())
+        .begin(aw_agent_core::TurnAdmission::from(turn.clone()).with_harness(Some(r1.clone())))
         .await
         .unwrap();
     journal
-        .append(
-            1,
-            JournalEntry::InvocationStarted {
-                ordinal: 1,
-                identity: turn.identity,
-                tool_declarations: None,
-            },
-        )
+        .start_invocation(1, InvocationStart::new(1, turn.identity, None).unwrap())
         .await
+        .unwrap()
+        .require_commit()
         .unwrap();
 
     let request = ActivateHarnessRequest {
@@ -293,13 +288,15 @@ async fn committed_selection_survives_interrupted_invocation() {
     // Receipt replay confers no installation: ordinary admission still refuses
     // both the unbound fallback and the stale native preparation.
     assert!(matches!(
-        journal.begin(next.clone()).await,
+        journal.begin(next.clone().into()).await,
         Err(Error::Denied(
             "selected harness requires its exact native preparation"
         ))
     ));
     assert!(matches!(
-        journal.begin_with_harness(next, cut.r1).await,
+        journal
+            .begin(aw_agent_core::TurnAdmission::from(next).with_harness(Some(cut.r1)))
+            .await,
         Err(Error::Conflict(
             "prepared harness differs from operation constraint"
         ))

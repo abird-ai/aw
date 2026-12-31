@@ -137,27 +137,18 @@ struct NativeAuxiliaryProvider {
 }
 
 impl aw_agent_core::Provider for NativeAuxiliaryProvider {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [aw_agent_core::Message],
-        _: &'a str,
-        _: &'a mut aw_agent_core::DeltaSink<'_>,
-    ) -> aw_agent_core::CompletionFuture<'a> {
-        Box::pin(async {
-            Err(Error::Protocol(
-                "auxiliary fixture requires original invocation",
-            ))
-        })
-    }
     fn invoke<'a>(
         &'a self,
-        invocation: &'a InvocationContext,
-        messages: &'a [aw_agent_core::Message],
-        model: &'a str,
-        tools: &'a [aw_agent_core::ToolSpec],
-        sink: &'a mut aw_agent_core::DeltaSink<'_>,
+        call: aw_agent_core::ModelCall<'a>,
+        out: &'a mut aw_agent_core::ModelOutput<'_>,
     ) -> aw_agent_core::ModelFuture<'a> {
+        let messages = call.request().messages();
+        let model = call.request().model();
+        let tools = call.request().tools();
         Box::pin(async move {
+            let invocation = call.context().ok_or(Error::Protocol(
+                "auxiliary fixture requires original invocation",
+            ))?;
             assert_eq!(model, "model");
             assert!(tools.is_empty());
             assert!(messages
@@ -172,22 +163,15 @@ impl aw_agent_core::Provider for NativeAuxiliaryProvider {
             let InvocationPurpose::Auxiliary { auxiliary_kind, .. } = &invocation.purpose else {
                 panic!("auxiliary provider received another operation purpose");
             };
-            sink(if auxiliary_kind == "title" {
+            out.text(if auxiliary_kind == "title" {
                 "Concise native title"
             } else {
                 "Private side answer"
             })?;
-            Ok(aw_agent_core::ModelReply {
-                meta: CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Usage {
-                        input_tokens: Some(7),
-                        output_tokens: Some(5),
-                    },
-                },
-                tool_calls: vec![],
-                provider_context: None,
-            })
+            Ok(aw_agent_core::ModelReply::answer(Usage {
+                input_tokens: Some(7),
+                output_tokens: Some(5),
+            }))
         })
     }
 }
@@ -239,10 +223,10 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
     };
     let (_, seed_handle) = store.activate(&owner, &session.id, &branch.id).unwrap();
     seed_handle
-        .begin_with_harness(start.clone(), pin.clone())
+        .begin(aw_agent_core::TurnAdmission::from(start.clone()).with_harness(Some(pin.clone())))
         .await
         .unwrap();
-    seed_handle.finish(completed(&start)).await.unwrap();
+    seed_handle.finish(completed(&start).into()).await.unwrap();
     drop(seed_handle);
     let mut future_definition = original_definition.clone();
     future_definition.name = "future auxiliary target".into();
@@ -938,10 +922,13 @@ async fn native_auxiliary_retains_original_target_source_and_factual_settlement(
         advanced.turn_id = 2;
         advanced.prompt = "Advance the shared journal.".into();
         handle
-            .begin_with_harness(advanced.clone(), future_pin.clone())
+            .begin(
+                aw_agent_core::TurnAdmission::from(advanced.clone())
+                    .with_harness(Some(future_pin.clone())),
+            )
             .await
             .unwrap();
-        handle.finish(completed(&advanced)).await.unwrap();
+        handle.finish(completed(&advanced).into()).await.unwrap();
         assert!(
             branch_in(&store.connection().unwrap(), &session.id, &branch.id)
                 .unwrap()

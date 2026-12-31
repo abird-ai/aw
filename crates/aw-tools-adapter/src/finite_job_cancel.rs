@@ -3,7 +3,7 @@
 use crate::{
     finite_job_ack::append_finite_provenance,
     job_control,
-    job_host::JobHost,
+    job_host::{CancelOutcome, JobHost},
     job_runtime::{ControlReplayDecision, ControlReplayReceipt, JobCancelControl, JobRuntime},
     Error, Result,
 };
@@ -51,6 +51,8 @@ struct CancelFingerprint<'a> {
     revision: Option<u64>,
 }
 
+const LOST_RECEIPT: &str =
+    "Job cancellation completed; replay receipt unavailable; inspect before retry";
 const RECEIPT_UNAVAILABLE: &str =
     "Job cancellation committed; receipt unavailable; inspect before retry";
 const UNCHANGED_RECEIPT_UNAVAILABLE: &str =
@@ -124,18 +126,7 @@ impl JobRuntime {
         // Reauthorize the original namespace and stored target, never resolve
         // a contextual selector again. Known static completion failures must
         // survive the missing-row condition that caused their original receipt.
-        let factual_failure = receipt.output.is_error
-            && matches!(
-                receipt.output.content.as_str(),
-                RECEIPT_UNAVAILABLE
-                    | UNCHANGED_RECEIPT_UNAVAILABLE
-                    | crate::job_host::CANCEL_COMMITTED_SNAPSHOT_UNAVAILABLE
-            );
-        if !factual_failure {
-            if let Some(canonical) = receipt.canonical_ref.as_deref() {
-                let _ = host.resolve_job_ref(canonical)?;
-            }
-        }
+        receipt.recheck_target(host)?;
         control.check()?;
         receipt
             .output
@@ -174,16 +165,14 @@ impl JobRuntime {
                 Error::Denied("jobs_cancel targets a Job, not a Graph node"),
             );
         }
-        let (changed, snapshot) = match control.cancel(&id, request.revision).await {
-            Ok(value) => value,
-            Err(Error::Transport(message))
-                if message == crate::job_host::CANCEL_COMMITTED_SNAPSHOT_UNAVAILABLE =>
-            {
-                return self.finish_finite_cancel_receipt(
+        let (changed, revision) = match control.cancel(&id, request.revision).await {
+            Ok(CancelOutcome::Recorded { changed, revision }) => (changed, revision),
+            Ok(CancelOutcome::CommittedWithoutSnapshot) => {
+                return self.finish_finite_control(
                     key,
                     canonical,
-                    ToolOutput::error(message),
-                    Some(message),
+                    Err("Job cancellation committed; snapshot unavailable; inspect before retry"),
+                    LOST_RECEIPT,
                 );
             }
             Err(error) => {
@@ -196,7 +185,7 @@ impl JobRuntime {
             let mut content = aw_tools::receipt::render_plain(
                 aw_tools::receipt::Receipt::Cancel {
                     reference: &canonical_ref,
-                    revision: snapshot.sequence,
+                    revision,
                     changed,
                 },
                 budget,
@@ -212,36 +201,11 @@ impl JobRuntime {
         } else {
             UNCHANGED_RECEIPT_UNAVAILABLE
         };
-        let (output, unavailable) = match projected {
-            Ok(output) => (output, None),
-            Err(_) => (
-                ToolOutput::error(unavailable_message),
-                Some(unavailable_message),
-            ),
-        };
-        self.finish_finite_cancel_receipt(key, canonical, output, unavailable)
-    }
-
-    fn finish_finite_cancel_receipt(
-        &self,
-        key: [u8; 32],
-        canonical: String,
-        output: ToolOutput,
-        unavailable: Option<&'static str>,
-    ) -> Result<ToolOutput> {
-        let receipt = ControlReplayReceipt {
-            canonical_ref: Some(canonical),
-            output: output.clone(),
-        };
-        if self.finish_control_replay(key, receipt).is_err() {
-            self.mark_control_replay_unknown(key);
-            return Err(Error::Transport(
-                "Job cancellation completed; replay receipt unavailable; inspect before retry",
-            ));
-        }
-        if let Some(message) = unavailable {
-            return Err(Error::Transport(message));
-        }
-        Ok(output)
+        self.finish_finite_control(
+            key,
+            canonical,
+            projected.map_err(|_| unavailable_message),
+            LOST_RECEIPT,
+        )
     }
 }

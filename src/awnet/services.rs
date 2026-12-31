@@ -1245,25 +1245,21 @@ mod tests {
         };
         use aw_agent_core::{
             input_history::{Origin, Source},
-            AccountDescriptor, Agent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink,
-            Message, Provider,
+            AccountDescriptor, Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput,
+            ModelReply, Provider,
         };
         use serde_json::json;
 
         struct Echo;
         impl Provider for Echo {
-            fn stream<'a>(
+            fn invoke<'a>(
                 &'a self,
-                _: &'a [Message],
-                _: &'a str,
-                sink: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
+                _: ModelCall<'a>,
+                out: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
                 Box::pin(async move {
-                    sink("private answer")?;
-                    Ok(CompletionMeta {
-                        finish_reason: "stop".into(),
-                        ..Default::default()
-                    })
+                    out.text("private answer")?;
+                    Ok(ModelReply::answer(Default::default()))
                 })
             }
         }
@@ -1310,13 +1306,11 @@ mod tests {
             Source::new(Origin::Automation).with_tags(["plugin:private".into()])?,
         ] {
             agent
-                .prompt_from(
-                    &selected,
-                    "same prompt",
+                .generate_from(
                     source,
-                    &Default::default(),
+                    aw_agent_core::Generate::text("same prompt").using(&selected),
                     std::future::pending(),
-                    |_| Ok(()),
+                    |_| {},
                 )
                 .await?;
         }

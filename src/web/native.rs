@@ -1095,9 +1095,7 @@ async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aw_agent_core::{
-        AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Message, Provider,
-    };
+    use aw_agent_core::{AgentOptions, ModelCall, ModelFuture, ModelOutput, ModelReply, Provider};
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Fixture {
         calls: Arc<AtomicUsize>,
@@ -1105,24 +1103,16 @@ mod tests {
         start: Option<Arc<tokio::sync::Notify>>,
     }
     impl Provider for Fixture {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 if let Some(start) = &self.start {
                     start.notified().await;
                 }
-                sink("fixture ")?;
+                out.text("fixture ")?;
                 tokio::time::sleep(self.delay).await;
-                sink("answer")?;
-                Ok(CompletionMeta {
-                    finish_reason: "stop".into(),
-                    ..Default::default()
-                })
+                out.text("answer")?;
+                Ok(ModelReply::answer(Default::default()))
             })
         }
     }

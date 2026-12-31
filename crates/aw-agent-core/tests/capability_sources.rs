@@ -13,50 +13,28 @@ struct Proposed {
     name: &'static str,
 }
 impl Provider for Proposed {
-    fn supports_tools(&self) -> bool {
-        true
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        intent.text(true)
     }
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
-        Box::pin(async { Err(Error::Protocol("unexpected text-only generation")) })
-    }
-    fn stream_tools<'a>(
-        &'a self,
-        messages: &'a [Message],
-        _: &'a str,
-        _: &'a [ToolSpec],
-        sink: &'a mut DeltaSink<'_>,
-    ) -> ModelFuture<'a> {
+
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        let messages = call.request().messages();
         Box::pin(async move {
             if messages.last().is_some_and(|m| m.role == Role::Tool) {
-                sink("completed")?;
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "stop".into(),
-                        usage: Usage {
-                            input_tokens: Some(2),
-                            output_tokens: Some(1),
-                        },
-                    },
-                    ..Default::default()
-                })
+                out.text("completed")?;
+                Ok(ModelReply::answer(Usage {
+                    input_tokens: Some(2),
+                    output_tokens: Some(1),
+                }))
             } else {
-                Ok(ModelReply {
-                    meta: CompletionMeta {
-                        finish_reason: "tool_calls".into(),
-                        ..Default::default()
-                    },
-                    tool_calls: vec![ToolCall {
+                ModelReply::calls(
+                    vec![ToolCall {
                         id: "c1".into(),
                         name: self.name.into(),
                         arguments: json!({}),
                     }],
-                    ..Default::default()
-                })
+                    Default::default(),
+                )
             }
         })
     }

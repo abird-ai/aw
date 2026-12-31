@@ -2385,57 +2385,37 @@ mod tests {
         use aw::input_history::{Origin, Source, View};
         use aw::sessions::PersistentSession;
         use aw_agent_core::{
-            Agent, AgentEvent, AgentOptions, CompletionFuture, CompletionMeta, DeltaSink, Message,
-            ModelFuture, ModelReply, Provider, ToolSpec, ToolStatus,
+            Agent, AgentEvent, AgentOptions, ModelCall, ModelFuture, ModelIntent,
+            ModelOutput, ModelReply, Provider, RequestSupport, ToolStatus,
         };
         use aw_store::{AgentInputAdd, AgentInputIntent, SessionStore};
         use ratatui::backend::TestBackend;
 
         struct Reply;
         impl Provider for Reply {
-            fn supports_tools(&self) -> bool {
-                true
+            fn preflight(&self, intent: ModelIntent<'_>) -> aw_agent_core::Result<RequestSupport> {
+                intent.text(true)
             }
-            fn stream_tools<'a>(
+
+            fn invoke<'a>(
                 &'a self,
-                messages: &'a [Message],
-                model: &'a str,
-                _: &'a [ToolSpec],
-                sink: &'a mut DeltaSink<'_>,
+                call: ModelCall<'a>,
+                out: &'a mut ModelOutput<'_>,
             ) -> ModelFuture<'a> {
+                let messages = call.request().messages();
                 Box::pin(async move {
                     // A denied proposal gives the steer a Step boundary without any Tool grant.
                     if messages.last().is_some_and(|m| m.content == "loop 0") {
-                        return Ok(ModelReply {
-                            meta: CompletionMeta {
-                                finish_reason: "tool_calls".into(),
-                                ..Default::default()
-                            },
-                            tool_calls: vec![tool_record(ToolStatus::Denied, true).call],
-                            ..Default::default()
-                        });
+                        return ModelReply::calls(
+                            vec![tool_record(ToolStatus::Denied, true).call],
+                            Default::default(),
+                        );
                     }
-                    Ok(ModelReply {
-                        meta: self.stream(messages, model, sink).await?,
-                        ..Default::default()
-                    })
-                })
-            }
-            fn stream<'a>(
-                &'a self,
-                messages: &'a [Message],
-                _: &'a str,
-                sink: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
-                Box::pin(async move {
-                    sink(match messages.last() {
+                    out.text(match messages.last() {
                         Some(m) if m.content == "change course" => "redirected",
                         _ => "done",
                     })?;
-                    Ok(CompletionMeta {
-                        finish_reason: "stop".into(),
-                        ..Default::default()
-                    })
+                    Ok(ModelReply::answer(Default::default()))
                 })
             }
         }
@@ -2522,13 +2502,11 @@ mod tests {
             .chain([(Origin::Human, "last".into())]);
         for (origin, text) in inputs {
             agent
-                .prompt_from(
-                    &selected,
-                    text,
+                .generate_from(
                     Source::new(origin),
-                    &Default::default(),
+                    aw_agent_core::Generate::text(&text).using(&selected),
                     std::future::pending(),
-                    |_| Ok(()),
+                    |_| {},
                 )
                 .await?;
         }

@@ -2,18 +2,21 @@
 //! only the selected protocol may establish terminal success.
 use super::{
     anthropic,
+    codec::DecodedResponse,
+    compaction::Capture,
     decode::{Decoded, OllamaDecoder, OpenAiDecoder, ResponsesDecoder},
     framing::{Lines, Sse},
     gemini, DeltaSink, ModelReply,
 };
 use crate::{
     config::{Adapter, Profile, Protocol},
+    metering::Observation,
     Error, Result,
 };
 use futures_util::StreamExt;
 use std::time::Duration;
 
-const MAX_WIRE_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_WIRE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) enum Decoder {
     Chat(OpenAiDecoder),
@@ -64,11 +67,14 @@ impl Decoder {
         &mut self,
         sse: &mut Sse,
         line: &str,
-        observation: Option<&mut crate::metering::Observation>,
-        capture: Option<&mut super::compaction::Capture>,
+        observation: Option<&mut Observation>,
+        capture: Option<&mut Capture>,
     ) -> Result<Decoded> {
         if let Self::Ollama(d) = self {
             return d.line_observed(line, observation);
+        }
+        if let Self::Chat(d) = self {
+            d.check_sse_line(line)?;
         }
         let Some(event) = sse.line(line)? else {
             return Ok(Decoded::default());
@@ -82,22 +88,23 @@ impl Decoder {
         }
     }
 
-    fn finish(self) -> Result<ModelReply> {
+    fn finish(self) -> Result<DecodedResponse> {
         match self {
-            Self::Chat(d) => d.finish(),
+            Self::Chat(d) => return d.finish_response(),
             Self::Responses(d) => d.finish(),
             Self::Messages(d) => d.finish(),
             Self::Gemini(d) => d.finish(),
             Self::Ollama(d) => d.finish(),
         }
+        .map(DecodedResponse::Reply)
     }
 
     pub(super) async fn read(
-        mut self,
+        self,
         response: reqwest::Response,
         idle: Duration,
-        mut observation: Option<&mut crate::metering::Observation>,
-        mut capture: Option<&mut super::compaction::Capture>,
+        mut observation: Option<&mut Observation>,
+        mut capture: Option<&mut Capture>,
         sink: &mut DeltaSink<'_>,
     ) -> Result<ModelReply> {
         let content_type = response
@@ -122,40 +129,98 @@ impl Decoder {
             return Err(Error::Protocol("expected SSE text/event-stream"));
         }
         let mut stream = response.bytes_stream();
-        let mut lines = Lines::default();
-        let mut sse = Sse::default();
-        let mut remaining = MAX_WIRE_BYTES;
+        let mut body = Body::new(self, End::Protocol);
         while let Some(chunk) = tokio::time::timeout(idle, stream.next())
             .await
             .map_err(|_| Error::Timeout)?
         {
             let chunk = chunk.map_err(crate::transport)?;
-            if push_chunk(&mut lines, &mut remaining, &chunk, |line| {
-                let item = self.line(
-                    &mut sse,
-                    line,
-                    observation.as_deref_mut(),
-                    capture.as_deref_mut(),
-                )?;
-                // An Ollama done record must be the last record in the HTTP body.
-                Ok(emit(item, sink)? && !ndjson)
-            })? {
-                return self.finish();
+            if body.push(
+                &chunk,
+                observation.as_deref_mut(),
+                capture.as_deref_mut(),
+                sink,
+            )? {
+                break;
             }
         }
-        let trailing = lines.finish()?;
-        match self {
-            Self::Ollama(mut d) => {
-                if let Some(line) = trailing {
-                    emit(d.line_observed(&line, observation)?, sink)?;
-                }
-                return d.finish();
-            }
-            // Gemini has no [DONE]. Require finishReason and EOF between events.
-            Self::Gemini(d) if trailing.is_none() && !sse.has_pending_data() => return d.finish(),
-            _ => {}
+        body.finish(observation, sink)?.into_reply()
+    }
+}
+
+pub(super) enum End {
+    // Stock HTTP can stop at an SSE terminal without waiting on a live socket.
+    Protocol,
+    // A restricted sender attests clean transport EOF separately.
+    Eof,
+}
+
+pub(super) struct Body {
+    decoder: Decoder,
+    end: End,
+    lines: Lines,
+    sse: Sse,
+    remaining: usize,
+    marker: bool,
+}
+
+impl Body {
+    pub(super) fn new(decoder: Decoder, end: End) -> Self {
+        Self {
+            decoder,
+            end,
+            lines: Lines::default(),
+            sse: Sse::default(),
+            remaining: MAX_WIRE_BYTES,
+            marker: false,
         }
-        Err(Error::Protocol("stream ended without its completion marker; partial output was not committed to context"))
+    }
+
+    pub(super) fn push(
+        &mut self,
+        chunk: &[u8],
+        mut observation: Option<&mut Observation>,
+        mut capture: Option<&mut Capture>,
+        sink: &mut DeltaSink<'_>,
+    ) -> Result<bool> {
+        let ndjson = matches!(self.decoder, Decoder::Ollama(_));
+        push_chunk(&mut self.lines, &mut self.remaining, chunk, |line| {
+            if self.marker {
+                return Err(Error::Protocol("data after provider completion"));
+            }
+            let item = self.decoder.line(
+                &mut self.sse,
+                line,
+                observation.as_deref_mut(),
+                capture.as_deref_mut(),
+            )?;
+            // Ollama validates every record, including any unterminated tail.
+            self.marker = emit(item, sink)? && !ndjson;
+            Ok(self.marker && matches!(self.end, End::Protocol))
+        })
+    }
+
+    pub(super) fn finish(
+        mut self,
+        observation: Option<&mut Observation>,
+        sink: &mut DeltaSink<'_>,
+    ) -> Result<DecodedResponse> {
+        if self.marker && matches!(self.end, End::Protocol) {
+            return self.decoder.finish();
+        }
+        let trailing = self.lines.finish()?;
+        if let Decoder::Ollama(d) = &mut self.decoder {
+            if let Some(line) = trailing {
+                emit(d.line_observed(&line, observation)?, sink)?;
+            }
+        } else if trailing.is_some()
+            || self.sse.has_pending_data()
+            // Gemini has no marker. Its decoder requires a settled finishReason.
+            || (!self.marker && !matches!(self.decoder, Decoder::Gemini(_)))
+        {
+            return Err(Error::Protocol("stream ended without its completion marker; partial output was not committed to context"));
+        }
+        self.decoder.finish()
     }
 }
 

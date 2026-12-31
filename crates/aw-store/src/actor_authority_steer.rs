@@ -997,7 +997,7 @@ mod tests {
         ));
         assert!(!dir.0.join("secrets/master.key").exists());
         let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
-        journal.begin(turn_start(&actor)).await?;
+        journal.begin(turn_start(&actor).into()).await?;
         store.host_agent_admission(&actor, &agent, &agent, crate::AgentAdmission::Held, None)?;
         let pending = prepare("pending")?;
         let accept = |fact: &AuthoritySteerFact| {
@@ -1055,7 +1055,7 @@ mod tests {
             .workspace_writer(&actor, None, &session.workspace_id)?
             .writer_epoch;
         let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
-        journal.begin(turn_start(&actor)).await?;
+        journal.begin(turn_start(&actor).into()).await?;
         let prepare = |id: &str| {
             store.prepare_steer_bounded(
                 &actor,

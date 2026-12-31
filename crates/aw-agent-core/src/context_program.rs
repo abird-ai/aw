@@ -876,9 +876,10 @@ mod tests {
     #[tokio::test]
     async fn original_owner_and_request_control_guard_native_programs() {
         use crate::{
-            Agent, AgentOptions, AuthoritySegment, CompletionFuture, DeltaSink, HistoryState,
-            JournalEntry, JournalFuture, Message, PendingContextCapture, PreparedContextBlocks,
-            Provider, Turn, TurnJournal, TurnStart,
+            AdmittedInputSource, Agent, AgentOptions, ContextRead, HistoryState, InvocationStart,
+            JournalAppend, JournalEntry, JournalFuture, ModelCall, ModelFuture, ModelOutput,
+            PendingContextCapture, PreparedContextBlocks, Provider, TurnAdmission, TurnJournal,
+            TurnSettlement,
         };
         use std::{
             future::pending,
@@ -892,12 +893,11 @@ mod tests {
 
         struct UnusedProvider(Arc<AtomicUsize>);
         impl Provider for UnusedProvider {
-            fn stream<'a>(
+            fn invoke<'a>(
                 &'a self,
-                _: &'a [Message],
-                _: &'a str,
-                _: &'a mut DeltaSink<'_>,
-            ) -> CompletionFuture<'a> {
+                _: ModelCall<'a>,
+                _: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Err(Error::Denied("unexpected provider entry")) })
             }
@@ -908,10 +908,9 @@ mod tests {
             admissions: Arc<AtomicUsize>,
         }
         impl TurnJournal for Journal {
-            fn prepare_context_for_segment<'a>(
+            fn prepare_context<'a>(
                 &'a self,
-                _: &'a InvocationIdentity,
-                _: Option<&'a AuthoritySegment>,
+                _: ContextRead<'a>,
             ) -> JournalFuture<'a, PreparedContextBlocks> {
                 Box::pin(async move {
                     let blocks = if self.invalid {
@@ -927,14 +926,24 @@ mod tests {
                     })
                 })
             }
-            fn begin<'a>(&'a self, _: TurnStart) -> JournalFuture<'a, ()> {
-                self.admissions.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(()) })
+            fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
+                Box::pin(async move {
+                    let (_, source) = input.into_plain()?;
+                    self.admissions.fetch_add(1, Ordering::SeqCst);
+                    Ok(source.into())
+                })
+            }
+            fn start_invocation(
+                &self,
+                _: u64,
+                _: InvocationStart,
+            ) -> JournalFuture<'_, JournalAppend> {
+                panic!("unexpected Turn invocation")
             }
             fn append<'a>(&'a self, _: u64, _: JournalEntry) -> JournalFuture<'a, ()> {
                 Box::pin(async { Ok(()) })
             }
-            fn finish<'a>(&'a self, _: Turn) -> JournalFuture<'a, ()> {
+            fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
                 Box::pin(async { Ok(()) })
             }
             fn acknowledge<'a>(&'a self, _: String) -> JournalFuture<'a, ()> {

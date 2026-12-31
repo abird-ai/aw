@@ -4,9 +4,9 @@ use crate::{
 };
 use aw_agent_core::{
     budget::{ChatBudget, ChatLimit, ChatScope, Period},
-    AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, JournalEntry, Message,
-    PrincipalId, Role, ToolCall, ToolEffect, ToolRecord, ToolSourceEvidence, ToolStatus,
-    TurnJournal, TurnStart,
+    AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, InvocationStart,
+    JournalEntry, Message, PrincipalId, Role, ToolCall, ToolEffect, ToolRecord, ToolSourceEvidence,
+    ToolStatus, TurnJournal, TurnStart,
 };
 use rusqlite::TransactionBehavior;
 use sha2::{Digest, Sha256};
@@ -149,12 +149,15 @@ async fn reservation_fences_foreground_and_transfers_only_to_the_original_begin(
         assert_eq!(audit_counts(), before);
         assert!(reserve(&owner, &queued, "input-a").unwrap().is_none());
         assert!(reserve(&peer, &foreground, "input-b").unwrap().is_none());
-        assert!(peer_journal.begin(start("original")).await.is_err());
+        assert!(peer_journal.begin(start("original").into()).await.is_err());
         // Even a foreground caller with the exact session, branch, Turn and prompt
         // must supply the claim's native permit.
-        assert!(queued_journal.begin(start("original")).await.is_err());
+        assert!(queued_journal
+            .begin(start("original").into())
+            .await
+            .is_err());
         assert!(permit
-            .run(queued_journal.begin(start("substituted")))
+            .run(queued_journal.begin(start("substituted").into()))
             .await
             .is_err());
         assert_eq!(run_count(), 0);
@@ -169,7 +172,7 @@ async fn reservation_fences_foreground_and_transfers_only_to_the_original_begin(
     stale.0.release_unused().unwrap();
     let current = reserve(&owner, &queued, "input-a").unwrap().unwrap();
     assert!(stale
-        .run(queued_journal.begin(start("original")))
+        .run(queued_journal.begin(start("original").into()))
         .await
         .is_err());
     assert!(reserve(&peer, &foreground, "input-b").unwrap().is_none());
@@ -178,19 +181,22 @@ async fn reservation_fences_foreground_and_transfers_only_to_the_original_begin(
         .run(async {
             // Same actor, prompt and Turn, but a different valid provider selection.
             assert!(matches!(
-                queued_journal.begin(alternate.clone()).await,
+                queued_journal.begin(alternate.clone().into()).await,
                 Err(aw_agent_core::Error::Denied(
                     "queued Input root reservation differs from original admission"
                 ))
             ));
             assert_eq!(run_count(), 0);
             assert!(reserve(&peer, &foreground, "input-b").unwrap().is_none());
-            queued_journal.begin(start("original")).await.unwrap();
+            queued_journal
+                .begin(start("original").into())
+                .await
+                .unwrap();
         })
         .await;
     assert_eq!(run_count(), 1);
     assert!(reserve(&peer, &foreground, "input-b").unwrap().is_none());
-    assert!(peer_journal.begin(start("original")).await.is_err());
+    assert!(peer_journal.begin(start("original").into()).await.is_err());
     assert_eq!(run_count(), 1);
 
     // A tool intent survives its owner. Recovery ends the Run, but the shared
@@ -227,7 +233,7 @@ async fn reservation_fences_foreground_and_transfers_only_to_the_original_begin(
     drop(owner);
     peer.recover().unwrap();
     assert!(reserve(&peer, &foreground, "input-b").is_err());
-    assert!(peer_journal.begin(start("original")).await.is_err());
+    assert!(peer_journal.begin(start("original").into()).await.is_err());
     let (_, recovered) = peer
         .activate(&identity.actor, &queued.0.id, &queued.1.id)
         .unwrap();
@@ -239,7 +245,9 @@ async fn reservation_fences_foreground_and_transfers_only_to_the_original_begin(
     let next = reserve_with_identity(&peer, &foreground, "input-b", &alternate.identity)
         .unwrap()
         .unwrap();
-    next.run(peer_journal.begin(alternate)).await.unwrap();
+    next.run(peer_journal.begin(alternate.into()))
+        .await
+        .unwrap();
     assert_eq!(run_count(), 2);
 }
 
@@ -306,13 +314,16 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
     assert!(!wait.blocked().unwrap());
     assert!(b_journal.next_chat_budget_block().unwrap().is_none());
     b_journal
-        .begin(TurnStart {
-            identity: other.clone(),
-            ..start.clone()
-        })
+        .begin(
+            TurnStart {
+                identity: other.clone(),
+                ..start.clone()
+            }
+            .into(),
+        )
         .await
         .unwrap();
-    permit.run(a_journal.begin(start)).await.unwrap();
+    permit.run(a_journal.begin(start.into())).await.unwrap();
     // The same Turn number and prompt on the other root have no queued admission.
     assert_eq!(admitted(&a, "input-a"), Some(true));
     assert_eq!(admitted(&a, "input-b"), Some(false));
@@ -334,24 +345,12 @@ async fn independent_root_can_start_while_an_unrelated_claim_is_reserved() {
         .unwrap();
     assert_eq!(roots, 2);
     // Both admitted roots can spend their own provisionally held slot.
-    let start = JournalEntry::InvocationStarted {
-        ordinal: 1,
-        identity: who,
-        tool_declarations: None,
-    };
     let (left, right) = tokio::join!(
-        a_journal.append(1, start.clone()),
-        b_journal.append(
-            1,
-            JournalEntry::InvocationStarted {
-                ordinal: 1,
-                identity: other,
-                tool_declarations: None,
-            }
-        )
+        a_journal.start_invocation(1, InvocationStart::new(1, who, None).unwrap()),
+        b_journal.start_invocation(1, InvocationStart::new(1, other, None).unwrap()),
     );
-    left.unwrap();
-    right.unwrap();
+    left.unwrap().require_commit().unwrap();
+    right.unwrap().require_commit().unwrap();
     assert!(matches!(
         b_journal.next_chat_budget_block().unwrap().unwrap().reason,
         aw_agent_core::Error::Limit("User chat attempt budget exhausted")
@@ -467,7 +466,7 @@ async fn crash_releases_pre_intent_hold_but_overrun_survives_reset() -> aw_agent
     let (session, branch) = store.create(&actor, "recovery", binding(Path::new("/project")))?;
     let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
     let mut turn = crate::harness_binding::tests::turn_start(&actor);
-    journal.begin(turn.clone()).await?;
+    journal.begin(turn.clone().into()).await?;
     let pending = owner.status(&journal)?;
     assert_eq!(pending.balances[1].held, 60);
     assert!(pending.block.unwrap().awaiting_settlement);
@@ -477,13 +476,12 @@ async fn crash_releases_pre_intent_hold_but_overrun_survives_reset() -> aw_agent
     let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
     assert_eq!(owner.status(&journal)?.balances[1].available, Some(100));
     turn.turn_id = 2;
-    let intent = JournalEntry::InvocationStarted {
-        ordinal: 1,
-        identity: turn.identity.clone(),
-        tool_declarations: None,
-    };
-    journal.begin(turn).await?;
-    journal.append(2, intent).await?;
+    let intent = InvocationStart::new(1, turn.identity.clone(), None)?;
+    journal.begin(turn.into()).await?;
+    journal
+        .start_invocation(2, intent)
+        .await?
+        .require_commit()?;
     drop(journal);
     store.recover()?;
 
@@ -524,19 +522,18 @@ async fn zero_bound_cannot_hide_missing_lifetime_spend() -> aw_agent_core::Resul
     let state = StateDir::new();
     let actor = PrincipalId::new("local")?;
     let mut turn = crate::harness_binding::tests::turn_start(&actor);
-    let intent = JournalEntry::InvocationStarted {
-        ordinal: 1,
-        identity: turn.identity.clone(),
-        tool_declarations: None,
-    };
+    let intent = InvocationStart::new(1, turn.identity.clone(), None)?;
     let original = [store_budget(ChatLimit::Tokens(60), Period::Total)];
     let (session, branch) = {
         let store = SessionStore::open(&state.0)?;
         let _owner = store.install_bounded_chat_budgets(&original, spend(60, 0))?;
         let (session, branch) = store.create(&actor, "history", binding(&state.0))?;
         let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
-        journal.begin(turn.clone()).await?;
-        journal.append(1, intent.clone()).await?;
+        journal.begin(turn.clone().into()).await?;
+        journal
+            .start_invocation(1, intent.clone())
+            .await?
+            .require_commit()?;
         (session, branch)
     };
     {
@@ -559,8 +556,11 @@ async fn zero_bound_cannot_hide_missing_lifetime_spend() -> aw_agent_core::Resul
         let store = SessionStore::open(&state.0)?;
         let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
         turn.turn_id = 2;
-        journal.begin(turn).await?;
-        journal.append(2, intent).await?;
+        journal.begin(turn.into()).await?;
+        journal
+            .start_invocation(2, intent)
+            .await?
+            .require_commit()?;
     }
     let store = SessionStore::open(&state.0)?;
     let mut rules = [
@@ -614,15 +614,11 @@ async fn competing_roots_hold_unknown_chat_spend_until_settled() -> aw_agent_cor
         prompt: "original".into(),
         identity: identity(&actor),
     };
-    let start = |ordinal| JournalEntry::InvocationStarted {
-        ordinal,
-        identity: identity(&actor),
-        tool_declarations: None,
-    };
+    let start = |ordinal| InvocationStart::new(ordinal, identity(&actor), None).unwrap();
     // Both token reservations fit, but two $0.60 holds exceed $1.
-    let (winner, waiting) = match tokio::join!(a.begin(turn()), b.begin(turn())) {
-        (Ok(()), Err(Error::Limit(_))) => (&a, &b),
-        (Err(Error::Limit(_)), Ok(())) => (&b, &a),
+    let (winner, waiting) = match tokio::join!(a.begin(turn().into()), b.begin(turn().into())) {
+        (Ok(_), Err(Error::Limit(_))) => (&a, &b),
+        (Err(Error::Limit(_)), Ok(_)) => (&b, &a),
         results => panic!("expected one reservation: {results:?}"),
     };
     let opening = owner.status(waiting)?;
@@ -630,7 +626,10 @@ async fn competing_roots_hold_unknown_chat_spend_until_settled() -> aw_agent_cor
         (opening.balances[0].spent, opening.balances[0].held),
         (0, 600_000)
     );
-    winner.append(1, start(1)).await?;
+    winner
+        .start_invocation(1, start(1))
+        .await?
+        .require_commit()?;
 
     // The other root is parked behind the live invocation's $0.60 hold.
     let block = waiting.next_chat_budget_block()?.unwrap();
@@ -683,14 +682,17 @@ async fn competing_roots_hold_unknown_chat_spend_until_settled() -> aw_agent_cor
         (usd.spent, usd.held, usd.available),
         (0, 600_000, Some(400_000))
     );
-    assert!(matches!(waiting.begin(turn()).await, Err(Error::Limit(_))));
+    assert!(matches!(
+        waiting.begin(turn().into()).await,
+        Err(Error::Limit(_))
+    ));
 
     settle(ChatSpend {
         usd_micros: None,
         ..actual
     })?;
     assert!(matches!(
-        waiting.begin(turn()).await,
+        waiting.begin(turn().into()).await,
         Err(Error::Limit("chat USD budget exhausted or reserved"))
     ));
     settle(actual)?;
@@ -701,11 +703,14 @@ async fn competing_roots_hold_unknown_chat_spend_until_settled() -> aw_agent_cor
     settle(actual)?;
     // Settling spend doesn't make the unknown provider result safe to retry.
     assert!(matches!(
-        winner.append(1, start(2)).await,
+        winner.start_invocation(1, start(2)).await,
         Err(Error::Denied(_))
     ));
-    waiting.begin(turn()).await?;
-    waiting.append(1, start(1)).await?;
+    waiting.begin(turn().into()).await?;
+    waiting
+        .start_invocation(1, start(1))
+        .await?
+        .require_commit()?;
     waiting.append(1, unknown).await?;
     owner.settle(waiting.session_id(), 1, 1, actual)?;
     // $0.70 remains, but only 40 tokens.
@@ -770,11 +775,14 @@ async fn late_chat_settlement_debits_only_the_original_windows() -> aw_agent_cor
         let (session, branch) = store.create(&actor, "interrupted", binding(&state.0))?;
         let (_, journal) = store.activate(&actor, &session.id, &branch.id)?;
         journal
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "original".into(),
-                identity: identity(&actor),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "original".into(),
+                    identity: identity(&actor),
+                }
+                .into(),
+            )
             .await?;
         // Seed the immutable intent one microsecond before midnight. Lose
         // the owner before any result, leaving recovery to classify it.
@@ -1080,7 +1088,7 @@ async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> 
         identity: who,
     };
     assert!(journal.input_activity()?.accepted_executions.is_empty());
-    permit.run(journal.begin(start.clone())).await?;
+    permit.run(journal.begin(start.clone().into())).await?;
     assert_eq!(
         journal.input_activity()?.accepted_executions[&queue_id].status,
         crate::TurnStatus::Running
@@ -1216,7 +1224,7 @@ async fn keyed_child_turn_rechecks_source_access() -> aw_agent_core::Result<()> 
         panic!("unexpected replay of a fresh key")
     };
     journal
-        .finish(crate::harness_binding::tests::completed(&start))
+        .finish(crate::harness_binding::tests::completed(&start).into())
         .await?;
     store.actor_input_transition(&actor, &input, Dispatching, Settled)?;
     store.actor_queue_finalize(&actor, &input)?;
@@ -1266,11 +1274,11 @@ async fn unreserved_child_turn_preserves_only_settled_observation() -> aw_agent_
     };
     let cancellable = || store.cancellable_child_turn(&actor, &origin, keys);
     // Older Runs lack a committed link to the original queue reservation.
-    journal.begin(start.clone()).await?;
+    journal.begin(start.clone().into()).await?;
     assert!(store.created_turn(&actor, &origin, &key).is_err());
     assert!(cancellable().is_err());
     journal
-        .finish(crate::harness_binding::tests::completed(&start))
+        .finish(crate::harness_binding::tests::completed(&start).into())
         .await?;
     store.actor_input_transition(
         &actor,

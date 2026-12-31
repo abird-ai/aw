@@ -294,27 +294,56 @@ fn time_order(a: Option<SystemTime>, b: Option<SystemTime>) -> Ordering {
         (None, None) => Ordering::Equal,
     }
 }
+const RANK_CAP: usize = 16_384;
+
+/// Only for offset-based result units. A continuation must admit another
+/// request of the same size, not merely fit in a usize.
+#[derive(Clone, Copy)]
+pub(crate) struct OffsetWindow {
+    offset: usize,
+    limit: usize,
+    cap: usize,
+}
+impl OffsetWindow {
+    pub(crate) fn new(offset: usize, limit: usize, cap: usize) -> Option<Self> {
+        ((1..=MAX_DISCOVERY_LIMIT).contains(&limit) && offset.checked_add(limit)? <= cap)
+            .then_some(Self { offset, limit, cap })
+    }
+
+    pub(crate) fn next(self, emitted: usize) -> Option<usize> {
+        if !(1..=self.limit).contains(&emitted) {
+            return None;
+        }
+        let next = self.offset + emitted;
+        Self::new(next, self.limit, self.cap).map(|_| next)
+    }
+
+    fn continuation(self, emitted: usize, more: bool, progress: &mut Progress) -> Option<usize> {
+        if !more {
+            return None;
+        }
+        let next = self.next(emitted);
+        if next.is_none() {
+            progress.directory_budget = true;
+        }
+        next
+    }
+}
+
 pub struct Selection {
     heap: BinaryHeap<Ranked>,
     sort: Sort,
-    offset: usize,
-    limit: usize,
+    window: OffsetWindow,
     pub more: bool,
 }
 impl Selection {
     pub fn new(sort: Sort, offset: usize, limit: usize) -> Result<Self, &'static str> {
-        if limit == 0
-            || limit > MAX_DISCOVERY_LIMIT
-            || offset.checked_add(limit).is_none()
-            || offset + limit > 16_384
-        {
-            return Err("discovery offset/limit exceeds bounded work");
-        }
+        let window = OffsetWindow::new(offset, limit, RANK_CAP)
+            .ok_or("discovery offset/limit exceeds bounded work")?;
         Ok(Self {
             heap: BinaryHeap::new(),
             sort,
-            offset,
-            limit,
+            window,
             more: false,
         })
     }
@@ -323,7 +352,7 @@ impl Selection {
             entry,
             sort: self.sort,
         };
-        let cap = self.offset + self.limit;
+        let cap = self.window.offset + self.window.limit;
         if self.heap.len() < cap {
             self.heap.push(ranked);
         } else {
@@ -335,21 +364,28 @@ impl Selection {
         }
     }
     pub fn finish(self) -> (Vec<Entry>, bool) {
-        let mut all = self.heap.into_sorted_vec();
-        let more = self.more || all.len() > self.offset + self.limit;
-        let start = self.offset.min(all.len());
-        let take = (all.len() - start).min(self.limit);
-        let result = all.drain(start..start + take).map(|v| v.entry).collect();
-        (result, more)
+        let result = self
+            .heap
+            .into_sorted_vec()
+            .into_iter()
+            .skip(self.window.offset)
+            .map(|v| v.entry)
+            .collect();
+        (result, self.more)
     }
 }
 pub fn safe_label(path: &str) -> String {
+    label(path).into_owned()
+}
+pub(crate) fn label(path: &str) -> std::borrow::Cow<'_, str> {
     if path.chars().any(char::is_control)
         || path.contains([':', '\\', '"'])
         || path.starts_with(char::is_whitespace)
         || path.ends_with(char::is_whitespace)
     {
-        serde_json::to_string(path).unwrap_or_else(|_| "\"<invalid-path>\"".into())
+        serde_json::to_string(path)
+            .unwrap_or_else(|_| "\"<invalid-path>\"".into())
+            .into()
     } else {
         path.into()
     }
@@ -399,7 +435,7 @@ pub fn render_line(entry: &Entry, display: &str, meta: &[MetaKey]) -> String {
         line.push_str(&rendered);
     }
     line.push_str("  ");
-    line.push_str(&safe_label(display));
+    line.push_str(&label(display));
     line.push('\n');
     line
 }
@@ -412,32 +448,52 @@ pub fn render(
     progress: Progress,
     max_bytes: usize,
 ) -> (String, bool) {
+    // The standalone projection has no requested limit or error channel.
+    // Report an unrepresentable page as truncated, never as complete.
+    let Some(window) = OffsetWindow::new(offset, entries.len().max(1), RANK_CAP) else {
+        return (String::new(), true);
+    };
+    match render_checked(
+        entries,
+        display_path,
+        meta,
+        window,
+        more,
+        progress,
+        max_bytes,
+    ) {
+        Ok((content, next, progress)) => (content, next.is_some() || progress.incomplete()),
+        Err(_) => (String::new(), true),
+    }
+}
+
+fn render_checked(
+    entries: &[Entry],
+    display_path: impl Fn(&Entry) -> &str,
+    meta: &[MetaKey],
+    window: OffsetWindow,
+    more: bool,
+    mut progress: Progress,
+    max_bytes: usize,
+) -> Result<(String, Option<usize>, Progress), &'static str> {
     let mut result = String::new();
     let ceiling = max_bytes.min(MAX_RENDER_BYTES);
-    let mut emitted = 0usize;
-    let reserve = 128usize.min(ceiling);
+    let budget = ceiling.saturating_sub(status::QUERY_RESERVE);
+    let mut emitted = 0;
     for entry in entries {
         let line = render_line(entry, display_path(entry), meta);
-        if result
-            .len()
-            .saturating_add(line.len())
-            .saturating_add(reserve)
-            > ceiling
-        {
+        if line.len() > budget - result.len() {
+            if emitted == 0 {
+                return Err("first discovery entry exceeds result ceiling; narrow query");
+            }
             break;
         }
         result.push_str(&line);
         emitted += 1;
     }
-    let paged = more || emitted < entries.len();
-    let next = paged.then(|| offset + emitted);
-    let reasons = progress.reasons();
-    if let Some(status) = status::query(next, reasons.as_deref()) {
-        if result.len() + status.len() <= ceiling {
-            result.push_str(&status);
-        }
-    }
-    (result, paged || progress.incomplete())
+    let next = window.continuation(emitted, more || emitted < entries.len(), &mut progress);
+    status::append_query(&mut result, next, progress.reasons().as_deref(), ceiling)?;
+    Ok((result, next, progress))
 }
 #[cfg(test)]
 mod tests {
@@ -465,6 +521,24 @@ mod tests {
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
             ["c", "a"]
         );
+    }
+    #[test]
+    fn rank_exhaustion_is_incomplete_not_an_unrequestable_offset() {
+        let last = OffsetWindow::new(RANK_CAP - 1, 1, RANK_CAP).unwrap();
+        let (text, next, progress) = render_checked(
+            &[entry("a", 1)],
+            |e| &e.path,
+            &[],
+            last,
+            true,
+            Progress::default(),
+            512,
+        )
+        .unwrap();
+        assert_eq!(text, "f  a\nincomplete budget\n");
+        assert!(next.is_none() && progress.directory_budget);
+        assert!(Selection::new(Sort::Path, RANK_CAP, 1).is_err());
+        assert!(Selection::new(Sort::Path, usize::MAX, 1).is_err());
     }
     #[test]
     fn host_result_budget_is_not_clamped_to_aw_product_default() {

@@ -21,6 +21,7 @@ pub mod event_handler;
 pub mod event_type;
 pub mod extension;
 pub mod extension_registry;
+mod generation;
 pub mod harness;
 pub mod hook_registry;
 /// One typed nonblocking Next/Defer hook service; no alternate Agent engine.
@@ -28,8 +29,10 @@ pub mod hooks;
 pub mod input_history;
 pub mod instructions;
 pub mod journal;
+pub mod json;
 pub mod limits;
 pub mod loop_strategy_registry;
+mod messages;
 #[cfg(feature = "structured-output")]
 mod output_schema;
 #[cfg(feature = "structured-output")]
@@ -54,13 +57,14 @@ pub use accounts::{
     AccountDescriptor, AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity,
     PrincipalId, ProviderAccounts, ProviderComponent, ProviderSelection, SelectionReader,
 };
-pub use agent::{Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOptions};
 pub use agent::{
-    NativeAgentState, NativeReadPort, NativeStateOwner, NativeStateWriter, NativeToolWrite,
+    Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOptions, Proposal, Round,
+    RoundPolicy,
+};
+pub use agent::{
+    NativeAgentState, NativeReadPort, NativeStateOwner, NativeStateWriter, NativeToolCall,
     PreparedNativeRead,
 };
-/// Borrowed original dispatch for a journaled native call requiring approval.
-pub type NativeToolCall<'a> = NativeToolWrite<'a>;
 pub use auxiliary::{
     AuxiliaryExecutor, AuxiliaryHookStages, AuxiliaryInput, AuxiliaryJournal, AuxiliaryKind,
     AuxiliaryPrompt, AuxiliaryResult, LiveAuxiliaryContext, MAX_AUXILIARY_OUTPUT,
@@ -96,14 +100,19 @@ pub use extension::{DecisionKind, DecisionPhase, Hook, HookContext, HookEvent, H
 pub use extension_registry::{
     Extension, ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot, ExtensionUpdate,
 };
+#[cfg(feature = "prompt-image")]
+pub use generation::MediaRef;
+pub use generation::{Answer, ContentType, Generate, Generation, ModelOutput, OutputSpec, Part};
 pub use harness::{FrozenHarnessInstallation, HarnessExecutionPin, HarnessExecutionScope};
 pub use hook_registry::{HookDescriptor, HookKey, HookRegistry, HookRegistryReader};
 pub use instructions::{
     InstructionFuture, InstructionHook, InstructionInput, InstructionProgram, InstructionProjection,
 };
 pub use journal::{
-    AuthorityBoundaryKind, AuthoritySegment, AuthoritySegmentEvidence, HistoryState, JournalEntry,
-    JournalFuture, ModelInvocationAdmission, ToolSourceEvidence, TurnJournal, TurnStart,
+    AdmittedInputSource, AuthorityBoundaryKind, AuthoritySegment, AuthoritySegmentEvidence,
+    ContextCheck, ContextRead, HistoryState, InvocationStart, JournalAppend, JournalEntry,
+    JournalFuture, ModelInvocationAdmission, ToolSourceEvidence, TurnAdmission, TurnJournal,
+    TurnSettlement, TurnStart,
 };
 pub use loop_strategy_registry::{
     LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey, LoopStrategyRegistry,
@@ -111,11 +120,12 @@ pub use loop_strategy_registry::{
 };
 #[cfg(feature = "prompt-image")]
 pub use provider::PromptPart;
-pub use provider::{CompletionFuture, DeltaSink, Provider, TurnOptions};
 pub use provider::{
-    DelegatedBinding, InvocationContext, InvocationScope, InvocationScopeLifecycle, ModelFuture,
-    ModelReply,
+    CallBatch, DelegatedBinding, Finish, GenerationSettings, InputDescriptor, InvocationContext,
+    InvocationScope, InvocationScopeLifecycle, ModelCall, ModelFuture, ModelIntent, ModelReply,
+    ModelRequest, RequestSupport, RetryKind,
 };
+pub use provider::{DeltaSink, Provider, TurnOptions};
 pub use registry::{ComponentVersion, DriverRegistration, DriverVersion, SchemaRegistration};
 pub use retry::{
     RetryPolicy as PreDispatchRetryPolicy, MAX_PRE_DISPATCH_RETRIES, MAX_PROVIDER_ATTEMPTS_PER_TURN,
@@ -144,7 +154,7 @@ pub use state_registry::{
 };
 pub use tool::{
     AuthoredReadRequest, AuthoredReadScope, ExecutionOwnershipLease, ExecutionOwnershipScope,
-    NativeToolInspection, NativeToolVisibility, Tool, ToolCall, ToolContext,
+    NativeToolApproval, NativeToolInspection, NativeToolVisibility, Tool, ToolCall, ToolContext,
     ToolDeclarationEvidence, ToolEffect, ToolFuture, ToolOutput, ToolParallelism, ToolPolicy,
     ToolPolicyLifecycle, ToolRecord, ToolRegistry, ToolRevisionPolicy, ToolSelection, ToolSource,
     ToolSpec, ToolStatus, ToolVisibilityScope,
@@ -159,65 +169,7 @@ pub use vault_provider::{
     VaultProviderRegistry, VaultProviderRegistryReader,
 };
 
-/// Revalidate the complete provider-bound context after trusted extensions.
-/// Byte budgets are explicit, not a claim about a model's tokenizer/window.
-pub fn validate_messages(messages: &[Message]) -> Result<()> {
-    if messages.is_empty() || messages.len() > limits::MAX_MESSAGES {
-        return Err(Error::Limit("context must contain 1..1024 messages"));
-    }
-    let bytes = messages
-        .iter()
-        .try_fold(0usize, |n, m| n.checked_add(m.context_bytes()))
-        .ok_or(Error::Limit("context size overflow"))?;
-    if bytes > limits::MAX_CONTEXT_BYTES {
-        return Err(Error::Limit(
-            "local context limit reached; use /new (no hidden truncation)",
-        ));
-    }
-    let mut pending = std::collections::BTreeSet::new();
-    for message in messages {
-        if message.role == Role::Tool {
-            if !message.tool_calls.is_empty() || message.provider_context.is_some() {
-                return Err(Error::Protocol(
-                    "tool results contain invalid assistant-only fields",
-                ));
-            }
-            let id = message
-                .tool_call_id
-                .as_deref()
-                .ok_or(Error::Protocol("tool result missing call ID"))?;
-            if !pending.remove(id) {
-                return Err(Error::Protocol("orphan/duplicate tool result"));
-            }
-        } else {
-            if message.tool_call_id.is_some()
-                || (message.role != Role::Assistant && message.provider_context.is_some())
-            {
-                return Err(Error::Protocol(
-                    "unexpected tool/private fields on context message",
-                ));
-            }
-            if !pending.is_empty() {
-                return Err(Error::Protocol("incomplete tool batch in context"));
-            }
-            if !message.tool_calls.is_empty() && message.role != Role::Assistant {
-                return Err(Error::Protocol("tool calls on non-assistant message"));
-            }
-            for call in &message.tool_calls {
-                call.validate_envelope()?;
-                if !pending.insert(call.id.clone()) {
-                    return Err(Error::Protocol("duplicate tool call"));
-                }
-            }
-        }
-    }
-    if !pending.is_empty() {
-        return Err(Error::Protocol(
-            "missing tool results in provider-bound context",
-        ));
-    }
-    Ok(())
-}
+pub use messages::{validate_messages, OrderedMessages};
 
 pub mod context;
 pub use context::{

@@ -246,13 +246,12 @@ impl Funding {
         &self,
         journal: &SessionHandle,
         turn: u64,
-        ordinal: u32,
-        identity: &aw_agent_core::InvocationIdentity,
-        declarations: &Option<aw_agent_core::ToolDeclarationEvidence>,
+        start: aw_agent_core::InvocationStart,
     ) -> Result<()> {
         self.check()?;
         self.require_target(journal)?;
-        if turn != self.input.turn_id || identity != self.selection.identity() {
+        let ordinal = start.ordinal();
+        if turn != self.input.turn_id || start.identity() != self.selection.identity() {
             return Err(Error::Denied("sponsored start differs from selected Input"));
         }
         let offer = self.offer();
@@ -263,7 +262,9 @@ impl Funding {
             let binding = proposal.bind_in(&tx, &self.input)?;
             let (run, model) =
                 crate::journal::sponsored_attempt_in(&tx, &self.input, &binding, ordinal)?;
-            if &model.tool_declarations != declarations {
+            if &model.identity != start.identity()
+                || model.tool_declarations != start.tool_declarations()
+            {
                 return Err(Error::Denied("sponsored start changed model declarations"));
             }
             db(tx.commit())?;
@@ -286,6 +287,7 @@ impl Funding {
         self.check()?;
         let live = self.proposal(&offer)?;
         journal.start_reserved(
+            start,
             &ReservedStart {
                 run: &run,
                 input: &self.input,

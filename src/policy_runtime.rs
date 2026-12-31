@@ -287,11 +287,14 @@ mod tests {
             .unwrap();
         let identity = agent.default_identity().unwrap();
         handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "remote".into(),
-                identity,
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "remote".into(),
+                    identity,
+                }
+                .into(),
+            )
             .await
             .unwrap();
 

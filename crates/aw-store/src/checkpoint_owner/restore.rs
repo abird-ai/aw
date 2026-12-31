@@ -2811,14 +2811,17 @@ mod tests {
             needs_reconciliation: false,
         };
         handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "turn 1".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "turn 1".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
-        handle.finish(finish(1)).await.unwrap();
+        handle.finish(finish(1).into()).await.unwrap();
         let checkpoint = id("cp").unwrap();
         let anchors = SourceSet {
             coverage: SourceCoverage::Selected,
@@ -2871,11 +2874,14 @@ mod tests {
         };
         drop(reader);
         handle
-            .begin(TurnStart {
-                turn_id: 2,
-                prompt: "turn 2".into(),
-                identity: identity.clone(),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 2,
+                    prompt: "turn 2".into(),
+                    identity: identity.clone(),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let empty_auto = store
@@ -2884,7 +2890,7 @@ mod tests {
         assert_eq!(empty_auto.source_coverage, SourceCoverage::AutoAllRequired);
         assert_eq!(empty_auto.history_base_id, base.id);
         assert!(empty_auto.sources.is_empty());
-        handle.finish(finish(2)).await.unwrap();
+        handle.finish(finish(2).into()).await.unwrap();
         drop(handle);
         assert_eq!(
             store

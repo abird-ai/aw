@@ -423,12 +423,11 @@ async fn typed_declarations_and_executable_members_share_one_publication(
 
 struct NoInference;
 impl aw_agent_core::Provider for NoInference {
-    fn stream<'a>(
+    fn invoke<'a>(
         &'a self,
-        _: &'a [aw_agent_core::Message],
-        _: &'a str,
-        _: &'a mut aw_agent_core::DeltaSink<'_>,
-    ) -> aw_agent_core::CompletionFuture<'a> {
+        _: aw_agent_core::ModelCall<'a>,
+        _: &'a mut aw_agent_core::ModelOutput<'_>,
+    ) -> aw_agent_core::ModelFuture<'a> {
         panic!("metadata disclosure cannot run inference")
     }
 }

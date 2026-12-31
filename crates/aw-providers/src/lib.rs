@@ -7,7 +7,10 @@ pub mod metering;
 pub mod provider;
 mod request;
 pub use aw_agent_core::{Error, Message, Result};
-pub use provider::{HttpProvider, LazyHttpProvider};
+pub use provider::{
+    DecodedResponse, HttpProvider, LazyHttpProvider, PreparedRequest, ProposalFault,
+    ResponseDecoder, ResponseEvidence,
+};
 
 fn transport(error: reqwest::Error) -> Error {
     if error.is_timeout() {

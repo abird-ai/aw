@@ -64,8 +64,6 @@ use std::{
 
 const NODE_WORK_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const SHELL_RESULT_BYTES: usize = 4 * 1024;
-pub(crate) const CANCEL_COMMITTED_SNAPSHOT_UNAVAILABLE: &str =
-    "Job cancellation committed; snapshot unavailable; inspect before retry";
 
 /// A node's causal scope follows its work, not the number of outstanding leases.
 /// Only separately admitted work with no inherited scope may construct a Graph.
@@ -393,13 +391,19 @@ pub(crate) struct PreparedCancelControl<'a> {
     _control: tokio::sync::MutexGuard<'a, ()>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CancelOutcome {
+    Recorded { changed: bool, revision: u64 },
+    CommittedWithoutSnapshot,
+}
+
 impl PreparedCancelControl<'_> {
     pub(crate) fn commit(
         self,
         id: &str,
         expected_revision: Option<u64>,
         committed: impl FnOnce(),
-    ) -> Result<(bool, Snapshot)> {
+    ) -> Result<CancelOutcome> {
         // Subscription holds transition_gate before checking authority. Never
         // wait for it while an outer Tool/Actor authority fence is held.
         let _transition = self.host.try_transition()?;
@@ -407,15 +411,17 @@ impl PreparedCancelControl<'_> {
             .host
             .commit_cancel_intent(id, expected_revision, committed)?
         {
-            CancelIntentOutcome::Unchanged(before) => Ok((false, before)),
-            CancelIntentOutcome::Accepted => {
-                let after = self
-                    .host
-                    .manager
-                    .get(id)
-                    .map_err(|_| Error::Transport(CANCEL_COMMITTED_SNAPSHOT_UNAVAILABLE))?;
-                Ok((true, after))
-            }
+            CancelIntentOutcome::Unchanged(before) => Ok(CancelOutcome::Recorded {
+                changed: false,
+                revision: before.sequence,
+            }),
+            CancelIntentOutcome::Accepted => Ok(match self.host.manager.get(id) {
+                Ok(after) => CancelOutcome::Recorded {
+                    changed: true,
+                    revision: after.sequence,
+                },
+                Err(_) => CancelOutcome::CommittedWithoutSnapshot,
+            }),
         }
     }
 }
@@ -3987,7 +3993,7 @@ impl JobHost {
                 )?;
                 return Err(error);
             }
-            Ok(ControlFlow::Continue(Ok((output, fact)))) => match graph_output(native, output) {
+            Ok(ControlFlow::Continue(Ok((output, fact)))) => match graph_output(output) {
                 Ok(result) => {
                     if !result.output.is_error {
                         observation = call.zip(fact);
@@ -4319,7 +4325,7 @@ mod tests {
     use super::*;
     use crate::{configure, LocalToolOptions, ToolMode};
     use aw_agent_core::{
-        Agent, AgentOptions, CompletionFuture, DeltaSink, Message, Provider, ToolEffect, ToolSource,
+        Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput, Provider, ToolEffect, ToolSource,
     };
     use std::{
         fs,
@@ -4456,12 +4462,7 @@ mod tests {
 
     struct UnusedProvider;
     impl Provider for UnusedProvider {
-        fn stream<'a>(
-            &'a self,
-            _messages: &'a [Message],
-            _model: &'a str,
-            _sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
             Box::pin(async {
                 Err(aw_agent_core::Error::Protocol(
                     "provider must not be called by JobHost fixture",
@@ -5332,7 +5333,7 @@ mod tests {
             Err(Error::Conflict("stale Job revision"))
         ));
         assert_eq!(host.manager.get(&id).unwrap().sequence, before.sequence);
-        let (changed, after) = host
+        let outcome = host
             .prepare_cancel_control()
             .await
             .commit(&id, Some(before.sequence), || {
@@ -5340,17 +5341,29 @@ mod tests {
                 signalled.store(true, Ordering::SeqCst);
             })
             .unwrap();
-        assert!(changed);
+        let revision = host.manager.get(&id).unwrap().sequence;
+        assert_eq!(
+            outcome,
+            CancelOutcome::Recorded {
+                changed: true,
+                revision
+            }
+        );
         assert!(signalled.load(Ordering::SeqCst));
-        let (changed, repeated) = host
+        let repeated = host
             .prepare_cancel_control()
             .await
-            .commit(&id, Some(after.sequence), || {
+            .commit(&id, Some(revision), || {
                 panic!("idempotent cancellation must not signal again")
             })
             .unwrap();
-        assert!(!changed);
-        assert_eq!(repeated.sequence, after.sequence);
+        assert_eq!(
+            repeated,
+            CancelOutcome::Recorded {
+                changed: false,
+                revision
+            }
+        );
     }
 
     #[tokio::test]
@@ -5366,10 +5379,7 @@ mod tests {
             host.manager.expire_terminal(&id).unwrap();
         });
         assert!(token.is_cancelled());
-        assert!(matches!(
-            result,
-            Err(Error::Transport(CANCEL_COMMITTED_SNAPSHOT_UNAVAILABLE))
-        ));
+        assert_eq!(result.unwrap(), CancelOutcome::CommittedWithoutSnapshot);
     }
 
     #[tokio::test]

@@ -3,8 +3,8 @@
 
 use aw::{actor_owner, agent_jobs, headless};
 use aw_agent_core::{
-    provider::{CompletionFuture, DeltaSink, Provider},
-    Agent, AgentOptions, CancellationToken, Error, Message, PrincipalId, Result, Turn,
+    Agent, AgentOptions, CancellationToken, Error, ModelCall, ModelFuture, ModelIntent,
+    ModelOutput, ModelReply, PrincipalId, Provider, RequestSupport, Result, Turn,
 };
 use aw_control::{
     AgentAdmission, AgentPermissions, AgentRef, Call, CancelJobRequest, ControlState,
@@ -36,12 +36,7 @@ impl Drop for Temp {
 
 struct WaitingProvider(Arc<Notify>);
 impl Provider for WaitingProvider {
-    fn stream<'a>(
-        &'a self,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a mut DeltaSink<'_>,
-    ) -> CompletionFuture<'a> {
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
             self.0.notify_one();
             std::future::pending().await
@@ -210,31 +205,32 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         Arc<Notify>,
     );
     impl Provider for Probe {
-        fn supports_tools(&self) -> bool {
-            true
+        fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+            intent.text(true)
         }
-        // The default stream_tools rejects any declarations. ToolMode::Off must
-        // remain off even for a provider that advertises Tool support.
-        fn stream<'a>(
+
+        fn invoke<'a>(
             &'a self,
-            msgs: &'a [Message],
-            _: &'a str,
-            sink: &'a mut DeltaSink<'_>,
-        ) -> CompletionFuture<'a> {
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
+        ) -> ModelFuture<'a> {
+            let messages = call.request().messages();
+            // ToolMode::Off must hold even when the provider advertises tool support.
+            assert!(call.request().tools().is_empty());
             Box::pin(async move {
-                let prompt = msgs
+                let prompt = messages
                     .iter()
                     .find(|m| m.role == aw_agent_core::Role::System)
                     .unwrap();
                 self.0
-                    .send((prompt.content.clone(), msgs.last().unwrap().content.clone()))
+                    .send((
+                        prompt.content.clone(),
+                        messages.last().unwrap().content.clone(),
+                    ))
                     .unwrap();
                 self.1.notified().await;
-                sink("custom result")?;
-                Ok(aw_agent_core::CompletionMeta {
-                    finish_reason: "stop".into(),
-                    usage: Default::default(),
-                })
+                out.text("custom result")?;
+                Ok(ModelReply::answer(Default::default()))
             })
         }
     }

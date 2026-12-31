@@ -6,9 +6,10 @@
 //! distributed resources or authority-bearing private-state custody.
 
 use aw_agent_core::{
-    CompactionPlan, Error, HistoryState, InvocationContext, InvocationIdentity, InvocationPurpose,
-    InvocationScope, JournalEntry, JournalFuture, Outcome, PrincipalId, Result, SummaryInput,
-    SummaryJournal, SummaryResult, ToolRecord, Turn, TurnJournal, TurnStart,
+    AdmittedInputSource, CompactionPlan, ContextCheck, Error, HistoryState, InvocationContext,
+    InvocationIdentity, InvocationPurpose, InvocationScope, InvocationStart, JournalAppend,
+    JournalEntry, JournalFuture, Outcome, PrincipalId, Result, SummaryInput, SummaryJournal,
+    SummaryResult, ToolRecord, Turn, TurnAdmission, TurnJournal, TurnSettlement, TurnStart,
 };
 use aw_store_api::{
     AgentBindingInfo, BranchInfo, PortableSession, PortableSessionSource, SessionBackend,
@@ -1469,33 +1470,258 @@ impl SessionCursor for JsonlCursor {
     }
 }
 
-impl TurnJournal for JsonlCursor {
-    fn validate_context(&self) -> JournalFuture<'_, ()> {
-        let this = self.clone();
-        Box::pin(async move {
-            let _gate = this.store.gate()?;
-            let loaded = this.store.load(&this.session)?;
-            if loaded.header.session.owner != this.owner {
-                return Err(Error::Denied("JSONL session owner changed"));
+// The same serial-attempt gate applies with or without a segmented admission.
+// This is a live writer check, not a new constraint on historical readers.
+fn next_invocation_ordinal(entries: &[JournalEntry]) -> Option<u32> {
+    let mut last = 0u32;
+    for entry in entries {
+        if let JournalEntry::InvocationStarted {
+            ordinal, identity, ..
+        } = entry
+        {
+            if !entries.iter().any(|finished| {
+                matches!(finished, JournalEntry::InvocationFinished { record }
+                    if record.ordinal == *ordinal && &record.identity == identity)
+            }) {
+                return None;
             }
-            Ok(())
-        })
+            last = last.max(*ordinal);
+        }
     }
+    last.checked_add(1)
+}
 
-    fn validate_context_as<'a>(
-        &'a self,
-        identity: &'a aw_agent_core::InvocationIdentity,
-    ) -> JournalFuture<'a, ()> {
-        let this = self.clone();
-        let identity = identity.clone();
+impl JsonlCursor {
+    fn append_entry(&self, turn_id: u64, entry: JournalEntry) -> Result<()> {
+        let _gate = self.store.gate()?;
+        let loaded = self.store.load(&self.session)?;
+        let pending = loaded
+            .pending
+            .ok_or(Error::Conflict("JSONL journal has no active turn"))?;
+        if pending.start.turn_id != turn_id {
+            return Err(Error::Conflict("JSONL journal turn changed"));
+        }
+        validate_entry_tool_declarations(&pending.entries, &entry)?;
+        // The shared validator owns Tool admission/settlement and prevents
+        // other journal work while an authored child is open.
+        aw_agent_core::journal::validate_tool_entry(&pending.entries, &entry).map_err(|error| {
+            if matches!(&entry, JournalEntry::ToolFinished { .. }) {
+                Error::Storage("JSONL tool result lacks exact unique durable effect intent")
+            } else {
+                error
+            }
+        })?;
+        match &entry {
+            JournalEntry::AuthoritySegmentStarted { segment } => {
+                segment.validate()?;
+                let unfinished_provider = next_invocation_ordinal(&pending.entries).is_none();
+                let mut open_tools = std::collections::BTreeSet::<String>::new();
+                for event in &pending.entries {
+                    match event {
+                        JournalEntry::ToolStarted { record, .. } => {
+                            open_tools.insert(record.call.id.clone());
+                        }
+                        JournalEntry::ToolFinished { record } => {
+                            open_tools.remove(&record.call.id);
+                        }
+                        _ => {}
+                    }
+                }
+                if unfinished_provider || !open_tools.is_empty() {
+                    return Err(Error::Conflict(
+                        "AuthoritySegment may advance only at a settled provider/tool boundary",
+                    ));
+                }
+                let prior = pending.entries.iter().filter_map(|entry| match entry {
+                    JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
+                    _ => None,
+                });
+                let mut last = 0u32;
+                for existing in prior {
+                    if existing.boundary_id == segment.boundary_id
+                        || existing.fingerprint == segment.fingerprint
+                    {
+                        return Err(Error::Denied(
+                            "AuthoritySegment boundary was already journaled",
+                        ));
+                    }
+                    last = last.max(existing.ordinal);
+                }
+                if segment.ordinal != last.saturating_add(1) {
+                    return Err(Error::Denied(
+                        "AuthoritySegment ordinal must advance exactly once",
+                    ));
+                }
+            }
+            JournalEntry::ModelInvocationAdmitted { admission } => {
+                admission.validate()?;
+                if admission.identity.actor != self.owner {
+                    return Err(Error::Denied(
+                        "ModelInvocationAdmission actor differs from Session owner",
+                    ));
+                }
+                let latest = pending
+                    .entries
+                    .iter()
+                    .rev()
+                    .find_map(|entry| match entry {
+                        JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
+                        _ => None,
+                    })
+                    .ok_or(Error::Denied(
+                        "ModelInvocationAdmission requires an AuthoritySegment",
+                    ))?;
+                if admission.authority_segment != latest.ordinal
+                    || admission.authority_fingerprint != latest.fingerprint
+                {
+                    return Err(Error::Denied(
+                        "ModelInvocationAdmission is not bound to current AuthoritySegment",
+                    ));
+                }
+                if pending.entries.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        JournalEntry::ModelInvocationAdmitted { admission: prior }
+                            if prior.ordinal == admission.ordinal
+                                || prior.invocation_id == admission.invocation_id
+                    )
+                }) {
+                    return Err(Error::Denied(
+                        "ModelInvocationAdmission identity already used",
+                    ));
+                }
+                if next_invocation_ordinal(&pending.entries) != Some(admission.ordinal) {
+                    return Err(Error::Denied(
+                        "ModelInvocationAdmission overlaps or skips a provider attempt",
+                    ));
+                }
+            }
+            JournalEntry::InvocationStarted {
+                ordinal,
+                identity,
+                tool_declarations,
+            } => {
+                if identity.actor != self.owner
+                    || loaded.header.session.owner != self.owner
+                    || next_invocation_ordinal(&pending.entries) != Some(*ordinal)
+                {
+                    return Err(Error::Denied("invalid JSONL invocation identity/ordinal"));
+                }
+                if pending
+                    .entries
+                    .iter()
+                    .any(|entry| matches!(entry, JournalEntry::AuthoritySegmentStarted { .. }))
+                {
+                    let admission = pending
+                        .entries
+                        .iter()
+                        .rev()
+                        .find_map(|entry| match entry {
+                            JournalEntry::ModelInvocationAdmitted { admission }
+                                if admission.ordinal == *ordinal =>
+                            {
+                                Some(admission)
+                            }
+                            _ => None,
+                        })
+                        .ok_or(Error::Denied(
+                            "segmented JSONL invocation lacks ModelInvocationAdmission",
+                        ))?;
+                    let segment = pending
+                        .entries
+                        .iter()
+                        .rev()
+                        .find_map(|entry| match entry {
+                            JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
+                            _ => None,
+                        })
+                        .ok_or(Error::Denied(
+                            "segmented JSONL invocation lacks current AuthoritySegment",
+                        ))?;
+                    if &admission.identity != identity
+                        || &admission.tool_declarations != tool_declarations
+                        || admission.authority_segment != segment.ordinal
+                        || admission.authority_fingerprint != segment.fingerprint
+                    {
+                        return Err(Error::Denied(
+                            "JSONL invocation differs from its segment-bound admission",
+                        ));
+                    }
+                }
+            }
+            JournalEntry::InvocationFinished { record } => {
+                let started = pending.entries.iter().any(|prior| {
+                    matches!(
+                        prior,
+                        JournalEntry::InvocationStarted { ordinal, identity, tool_declarations }
+                            if *ordinal == record.ordinal && identity == &record.identity
+                                && tool_declarations == &record.tool_declarations
+                    )
+                });
+                if !started {
+                    return Err(Error::Storage(
+                        "JSONL invocation result has no durable start intent",
+                    ));
+                }
+            }
+            JournalEntry::Assistant { message } => {
+                if message.role != aw_agent_core::Role::Assistant
+                    || message.provider_context.is_some()
+                {
+                    return Err(Error::Denied("invalid durable JSONL Assistant record"));
+                }
+            }
+            JournalEntry::ToolDenied { .. } | JournalEntry::ToolRevised { .. } => {}
+            JournalEntry::ToolStarted { source, .. } => {
+                if source
+                    .as_ref()
+                    .is_some_and(|source| source.claim_route.is_some())
+                {
+                    return Err(Error::Denied(
+                        "claim route evidence belongs to the original source journal",
+                    ));
+                }
+            }
+            JournalEntry::ToolFinished { .. } => {}
+        }
+        let required_version = if aw_agent_core::journal::entry_has_authored_tool(&entry) {
+            AUTHORED_TOOL_VERSION
+        } else if entry_tool_declarations(&entry).is_some() {
+            TOOL_DECLARATION_VERSION
+        } else {
+            VERSION
+        };
+        if loaded.header.version < required_version {
+            self.store.append(
+                &self.session,
+                &Record::FormatUpgraded {
+                    version: required_version,
+                },
+            )?;
+        }
+        self.store
+            .append(&self.session, &Record::Entry { turn_id, entry })
+    }
+}
+
+impl TurnJournal for JsonlCursor {
+    fn validate_context<'a>(&'a self, check: ContextCheck<'a>) -> JournalFuture<'a, ()> {
         Box::pin(async move {
-            if identity.actor != this.owner {
+            if check
+                .plain_identity()?
+                .is_some_and(|id| id.actor != self.owner)
+            {
                 return Err(Error::Denied("JSONL journal caller differs from owner"));
             }
-            let _gate = this.store.gate()?;
-            let loaded = this.store.load(&this.session)?;
-            if loaded.header.session.owner != this.owner {
+            let _gate = self.store.gate()?;
+            let loaded = self.store.load(&self.session)?;
+            if loaded.header.session.owner != self.owner {
                 return Err(Error::Denied("JSONL session owner changed"));
+            }
+            if let ContextCheck::Admitted { turn_id, .. } = check {
+                if loaded.pending.as_ref().map(|p| p.start.turn_id) != Some(turn_id) {
+                    return Err(Error::Conflict("JSONL journal turn changed"));
+                }
             }
             Ok(())
         })
@@ -1512,14 +1738,17 @@ impl TurnJournal for JsonlCursor {
         }))
     }
 
-    fn begin<'a>(&'a self, start: TurnStart) -> JournalFuture<'a, ()> {
-        let this = self.clone();
+    fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
         Box::pin(async move {
-            let _gate = this.store.gate()?;
-            if start.identity.actor != this.owner {
+            let (start, source) = input.into_plain()?;
+            let _gate = self.store.gate()?;
+            if start.identity.actor != self.owner {
                 return Err(Error::Denied("JSONL turn actor differs from session owner"));
             }
-            let loaded = this.store.load(&this.session)?;
+            let loaded = self.store.load(&self.session)?;
+            if loaded.header.session.owner != self.owner {
+                return Err(Error::Denied("JSONL session owner changed"));
+            }
             if loaded.pending.is_some() || loaded.history.needs_reconciliation {
                 return Err(Error::Conflict(
                     "JSONL session needs inspection before another model/tool action",
@@ -1530,255 +1759,30 @@ impl TurnJournal for JsonlCursor {
                     "JSONL session advanced; reload before submitting",
                 ));
             }
-            this.store
-                .append(&this.session, &Record::TurnStarted { start })
+            self.store
+                .append(&self.session, &Record::TurnStarted { start })?;
+            Ok(source.into())
         })
     }
 
     fn append<'a>(&'a self, turn_id: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
-        let this = self.clone();
+        if matches!(entry, JournalEntry::InvocationStarted { .. }) {
+            return Box::pin(async { Err(Error::Denied("invocation requires typed start")) });
+        }
+        Box::pin(async move { self.append_entry(turn_id, entry) })
+    }
+
+    fn start_invocation(
+        &self,
+        turn_id: u64,
+        start: InvocationStart,
+    ) -> JournalFuture<'_, JournalAppend> {
         Box::pin(async move {
-            let _gate = this.store.gate()?;
-            let loaded = this.store.load(&this.session)?;
-            let pending = loaded
-                .pending
-                .ok_or(Error::Conflict("JSONL journal has no active turn"))?;
-            if pending.start.turn_id != turn_id {
-                return Err(Error::Conflict("JSONL journal turn changed"));
+            if start.retry_projection().is_some() {
+                return Err(Error::Denied("JSONL does not support retry comparison"));
             }
-            validate_entry_tool_declarations(&pending.entries, &entry)?;
-            // The shared validator owns Tool admission/settlement and prevents
-            // other journal work while an authored child is open.
-            aw_agent_core::journal::validate_tool_entry(&pending.entries, &entry).map_err(
-                |error| {
-                    if matches!(&entry, JournalEntry::ToolFinished { .. }) {
-                        Error::Storage("JSONL tool result lacks exact unique durable effect intent")
-                    } else {
-                        error
-                    }
-                },
-            )?;
-            match &entry {
-                JournalEntry::AuthoritySegmentStarted { segment } => {
-                    segment.validate()?;
-                    let unfinished_provider = pending.entries.iter().any(|entry| match entry {
-                        JournalEntry::InvocationStarted {
-                            ordinal, identity, ..
-                        } => !pending.entries.iter().any(|finished| {
-                            matches!(
-                                finished,
-                                JournalEntry::InvocationFinished { record }
-                                    if record.ordinal == *ordinal
-                                        && &record.identity == identity
-                            )
-                        }),
-                        _ => false,
-                    });
-                    let mut open_tools = std::collections::BTreeSet::<String>::new();
-                    for event in &pending.entries {
-                        match event {
-                            JournalEntry::ToolStarted { record, .. } => {
-                                open_tools.insert(record.call.id.clone());
-                            }
-                            JournalEntry::ToolFinished { record } => {
-                                open_tools.remove(&record.call.id);
-                            }
-                            _ => {}
-                        }
-                    }
-                    if unfinished_provider || !open_tools.is_empty() {
-                        return Err(Error::Conflict(
-                            "AuthoritySegment may advance only at a settled provider/tool boundary",
-                        ));
-                    }
-                    let prior = pending.entries.iter().filter_map(|entry| match entry {
-                        JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
-                        _ => None,
-                    });
-                    let mut last = 0u32;
-                    for existing in prior {
-                        if existing.boundary_id == segment.boundary_id
-                            || existing.fingerprint == segment.fingerprint
-                        {
-                            return Err(Error::Denied(
-                                "AuthoritySegment boundary was already journaled",
-                            ));
-                        }
-                        last = last.max(existing.ordinal);
-                    }
-                    if segment.ordinal != last.saturating_add(1) {
-                        return Err(Error::Denied(
-                            "AuthoritySegment ordinal must advance exactly once",
-                        ));
-                    }
-                }
-                JournalEntry::ModelInvocationAdmitted { admission } => {
-                    admission.validate()?;
-                    if admission.identity.actor != this.owner {
-                        return Err(Error::Denied(
-                            "ModelInvocationAdmission actor differs from Session owner",
-                        ));
-                    }
-                    let latest = pending
-                        .entries
-                        .iter()
-                        .rev()
-                        .find_map(|entry| match entry {
-                            JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
-                            _ => None,
-                        })
-                        .ok_or(Error::Denied(
-                            "ModelInvocationAdmission requires an AuthoritySegment",
-                        ))?;
-                    if admission.authority_segment != latest.ordinal
-                        || admission.authority_fingerprint != latest.fingerprint
-                    {
-                        return Err(Error::Denied(
-                            "ModelInvocationAdmission is not bound to current AuthoritySegment",
-                        ));
-                    }
-                    if pending.entries.iter().any(|entry| {
-                        matches!(
-                            entry,
-                            JournalEntry::ModelInvocationAdmitted { admission: prior }
-                                if prior.ordinal == admission.ordinal
-                                    || prior.invocation_id == admission.invocation_id
-                        )
-                    }) {
-                        return Err(Error::Denied(
-                            "ModelInvocationAdmission identity already used",
-                        ));
-                    }
-                    let last_started = pending
-                        .entries
-                        .iter()
-                        .filter_map(|entry| match entry {
-                            JournalEntry::InvocationStarted { ordinal, .. } => Some(*ordinal),
-                            _ => None,
-                        })
-                        .max()
-                        .unwrap_or(0);
-                    let unfinished = pending.entries.iter().any(|entry| match entry {
-                        JournalEntry::InvocationStarted {
-                            ordinal, identity, ..
-                        } => !pending.entries.iter().any(|finished| {
-                            matches!(
-                                finished,
-                                JournalEntry::InvocationFinished { record }
-                                    if record.ordinal == *ordinal
-                                        && &record.identity == identity
-                            )
-                        }),
-                        _ => false,
-                    });
-                    if unfinished || admission.ordinal != last_started.saturating_add(1) {
-                        return Err(Error::Denied(
-                            "ModelInvocationAdmission overlaps or skips a provider attempt",
-                        ));
-                    }
-                }
-                JournalEntry::InvocationStarted {
-                    ordinal,
-                    identity,
-                    tool_declarations,
-                } => {
-                    if identity.actor != this.owner || *ordinal == 0 || *ordinal > 32 {
-                        return Err(Error::Denied("invalid JSONL invocation identity/ordinal"));
-                    }
-                    if pending
-                        .entries
-                        .iter()
-                        .any(|entry| matches!(entry, JournalEntry::AuthoritySegmentStarted { .. }))
-                    {
-                        let admission = pending
-                            .entries
-                            .iter()
-                            .rev()
-                            .find_map(|entry| match entry {
-                                JournalEntry::ModelInvocationAdmitted { admission }
-                                    if admission.ordinal == *ordinal =>
-                                {
-                                    Some(admission)
-                                }
-                                _ => None,
-                            })
-                            .ok_or(Error::Denied(
-                                "segmented JSONL invocation lacks ModelInvocationAdmission",
-                            ))?;
-                        let segment = pending
-                            .entries
-                            .iter()
-                            .rev()
-                            .find_map(|entry| match entry {
-                                JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
-                                _ => None,
-                            })
-                            .ok_or(Error::Denied(
-                                "segmented JSONL invocation lacks current AuthoritySegment",
-                            ))?;
-                        if &admission.identity != identity
-                            || &admission.tool_declarations != tool_declarations
-                            || admission.authority_segment != segment.ordinal
-                            || admission.authority_fingerprint != segment.fingerprint
-                        {
-                            return Err(Error::Denied(
-                                "JSONL invocation differs from its segment-bound admission",
-                            ));
-                        }
-                    }
-                }
-                JournalEntry::InvocationFinished { record } => {
-                    let started = pending.entries.iter().any(|prior| {
-                        matches!(
-                            prior,
-                            JournalEntry::InvocationStarted { ordinal, identity, tool_declarations }
-                                if *ordinal == record.ordinal && identity == &record.identity
-                                    && tool_declarations == &record.tool_declarations
-                        )
-                    });
-                    if !started {
-                        return Err(Error::Storage(
-                            "JSONL invocation result has no durable start intent",
-                        ));
-                    }
-                }
-                JournalEntry::Assistant { message } => {
-                    if message.role != aw_agent_core::Role::Assistant
-                        || message.provider_context.is_some()
-                    {
-                        return Err(Error::Denied("invalid durable JSONL Assistant record"));
-                    }
-                }
-                JournalEntry::ToolDenied { .. } | JournalEntry::ToolRevised { .. } => {}
-                JournalEntry::ToolStarted { source, .. } => {
-                    if source
-                        .as_ref()
-                        .is_some_and(|source| source.claim_route.is_some())
-                    {
-                        return Err(Error::Denied(
-                            "claim route evidence belongs to the original source journal",
-                        ));
-                    }
-                }
-                JournalEntry::ToolFinished { .. } => {}
-            }
-            let required_version = if aw_agent_core::journal::entry_has_authored_tool(&entry) {
-                AUTHORED_TOOL_VERSION
-            } else if entry_tool_declarations(&entry).is_some() {
-                TOOL_DECLARATION_VERSION
-            } else {
-                VERSION
-            };
-            if loaded.header.version < required_version {
-                this.store.append(
-                    &this.session,
-                    &Record::FormatUpgraded {
-                        version: required_version,
-                    },
-                )?;
-            }
-            this.store
-                .append(&this.session, &Record::Entry { turn_id, entry })
+            self.append_entry(turn_id, start.into_entry())?;
+            Ok(JournalAppend::Committed)
         })
     }
 
@@ -1801,19 +1805,21 @@ impl TurnJournal for JsonlCursor {
         })
     }
 
-    fn finish<'a>(&'a self, turn: Turn) -> JournalFuture<'a, ()> {
-        let this = self.clone();
+    fn finish<'a>(&'a self, end: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
+        // JSONL has no retry or private attribution store. The full factual Turn
+        // remains authoritative, including failed and interrupted attempts.
+        let (turn, _, _) = end.into_parts();
         Box::pin(async move {
-            let _gate = this.store.gate()?;
-            let loaded = this.store.load(&this.session)?;
+            let _gate = self.store.gate()?;
+            let loaded = self.store.load(&self.session)?;
             let pending = loaded
                 .pending
                 .ok_or(Error::Conflict("JSONL journal has no active turn"))?;
             validate_finished(&pending.start, &turn)?;
             validate_tool_declarations(&pending.entries, &turn)?;
             aw_agent_core::journal::validate_authored_projection(pending.entries, &turn)?;
-            this.store
-                .append(&this.session, &Record::TurnFinished { turn })
+            self.store
+                .append(&self.session, &Record::TurnFinished { turn })
         })
     }
 
@@ -1914,7 +1920,7 @@ mod tests {
             prompt: "hello".into(),
             identity: identity(actor.clone()),
         };
-        futures_lite::future::block_on(journal.begin(start)).unwrap();
+        futures_lite::future::block_on(journal.begin(start.into())).unwrap();
         let turn = Turn {
             id: 1,
             prompt: "hello".into(),
@@ -1930,7 +1936,7 @@ mod tests {
             context_messages: Vec::new(),
             needs_reconciliation: false,
         };
-        futures_lite::future::block_on(journal.finish(turn)).unwrap();
+        futures_lite::future::block_on(journal.finish(turn.into())).unwrap();
         assert_eq!(cursor.view().unwrap().history.turns.len(), 1);
 
         let fork = store
@@ -1967,27 +1973,33 @@ mod tests {
             let journal = cursor.journal();
             let who = identity(actor.clone());
             journal
-                .begin(TurnStart {
-                    turn_id: 1,
-                    prompt: "exact declarations".into(),
-                    identity: who.clone(),
-                })
+                .begin(
+                    TurnStart {
+                        turn_id: 1,
+                        prompt: "exact declarations".into(),
+                        identity: who.clone(),
+                    }
+                    .into(),
+                )
                 .await
                 .unwrap();
             let path = root.join(format!("{}.jsonl", session.id));
             let legacy_prefix = fs::read(&path).unwrap();
             let evidence = aw_agent_core::ToolDeclarationEvidence::from_specs(&[]).unwrap();
-            journal
-                .append(
-                    1,
-                    JournalEntry::InvocationStarted {
-                        ordinal: 1,
-                        identity: who.clone(),
-                        tool_declarations: Some(evidence),
-                    },
-                )
+            let start = InvocationStart::new(1, who.clone(), Some(evidence)).unwrap();
+            assert!(journal.append(1, start.clone().into_entry()).await.is_err());
+            assert!(journal
+                .start_invocation(1, start.clone().with_retry_projection(Some([0; 32])))
                 .await
+                .is_err());
+            assert_eq!(fs::read(&path).unwrap(), legacy_prefix);
+            journal
+                .start_invocation(1, start.clone())
+                .await
+                .unwrap()
+                .require_commit()
                 .unwrap();
+            assert!(journal.start_invocation(1, start).await.is_err());
             let upgraded = fs::read_to_string(&path).unwrap();
             assert!(upgraded.as_bytes().starts_with(&legacy_prefix));
             assert_eq!(
@@ -2090,8 +2102,8 @@ mod tests {
             };
             let mut changed = turn.clone();
             changed.invocations[0].tool_declarations = None;
-            assert!(journal.finish(changed).await.is_err());
-            journal.finish(turn).await.unwrap();
+            assert!(journal.finish(changed.into()).await.is_err());
+            journal.finish(turn.into()).await.unwrap();
             assert_eq!(
                 cursor.view().unwrap().history.turns[0].invocations[0].tool_declarations,
                 Some(evidence)
@@ -2186,7 +2198,7 @@ mod tests {
             prompt: "hello".into(),
             identity: identity(actor.clone()),
         };
-        futures_lite::future::block_on(journal.begin(start.clone())).unwrap();
+        futures_lite::future::block_on(journal.begin(start.clone().into())).unwrap();
         let tool = ToolRecord {
             authored: None,
             call: aw_agent_core::ToolCall {
@@ -2216,7 +2228,7 @@ mod tests {
         ))
         .unwrap();
         assert!(cursor.view().unwrap().history.needs_reconciliation);
-        assert!(futures_lite::future::block_on(journal.begin(start)).is_err());
+        assert!(futures_lite::future::block_on(journal.begin(start.into())).is_err());
         let activate = |id: &str| store.activation_binding(&actor, id, MAIN_BRANCH);
         let observed = store
             .agent_binding(&actor, &sibling.id, MAIN_BRANCH)
@@ -2244,11 +2256,16 @@ mod tests {
             name: "write".into(),
             arguments: serde_json::json!({"path":"foo"}),
         };
-        futures_lite::future::block_on(journal.begin(TurnStart {
-            turn_id: 1,
-            prompt: "no effect".into(),
-            identity: identity(actor.clone()),
-        }))
+        futures_lite::future::block_on(
+            journal.begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "no effect".into(),
+                    identity: identity(actor.clone()),
+                }
+                .into(),
+            ),
+        )
         .unwrap();
         let mut assistant = aw_agent_core::Message::text(7, aw_agent_core::Role::Assistant, "");
         assistant.tool_calls = vec![proposal.clone()];
@@ -2292,21 +2309,26 @@ mod tests {
             },
         ))
         .is_err());
-        futures_lite::future::block_on(journal.finish(Turn {
-            id: 1,
-            prompt: "no effect".into(),
-            answer: "error noted".into(),
-            model: "model".into(),
-            profile: "test".into(),
-            outcome: Outcome::Completed,
-            meta: None,
-            error: None,
-            actor: Some(actor.clone()),
-            tool_records: vec![denied],
-            invocations: Vec::new(),
-            context_messages: Vec::new(),
-            needs_reconciliation: false,
-        }))
+        futures_lite::future::block_on(
+            journal.finish(
+                Turn {
+                    id: 1,
+                    prompt: "no effect".into(),
+                    answer: "error noted".into(),
+                    model: "model".into(),
+                    profile: "test".into(),
+                    outcome: Outcome::Completed,
+                    meta: None,
+                    error: None,
+                    actor: Some(actor.clone()),
+                    tool_records: vec![denied],
+                    invocations: Vec::new(),
+                    context_messages: Vec::new(),
+                    needs_reconciliation: false,
+                }
+                .into(),
+            ),
+        )
         .unwrap();
         assert!(!cursor.view().unwrap().history.needs_reconciliation);
         let session_id = cursor.session_id().to_owned();
@@ -2333,11 +2355,16 @@ mod tests {
         let actor = owner();
         let (_, _, cursor) = store.create(&actor, "revision", binding(&root)).unwrap();
         let journal = cursor.journal();
-        futures_lite::future::block_on(journal.begin(TurnStart {
-            turn_id: 1,
-            prompt: "safe revision".into(),
-            identity: identity(actor.clone()),
-        }))
+        futures_lite::future::block_on(
+            journal.begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "safe revision".into(),
+                    identity: identity(actor.clone()),
+                }
+                .into(),
+            ),
+        )
         .unwrap();
         let original = aw_agent_core::ToolCall {
             id: "rev_x".into(),
@@ -2483,11 +2510,16 @@ mod tests {
             let (session, _, cursor) = store.create(&actor, "authored", binding(&root)).unwrap();
             let journal = cursor.journal();
             let who = identity(actor.clone());
-            block_on(journal.begin(TurnStart {
-                turn_id: 1,
-                prompt: "parent".into(),
-                identity: who.clone(),
-            }))
+            block_on(
+                journal.begin(
+                    TurnStart {
+                        turn_id: 1,
+                        prompt: "parent".into(),
+                        identity: who.clone(),
+                    }
+                    .into(),
+                ),
+            )
             .unwrap();
             let mut parent = ToolRecord {
                 authored: None,
@@ -2627,8 +2659,8 @@ mod tests {
                 };
                 let mut stripped = turn.clone();
                 stripped.tool_records[1].authored = None;
-                assert!(block_on(journal.finish(stripped)).is_err());
-                block_on(journal.finish(turn)).unwrap();
+                assert!(block_on(journal.finish(stripped.into())).is_err());
+                block_on(journal.finish(turn.into())).unwrap();
             }
             drop(journal);
             drop(cursor);

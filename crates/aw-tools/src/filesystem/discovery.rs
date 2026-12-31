@@ -5,6 +5,7 @@ use super::{
     backend::MetadataBackend, path, walk, Entry, Filter, MetaKey, Progress, Selection, Sort,
     MAX_WALK_DEPTH,
 };
+#[derive(Clone, Copy)]
 pub struct Options<'a> {
     /// Caller/model namespace root used for output and path composability.
     pub path: &'a str,
@@ -21,9 +22,17 @@ pub struct Options<'a> {
     pub basenames: bool,
     pub output_bytes: usize,
 }
+/// Globally ranked model paths and metadata, before any text encoding.
+pub struct RankedPage {
+    pub entries: Vec<Entry>,
+    pub next_offset: Option<usize>,
+    pub progress: Progress,
+    window: super::OffsetWindow,
+}
 pub struct Page {
     pub content: String,
     pub truncated: bool,
+    pub next_offset: Option<usize>,
     pub progress: Progress,
 }
 #[derive(Debug)]
@@ -31,16 +40,15 @@ pub enum Error<E> {
     InvalidOptions(&'static str),
     Walk(walk::WalkError<E>),
 }
-pub fn run<B: MetadataBackend>(
+/// Select once under the work limits. `meta`, `basenames` and `output_bytes`
+/// only affect the text projection, not which entries win the ranking.
+pub fn ranked<B: MetadataBackend>(
     backend: &B,
     options: Options<'_>,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Page, Error<B::Error>> {
+) -> Result<RankedPage, Error<B::Error>> {
     if options.depth == 0 || options.depth > MAX_WALK_DEPTH {
         return Err(Error::InvalidOptions("invalid bounded discovery depth"));
-    }
-    if options.meta.len() > 5 {
-        return Err(Error::InvalidOptions("too many metadata columns"));
     }
     let mut selection = Selection::new(options.sort, options.offset, options.limit)
         .map_err(Error::InvalidOptions)?;
@@ -85,26 +93,31 @@ pub fn run<B: MetadataBackend>(
     progress.traversal_error |= walk_state.traversal_error;
     progress.ignore_rules |= walk_state.ignore_rules;
     progress.path_encoding |= walk_state.path_encoding;
+    let window = selection.window;
     let (entries, more) = selection.finish();
-    if let Some(first) = entries.first() {
-        let displayed = if options.basenames {
-            &first.name
-        } else {
-            &first.path
-        };
-        // The renderer reserves control/footer space. If even the first
-        // semantic unit cannot fit, a same-offset more marker would loop.
-        let ceiling = options.output_bytes.min(super::MAX_RENDER_BYTES);
-        let reserved = 128usize.min(ceiling);
-        let needed = super::render_line(first, displayed, options.meta).len();
-        if needed.saturating_add(reserved) > ceiling {
-            return Err(Error::InvalidOptions(
-                "first discovery entry exceeds result ceiling; narrow query",
-            ));
-        }
+    let next_offset = window.continuation(entries.len(), more, &mut progress);
+    Ok(RankedPage {
+        entries,
+        next_offset,
+        progress,
+        window,
+    })
+}
+
+pub fn run<B: MetadataBackend>(
+    backend: &B,
+    options: Options<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Page, Error<B::Error>> {
+    if options.meta.len() > 5 {
+        return Err(Error::InvalidOptions("too many metadata columns"));
     }
-    let (content, truncated) = super::render(
-        &entries,
+    if options.output_bytes < super::status::QUERY_RESERVE + "f  a\n".len() {
+        return Err(Error::InvalidOptions("discovery result ceiling too small"));
+    }
+    let page = ranked(backend, options, cancelled)?;
+    let (content, next_offset, progress) = super::render_checked(
+        &page.entries,
         |entry| {
             if options.basenames {
                 &entry.name
@@ -113,14 +126,16 @@ pub fn run<B: MetadataBackend>(
             }
         },
         options.meta,
-        options.offset,
-        more,
-        progress,
+        page.window,
+        page.next_offset.is_some(),
+        page.progress,
         options.output_bytes,
-    );
+    )
+    .map_err(Error::InvalidOptions)?;
     Ok(Page {
         content,
-        truncated,
+        truncated: next_offset.is_some() || progress.incomplete(),
+        next_offset,
         progress,
     })
 }
@@ -284,8 +299,35 @@ mod tests {
             basenames: false,
             output_bytes: 4096,
         };
+        let ranked = ranked(
+            &fake,
+            Options {
+                output_bytes: 1,
+                ..opts
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(ranked.entries[0].path, "b.rs");
+        assert_eq!(ranked.next_offset, Some(2));
         let page = run(&fake, opts, &|| false).unwrap();
+        assert_eq!(page.next_offset, ranked.next_offset);
         assert_eq!(page.content, "f  b.rs\nmore offset=2\n");
         assert!(page.truncated);
+
+        let mut small = Options {
+            offset: 0,
+            limit: 3,
+            ..opts
+        };
+        small.output_bytes = super::super::status::QUERY_RESERVE + "f  a.rs\n".len();
+        let page = run(&fake, small, &|| false).unwrap();
+        assert_eq!(page.content, "f  a.rs\nmore offset=1\n");
+        assert_eq!(page.next_offset, Some(1));
+        small.output_bytes = super::super::status::QUERY_RESERVE;
+        assert!(matches!(
+            run(&fake, small, &|| false),
+            Err(Error::InvalidOptions(_))
+        ));
     }
 }

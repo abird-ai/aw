@@ -1948,8 +1948,8 @@ impl RoutingJournal for RoutingJournalHandle {
 mod tests {
     use super::*;
     use aw_agent_core::{
-        AccountOwner, BillingOwner, CredentialCustody, InvocationIdentity, PrincipalId,
-        TurnJournal, TurnStart,
+        AccountOwner, BillingOwner, ContextCheck, CredentialCustody, InvocationIdentity,
+        PrincipalId, TurnAdmission, TurnJournal, TurnStart,
     };
     use aw_routing::{RoutingStrategyDefinition, RoutingTargetRef};
     use std::{path::PathBuf, sync::Arc};
@@ -2037,11 +2037,14 @@ mod tests {
         let (session, branch, _) = crate::harness_binding::tests::create(&store, &actor, &temp.0);
         let (_, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
         handle
-            .begin(TurnStart {
-                turn_id: 1,
-                prompt: "delegate".into(),
-                identity: identity(&actor, "main", "work"),
-            })
+            .begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "delegate".into(),
+                    identity: identity(&actor, "main", "work"),
+                }
+                .into(),
+            )
             .await
             .unwrap();
         let worker = store
@@ -2165,11 +2168,16 @@ mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(handle.begin(TurnStart {
-                turn_id: 1,
-                prompt: "delegate".into(),
-                identity: root_identity,
-            }))
+            .block_on(
+                handle.begin(
+                    TurnStart {
+                        turn_id: 1,
+                        prompt: "delegate".into(),
+                        identity: root_identity,
+                    }
+                    .into(),
+                ),
+            )
             .unwrap();
         let strategy = store
             .routing_strategy_define(&actor, worker_strategy(RoutingMode::Fixed))
@@ -2278,11 +2286,14 @@ mod tests {
         let (_, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
         let begin = |identity| {
             handle.bind_routing_operation(route.id.clone()).unwrap();
-            handle.begin(TurnStart {
-                turn_id: 1,
-                prompt: "hello".into(),
-                identity,
-            })
+            handle.begin(
+                TurnStart {
+                    turn_id: 1,
+                    prompt: "hello".into(),
+                    identity,
+                }
+                .into(),
+            )
         };
         assert!(matches!(
             begin(identity(&actor, "deep", "deep-model")).await,
@@ -2404,8 +2415,11 @@ mod tests {
             prompt: input.evidence.prompt,
             identity: identity(&actor, "fast", "fast-model"),
         };
-        handle.begin_with_harness(start.clone(), pin).await.unwrap();
-        handle.finish(completed(&start)).await.unwrap();
+        handle
+            .begin(TurnAdmission::from(start.clone()).with_harness(Some(pin)))
+            .await
+            .unwrap();
+        handle.finish(completed(&start).into()).await.unwrap();
         drop(guard);
         let consumed = store.routing_operation(&actor, &route.id).unwrap();
         assert!(consumed.consumed_at.is_some());
@@ -2798,43 +2812,25 @@ mod tests {
     }
 
     impl aw_agent_core::Provider for NativeRoutingProvider {
-        fn stream<'a>(
-            &'a self,
-            _: &'a [aw_agent_core::Message],
-            _: &'a str,
-            _: &'a mut aw_agent_core::DeltaSink<'_>,
-        ) -> aw_agent_core::CompletionFuture<'a> {
-            Box::pin(async {
-                Err(Error::Protocol(
-                    "routing fixture requires original invocation",
-                ))
-            })
-        }
-
         fn invoke<'a>(
             &'a self,
-            invocation: &'a InvocationContext,
-            _: &'a [aw_agent_core::Message],
-            model: &'a str,
-            tools: &'a [aw_agent_core::ToolSpec],
-            sink: &'a mut aw_agent_core::DeltaSink<'_>,
+            call: aw_agent_core::ModelCall<'a>,
+            out: &'a mut aw_agent_core::ModelOutput<'_>,
         ) -> aw_agent_core::ModelFuture<'a> {
+            let model = call.request().model();
+            let tools = call.request().tools();
             Box::pin(async move {
+                let invocation = call.context().ok_or(Error::Protocol(
+                    "routing fixture requires original invocation",
+                ))?;
                 assert!(tools.is_empty());
                 assert_eq!(model, "judge-model");
                 self.invocations.lock().unwrap().push(invocation.clone());
-                sink(r#"{"candidate_id":"fast"}"#)?;
-                Ok(aw_agent_core::ModelReply {
-                    meta: aw_agent_core::CompletionMeta {
-                        finish_reason: "stop".into(),
-                        usage: aw_agent_core::Usage {
-                            input_tokens: Some(7),
-                            output_tokens: Some(5),
-                        },
-                    },
-                    tool_calls: vec![],
-                    provider_context: None,
-                })
+                out.text(r#"{"candidate_id":"fast"}"#)?;
+                Ok(aw_agent_core::ModelReply::answer(aw_agent_core::Usage {
+                    input_tokens: Some(7),
+                    output_tokens: Some(5),
+                }))
             })
         }
     }
@@ -2886,10 +2882,10 @@ mod tests {
             let (_, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
             let start = turn_start(&actor);
             handle
-                .begin_with_harness(start.clone(), pin.clone())
+                .begin(TurnAdmission::from(start.clone()).with_harness(Some(pin.clone())))
                 .await
                 .unwrap();
-            handle.finish(completed(&start)).await.unwrap();
+            handle.finish(completed(&start).into()).await.unwrap();
             store
                 .connection()
                 .unwrap()
@@ -3395,19 +3391,35 @@ mod tests {
             .bind_routing_operation_scoped(route.id.clone())
             .unwrap();
         assert!(handle
-            .validate_harness(&working, prompt, None)
+            .validate_context(ContextCheck::Proposed {
+                identity: &working,
+                prompt,
+                harness: None
+            })
             .await
             .is_err());
         assert!(handle
-            .validate_harness(&working, prompt, Some(&future_pin))
+            .validate_context(ContextCheck::Proposed {
+                identity: &working,
+                prompt,
+                harness: Some(&future_pin)
+            })
             .await
             .is_err());
         assert!(handle
-            .validate_harness(&working, "substituted", Some(&pin))
+            .validate_context(ContextCheck::Proposed {
+                identity: &working,
+                prompt: "substituted",
+                harness: Some(&pin)
+            })
             .await
             .is_err());
         handle
-            .validate_harness(&working, prompt, Some(&pin))
+            .validate_context(ContextCheck::Proposed {
+                identity: &working,
+                prompt,
+                harness: Some(&pin),
+            })
             .await
             .unwrap();
         let start = TurnStart {
@@ -3416,14 +3428,14 @@ mod tests {
             identity: working.clone(),
         };
         handle
-            .begin_with_harness(start.clone(), pin.clone())
+            .begin(TurnAdmission::from(start.clone()).with_harness(Some(pin.clone())))
             .await
             .unwrap();
         let mut failed = completed(&start);
         failed.outcome = Outcome::Failed;
         failed.answer.clear();
         failed.error = Some("fixture stopped before provider dispatch".into());
-        handle.finish(failed).await.unwrap();
+        handle.finish(failed.into()).await.unwrap();
         drop(guard);
         let operation: String = store
             .connection()
@@ -3453,7 +3465,11 @@ mod tests {
             .unwrap();
         assert!(retry.routing_admit_classifier(&classifier_input).is_err());
         retry
-            .validate_harness(&working, prompt, Some(&pin))
+            .validate_context(ContextCheck::Proposed {
+                identity: &working,
+                prompt,
+                harness: Some(&pin),
+            })
             .await
             .unwrap();
         let retry_start = TurnStart {
@@ -3461,10 +3477,10 @@ mod tests {
             ..start.clone()
         };
         retry
-            .begin_with_harness(retry_start.clone(), pin.clone())
+            .begin(TurnAdmission::from(retry_start.clone()).with_harness(Some(pin.clone())))
             .await
             .unwrap();
-        retry.finish(completed(&retry_start)).await.unwrap();
+        retry.finish(completed(&retry_start).into()).await.unwrap();
         drop(retry_guard);
         {
             let c = store.connection().unwrap();
@@ -3488,11 +3504,19 @@ mod tests {
             .bind_routing_operation_scoped(unbound_route.id.clone())
             .unwrap();
         unbound
-            .validate_harness(&working, &unbound_input.evidence.prompt, None)
+            .validate_context(ContextCheck::Proposed {
+                identity: &working,
+                prompt: &unbound_input.evidence.prompt,
+                harness: None,
+            })
             .await
             .unwrap();
         assert!(unbound
-            .validate_harness(&working, &unbound_input.evidence.prompt, Some(&future_pin))
+            .validate_context(ContextCheck::Proposed {
+                identity: &working,
+                prompt: &unbound_input.evidence.prompt,
+                harness: Some(&future_pin)
+            })
             .await
             .is_err());
         let unbound_start = TurnStart {
@@ -3500,8 +3524,11 @@ mod tests {
             prompt: unbound_input.evidence.prompt.clone(),
             identity: working,
         };
-        unbound.begin(unbound_start.clone()).await.unwrap();
-        unbound.finish(completed(&unbound_start)).await.unwrap();
+        unbound.begin(unbound_start.clone().into()).await.unwrap();
+        unbound
+            .finish(completed(&unbound_start).into())
+            .await
+            .unwrap();
         drop(guard);
         let reader = &other_actor.actor;
         store
