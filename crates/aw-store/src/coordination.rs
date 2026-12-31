@@ -1801,22 +1801,28 @@ mod tests {
         let path = temp_state("stale");
         drop(SessionStore::open(&path).unwrap());
 
-        let a = open_stress(&path, Duration::from_millis(40));
-        let write = a
-            .acquire_local_write_lease("workspace:write", Duration::from_millis(40))
-            .unwrap();
+        let ttl = Duration::from_secs(30);
+        let a = open_stress(&path, ttl);
+        let write = a.acquire_local_write_lease("workspace:write", ttl).unwrap();
         let execution = a
-            .acquire_local_execution_lease(
-                "effect:unknown",
-                Some("run-stale"),
-                Duration::from_millis(40),
-            )
+            .acquire_local_execution_lease("effect:unknown", Some("run-stale"), ttl)
             .unwrap();
         assert_eq!(write.generation, 1);
         assert_eq!(execution.generation, 1);
-        thread::sleep(Duration::from_millis(80));
 
-        let b = open_stress(&path, Duration::from_secs(2));
+        // Expire just the holder while both scope leases are still live.
+        let expired = a
+            .coordination_connection()
+            .unwrap()
+            .execute(
+                "UPDATE local_process_incarnations SET lease_expires_at=last_seen_at
+                 WHERE process_id=?1",
+                [&write.holder_process_id],
+            )
+            .unwrap();
+        assert_eq!(expired, 1);
+
+        let b = open_stress(&path, ttl);
         let write2 = b
             .acquire_local_write_lease("workspace:write", Duration::from_secs(1))
             .unwrap();
@@ -2633,8 +2639,8 @@ mod tests {
         let generation: u64 = wait_ready(&mut child, &ready).trim().parse().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
-        thread::sleep(Duration::from_millis(120));
 
+        // The exclusive owner fences the dead child even before lease expiry.
         let owner = SessionStore::open(&path).unwrap();
         assert!(owner
             .acquire_local_execution_lease(
@@ -3361,16 +3367,13 @@ mod tests {
         let ready = PathBuf::from(std::env::var("AW_PHASE34_CHILD_READY").unwrap());
         match action.as_str() {
             "execution_lease" => {
-                let store = SessionStore::open_coordinated_for_phase34_stress(
-                    &path,
-                    Duration::from_millis(60),
-                )
-                .unwrap();
+                let ttl = Duration::from_secs(30);
+                let store = open_stress(&path, ttl);
                 let lease = store
                     .acquire_local_execution_lease(
                         "effect:child-crash",
                         Some("run-child-crash"),
-                        Duration::from_millis(60),
+                        ttl,
                     )
                     .unwrap();
                 publish_ready(&ready, lease.generation.to_string().as_bytes()).unwrap();
