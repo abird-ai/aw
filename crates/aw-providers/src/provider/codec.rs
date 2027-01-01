@@ -41,8 +41,9 @@ impl<'s> ResponsePlan<'s> {
         profile.validate()?;
         let contract = profile.generation_contract(spec.model(), None)?;
         let tools = spec.calls().is_some();
+        let tool_input = tools || spec.has_call_history();
         if !spec.output().is_text()
-            || tools
+            || tool_input
                 && (!profile.supports_tools()
                     || contract.capabilities.tools == Some(false)
                     || contract.requires_replay())
@@ -55,10 +56,13 @@ impl<'s> ResponsePlan<'s> {
         if let Some(schema) = spec.schema_value() {
             profile.check_schema_protocol(adapter.protocol)?;
             adapter.protocol.check_schema_assertions(schema)?;
-            if tools
-                && profile.schema_tool_limit()
-                    != aw_agent_core::provider::ToolInputLimit::Unrestricted
-            {
+            use aw_agent_core::provider::ToolInputLimit;
+            let incompatible = match profile.schema_tool_limit() {
+                ToolInputLimit::Unrestricted => false,
+                ToolInputLimit::HistoryOnly => tools,
+                ToolInputLimit::NoTools => tool_input,
+            };
+            if incompatible {
                 return Err(Error::Unavailable("cannot combine schema and tools"));
             }
         }
@@ -96,7 +100,7 @@ pub mod chat {
         pub(in crate::provider) indexed: bool,
         pub(in crate::provider) json: JsonLimits,
         pub(in crate::provider) refusal: Option<usize>,
-        pub(in crate::provider) forbidden: Option<&'static str>,
+        pub(in crate::provider) forbidden: Vec<&'static str>,
     }
     impl Completions {
         pub fn metered(tokens: TokenLimits) -> Self {
@@ -108,7 +112,7 @@ pub mod chat {
                     raw_argument_bytes: MAX_TOOL_ARGUMENT_BYTES,
                 },
                 refusal: None,
-                forbidden: None,
+                forbidden: Vec::new(),
             }
         }
         pub fn indexed_calls(mut self) -> Self {
@@ -124,7 +128,7 @@ pub mod chat {
             self
         }
         pub fn forbid_field(mut self, field: &'static str) -> Self {
-            self.forbidden = Some(field);
+            self.forbidden.push(field);
             self
         }
 
@@ -139,7 +143,7 @@ pub mod chat {
                 || self
                     .refusal
                     .is_some_and(|n| !(1..=MAX_OUTPUT_BYTES / 4).contains(&n))
-                || self.forbidden.is_some_and(str::is_empty)
+                || self.forbidden.iter().any(|field| field.is_empty())
             {
                 return Err(Error::Limit("invalid metered Chat limits"));
             }
@@ -436,6 +440,7 @@ mod tests {
             .indexed_calls()
             .filtered_refusal(4)
             .forbid_field("rejected_tools")
+            .forbid_field("private_trace")
             .json_limits(JsonLimits {
                 raw_argument_bytes: 16,
                 depth: 12,
@@ -486,6 +491,11 @@ mod tests {
                 CallFault::InvalidArguments,
             ),
             (
+                // Short on the wire; compact JSON expands this number.
+                good.replace("\"{}\"", r#""{\"x\":1e10}""#),
+                CallFault::InvalidArguments,
+            ),
+            (
                 good.replace("\"{}\"", "\"[]\""),
                 CallFault::InvalidArguments,
             ),
@@ -509,6 +519,8 @@ mod tests {
         for body in [
             good.replace("\"index\":1", "\"index\":3"),
             good.replace("\"index\":1", "\"index\":128"),
+            good.replace("\"id\":\"x\"", "\"id\":null"),
+            good.replace("\"delta\":", "\"choices\":[],\"delta\":"),
             good.replace("\"type\":\"function\"", "\"extra\":null"),
             good.replace("\"model\":", "\"rejected_tools\":null,\"model\":"),
         ] {
@@ -605,6 +617,14 @@ mod tests {
 
     #[test]
     fn native_terminations_need_no_chat_evidence() {
+        let mut text_only = Profile::for_endpoint(ProviderKind::Openai, "https://test.invalid/v1");
+        text_only.capabilities.tools = Some(false);
+        let previous = super::ResponseSpec::new("m", Default::default())
+            .unwrap()
+            .with_calls([], ["old"])
+            .unwrap();
+        assert!(super::ResponsePlan::native(&text_only, &previous).is_err());
+
         for (kind, body) in [
             (ProviderKind::Ollama, r#"{"message":{"content":"ok"},"done":true}"#),
             (ProviderKind::Gemini, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n"),

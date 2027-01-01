@@ -9,7 +9,7 @@ use crate::{
     metering::Observation,
     Error, Result,
 };
-use aw_agent_core::{json::object, limits::json_size_within, ModelReply, ToolCall};
+use aw_agent_core::{json::object, Finish, ModelReply, ToolCall};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -74,7 +74,8 @@ impl Bound {
         if self
             .policy
             .forbidden
-            .is_some_and(|key| [root, choice, delta].iter().any(|v| v.get(key).is_some()))
+            .iter()
+            .any(|&key| [root, choice, delta].iter().any(|v| v.get(key).is_some()))
             || [root, choice, delta].iter().any(|v| {
                 ["audio", "image", "images", "video", "modalities"]
                     .iter()
@@ -86,6 +87,8 @@ impl Bound {
                     || !v["reasoning_content"].is_null()
                     || !v["reasoning"].is_null()
             })
+            || !choice["choices"].is_null()
+            || delta.get("role").is_some_and(|v| v != "assistant")
             || !delta["message"].is_null()
             || !delta["choices"].is_null()
             || ["reasoning", "reasoning_content"]
@@ -134,23 +137,26 @@ impl Bound {
         // The shared decoder bounds index before every shift.
         let bit = 1u128 << index;
         self.seen |= bit;
-        if call["type"] == "function" {
+        if let Some(kind) = call.get("type") {
+            if kind != "function" {
+                return Err(Error::Protocol("invalid tool fragment type"));
+            }
             self.typed |= bit;
         }
         let function = &call["function"];
         if call.get("function").is_some() && !function.is_object() {
             return Err(Error::Protocol("invalid tool function delta"));
         }
-        fn fragment(value: &Value) -> Result<&str> {
+        fn fragment(value: Option<&Value>) -> Result<&str> {
             match value {
-                Value::Null => Ok(""),
-                Value::String(s) => Ok(s),
+                None => Ok(""),
+                Some(Value::String(s)) => Ok(s),
                 _ => Err(Error::Protocol("invalid tool fragment")),
             }
         }
-        let id = fragment(&call["id"])?;
-        let name = fragment(&function["name"])?;
-        let args = fragment(&function["arguments"])?;
+        let id = fragment(call.get("id"))?;
+        let name = fragment(function.get("name"))?;
+        let args = fragment(function.get("arguments"))?;
         if u128::BITS - self.seen.leading_zeros() > self.limits.max_calls as u32 {
             slots.clear();
             return Ok(());
@@ -212,12 +218,10 @@ impl Bound {
         if self.invalid_id {
             return reject(CallFault::InvalidId);
         }
-        let mut ids = Vec::with_capacity(count);
-        for slot in slots.values() {
-            if offer.used(&slot.id) || ids.contains(&slot.id.as_str()) {
+        for (i, slot) in slots.values().enumerate() {
+            if offer.used(&slot.id) || slots.values().take(i).any(|prior| prior.id == slot.id) {
                 return reject(CallFault::InvalidId);
             }
-            ids.push(slot.id.as_str());
         }
         if slots.values().any(|s| !offer.offers(&s.name)) {
             return reject(CallFault::UnofferedFunction);
@@ -234,20 +238,23 @@ impl Bound {
             ) else {
                 return reject(CallFault::InvalidArguments);
             };
-            if !matches!(
-                json_size_within(&arguments, self.limits.max_argument_bytes),
-                Ok(Some(_))
-            ) {
-                return reject(CallFault::InvalidArguments);
-            }
             calls.push(ToolCall {
                 id: slot.id,
                 name: slot.name,
                 arguments,
             });
         }
-        Ok(ModelResponse::Reply(ModelReply::from_parts(
-            meta, calls, None,
-        )?))
+        // The count, names and IDs have already been proved. For a nonempty
+        // in-range batch of objects only the compact argument limit can fail.
+        let reply = match ModelReply::from_parts(meta, calls, None) {
+            Err(Error::Limit(_)) => return reject(CallFault::InvalidArguments),
+            result => result?,
+        };
+        if matches!(reply.finish(), Finish::Calls(batch)
+            if batch.largest_argument_bytes() > self.limits.max_argument_bytes)
+        {
+            return reject(CallFault::InvalidArguments);
+        }
+        Ok(ModelResponse::Reply(reply))
     }
 }

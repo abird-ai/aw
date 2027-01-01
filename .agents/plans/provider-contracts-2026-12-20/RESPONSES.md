@@ -55,6 +55,7 @@ impl<'a> ResponseSpec<'a> {
     pub fn model(&self) -> &'a str;
     pub fn output(&self) -> OutputSpec;
     pub fn output_bytes(&self) -> usize;
+    pub fn has_call_history(&self) -> bool;
     pub fn schema(&self) -> Option<&'a OutputSchema>; // structured-output
     pub fn calls(&self) -> Option<&CallSpec<'a>>;
     pub fn stage(&self) -> ResponseStage<'_>;
@@ -166,6 +167,7 @@ impl<'s> ResponseStage<'s> {
 impl CapturedReply {
     pub fn reply(&self) -> &ModelReply;
     pub fn answer(&self) -> Option<Answer<'_>>;
+    pub fn into_call_parts(self) -> Result<(ModelReply, String)>;
     pub fn forward(self, out: &mut ModelOutput<'_>) -> Result<ModelReply>;
 }
 ```
@@ -187,8 +189,10 @@ impl CapturedReply {
   ordered `Answer::parts()` view; it is not a completed Turn.
 - `forward` is optional and consuming. Transfer only the selected answer's
   parts in order, preserving text boundaries and moving validated media;
-  forward calls without incidental progress, refusals and incomplete replies
-  without content. Recheck the destination limits. A sink can fail after
+  forward ordinary calls without incidental progress, refusals and incomplete
+  replies without content. A private Tool continuation can bind original
+  assistant text. Keep that pair via `into_call_parts`; `forward` refuses to
+  separate it. Recheck destination limits. A sink can fail after
   partial delivery: stop, never correct or retry on that basis. No promise
   of transactional publication to an arbitrary callback.
 - No capture is required for in-process multimodal generation today:
@@ -351,8 +355,9 @@ caller, partial response or lost receipt is not proof the upstream stopped.
 - Parse each event once with the [bounded object parser](../../../crates/aw-agent-core/src/json.rs).
   Reject duplicate decoded keys, invalid role, choice, delta, type, misplaced
   fields, malformed reasoning, legacy calls, errors and unsupported parts.
-  `forbid_field` rejects presence even if null at the native envelope,
-  choice or delta, before projection. Never log or return private reasoning.
+  Each `forbid_field` adds an exclusion at the envelope, choice and delta,
+  even for null. Distinguish omitted Tool fragments from null or malformed
+  fragments. Never log or return private reasoning.
 - Check observed usage before rejecting another field in a parsed event.
   Require a single report at finish or on the sole subsequent `choices: []`
   event. Earlier absent/null usage is not zero. Require unsigned counts,

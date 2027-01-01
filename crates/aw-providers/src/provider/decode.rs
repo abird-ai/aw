@@ -390,9 +390,10 @@ impl OpenAiDecoder {
             // A rejected frame can still report inclusive output. Observe
             // the split evidence without accepting or retaining the delta.
             obs.saw_reasoning |= self.meta.finish_reason.is_empty()
-                && reasoning
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty());
+                && [reasoning, delta.and_then(|d| d.get("reasoning"))]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| v.as_str().is_some_and(|s| !s.is_empty()));
             if let Some(proof) = &mut self.metered {
                 proof.event(&o, !self.meta.finish_reason.is_empty(), obs)?;
             }
@@ -464,7 +465,6 @@ impl OpenAiDecoder {
                 if index >= MAX_TOOL_CALLS_PER_ROUND as u64 {
                     return Err(Error::Limit("too many tool calls"));
                 }
-                check_function_kind(call)?;
                 if let Some(proof) = &mut self.metered {
                     if !proof.bound.as_ref().is_some_and(|b| b.policy.indexed) {
                         proof.fragment(&self.calls, index, position == 0, call)?;
@@ -474,6 +474,7 @@ impl OpenAiDecoder {
                         continue;
                     }
                 }
+                check_function_kind(call)?;
                 let f = self.calls.entry(index).or_default();
                 append(&mut f.id, call.get("id"), 128)?;
                 if let Some(fun) = call.get("function") {
