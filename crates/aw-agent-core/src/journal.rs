@@ -1182,6 +1182,61 @@ impl JournalAppend {
     }
 }
 
+/// One frozen logical attempt, borrowed only through the admission decision.
+/// No provider, live dispatch permit or right to retain a second transcript.
+pub struct InvocationPlan<'a> {
+    pub(crate) start: InvocationStart,
+    pub(crate) context: &'a crate::InvocationContext,
+    pub(crate) request: &'a crate::ModelRequest<'a>,
+    pub(crate) remaining: usize,
+}
+impl<'a> InvocationPlan<'a> {
+    pub fn start(&self) -> &InvocationStart {
+        &self.start
+    }
+    pub fn context(&self) -> &'a crate::InvocationContext {
+        self.context
+    }
+    pub fn request(&self) -> &'a crate::ModelRequest<'a> {
+        self.request
+    }
+    /// Initial writer allowance, not a token or serialized wire budget.
+    pub fn remaining_bytes(&self) -> usize {
+        self.remaining
+    }
+    pub fn into_start(self) -> InvocationStart {
+        self.start
+    }
+}
+
+/// Trusted, explicitly enrolled journal for public text requests. Compare the
+/// current operation, reserve and record the original start atomically before
+/// returning Committed. Never dispatch here. Withhold uncertain preparations;
+/// a request-dependent owner must refuse the ordinary start path.
+pub trait RequestJournal: TurnJournal {
+    fn start_planned_invocation<'a>(
+        &'a self,
+        plan: InvocationPlan<'a>,
+    ) -> JournalFuture<'a, JournalAppend>;
+}
+
+pub(crate) struct RequestBinding {
+    pub journal: std::sync::Arc<dyn RequestJournal>,
+    pub scope: crate::InvocationScope,
+    pub owner: String,
+}
+impl RequestBinding {
+    pub fn check(&self, context: &crate::InvocationContext) -> Result<()> {
+        if context.scope.as_ref() != Some(&self.scope)
+            || self.journal.owner_incarnation() != Some(&self.owner)
+            || self.journal.invocation_scope()?.as_ref() != Some(&self.scope)
+        {
+            return Err(Error::Denied("request admission owner changed"));
+        }
+        Ok(())
+    }
+}
+
 /// Trusted host implementation. Return errors instead of silently dropping
 /// records. Dropped futures/panics leave started records for explicit recovery;
 /// replaying journal data must NEVER invoke providers or tools.

@@ -620,6 +620,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                         invocation_context,
                         &call,
                         revision,
+                        result_budget,
                     ),
                     cancel.as_mut(),
                     deadline,

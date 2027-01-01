@@ -304,7 +304,8 @@ impl ToolOutput {
         (prefix, suffix)
     }
 
-    pub(crate) fn fits_budget(&self, budget: usize) -> bool {
+    /// Both the factual output and its model-visible envelope fit.
+    pub fn fits_budget(&self, budget: usize) -> bool {
         let Some(remaining) = budget.checked_sub(self.content.len()) else {
             return false;
         };
@@ -326,6 +327,17 @@ impl ToolOutput {
             return Ok(Self::text(content));
         }
         Self::clipped(content, false, budget)
+    }
+
+    /// Validate a complete receipt without permitting clipping, including errors.
+    pub fn require_exact(&self, budget: usize) -> Result<()> {
+        self.validate_with_limit(budget)?;
+        if self.truncated || !self.fits_budget(budget) {
+            return Err(Error::Limit(
+                "complete tool receipt required within result budget",
+            ));
+        }
+        Ok(())
     }
 
     /// Fit both the factual result and its model projection to the invocation budget.
@@ -730,22 +742,18 @@ impl ToolContext {
     }
 
     pub fn result_budget(&self, ceiling: usize) -> Result<usize> {
-        let budget = self
-            .result_budget_bytes
-            .min(ceiling)
-            .min(MAX_TOOL_RESULT_BYTES);
-        Self::validate_result_budget(budget)
+        Self::clamp_budget(self.result_budget_bytes, ceiling, MAX_TOOL_RESULT_BYTES)
     }
-    /// Trusted tools with a registration-time extended result ceiling may use
-    /// this path. The caller's captured invocation budget remains authoritative.
+    /// Only trusted tools with a registration-time extended ceiling can exceed the standard budget.
     pub fn extended_result_budget(&self, ceiling: usize) -> Result<usize> {
-        let budget = self
-            .result_budget_bytes
-            .min(ceiling)
-            .min(MAX_AGENT_TOOL_RESULT_BYTES);
-        Self::validate_result_budget(budget)
+        Self::clamp_budget(
+            self.result_budget_bytes,
+            ceiling,
+            MAX_AGENT_TOOL_RESULT_BYTES,
+        )
     }
-    fn validate_result_budget(budget: usize) -> Result<usize> {
+    fn clamp_budget(available: usize, ceiling: usize, maximum: usize) -> Result<usize> {
+        let budget = available.min(ceiling).min(maximum);
         if budget < MIN_TOOL_RESULT_BYTES {
             Err(Error::Config(
                 "tool result budget must reserve at least 512 bytes".into(),
@@ -785,8 +793,48 @@ impl ToolClaimRoute {
     }
 }
 
+/// The effective call and its actual allowance, before approval or intent.
+pub struct ApprovalRequest<'a> {
+    pub(crate) invocation: &'a crate::InvocationContext,
+    pub(crate) owner: &'a crate::AgentExecutionBinding,
+    pub(crate) call: &'a ToolCall,
+    pub(crate) binding: &'a ToolBindingSnapshot,
+    pub(crate) result_budget_bytes: usize,
+}
+
+impl<'a> ApprovalRequest<'a> {
+    pub fn invocation(&self) -> &'a crate::InvocationContext {
+        self.invocation
+    }
+    pub fn owner(&self) -> &'a crate::AgentExecutionBinding {
+        self.owner
+    }
+    pub fn call(&self) -> &'a ToolCall {
+        self.call
+    }
+    pub fn binding(&self) -> &'a ToolBindingSnapshot {
+        self.binding
+    }
+    pub fn result_budget(&self, ceiling: usize) -> Result<usize> {
+        ToolContext::clamp_budget(self.result_budget_bytes, ceiling, MAX_TOOL_RESULT_BYTES)
+    }
+    pub fn extended_result_budget(&self, ceiling: usize) -> Result<usize> {
+        ToolContext::clamp_budget(
+            self.result_budget_bytes,
+            ceiling,
+            MAX_AGENT_TOOL_RESULT_BYTES,
+        )
+    }
+}
+
 /// Host authorization for one validated native call before its journal intent.
 pub trait NativeToolApproval: Any + Send + Sync {
+    /// Pure preflight. Bound every mandatory receipt before prompting the host.
+    /// Success is not approval; recheck at effect entry.
+    fn check_receipt(&self, _request: ApprovalRequest<'_>) -> Result<()> {
+        Ok(())
+    }
+
     fn approve<'a>(
         &'a self,
         invocation: &'a crate::InvocationContext,

@@ -6,7 +6,8 @@ use journal::exchange::*;
 impl Agent {
     pub(super) fn check_exchange(&self, selected: &ProviderSelection) -> Result<()> {
         let journal = self.journal.as_deref().ok_or(INVALID)?;
-        if self.executor.is_some()
+        if self.request_journal.is_some()
+            || self.executor.is_some()
             || self.execution_binding.is_some()
             || self.execution_scope.is_some()
             || self.frozen_harness.is_some()

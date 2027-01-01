@@ -113,9 +113,9 @@ pub use instructions::{
 };
 pub use journal::{
     AdmittedInputSource, AuthorityBoundaryKind, AuthoritySegment, AuthoritySegmentEvidence,
-    ContextCheck, ContextRead, HistoryState, InvocationStart, JournalAppend, JournalEntry,
-    JournalFuture, ModelInvocationAdmission, ToolSourceEvidence, TurnAdmission, TurnJournal,
-    TurnSettlement, TurnStart,
+    ContextCheck, ContextRead, HistoryState, InvocationPlan, InvocationStart, JournalAppend,
+    JournalEntry, JournalFuture, ModelInvocationAdmission, RequestJournal, ToolSourceEvidence,
+    TurnAdmission, TurnJournal, TurnSettlement, TurnStart,
 };
 pub use loop_strategy_registry::{
     LoopStrategy, LoopStrategyDescriptor, LoopStrategyKey, LoopStrategyRegistry,
@@ -156,11 +156,11 @@ pub use state_registry::{
     StateRegistryReader, StateScope,
 };
 pub use tool::{
-    AuthoredReadRequest, AuthoredReadScope, ExecutionOwnershipLease, ExecutionOwnershipScope,
-    NativeToolApproval, NativeToolInspection, NativeToolVisibility, Tool, ToolCall, ToolContext,
-    ToolDeclarationEvidence, ToolEffect, ToolFuture, ToolOutput, ToolParallelism, ToolPolicy,
-    ToolPolicyLifecycle, ToolRecord, ToolRegistry, ToolRevisionPolicy, ToolSelection, ToolSource,
-    ToolSpec, ToolStatus, ToolVisibilityScope,
+    ApprovalRequest, AuthoredReadRequest, AuthoredReadScope, ExecutionOwnershipLease,
+    ExecutionOwnershipScope, NativeToolApproval, NativeToolInspection, NativeToolVisibility, Tool,
+    ToolCall, ToolContext, ToolDeclarationEvidence, ToolEffect, ToolFuture, ToolOutput,
+    ToolParallelism, ToolPolicy, ToolPolicyLifecycle, ToolRecord, ToolRegistry, ToolRevisionPolicy,
+    ToolSelection, ToolSource, ToolSpec, ToolStatus, ToolVisibilityScope,
 };
 pub use view::{
     AsyncView, View, ViewDescriptor, ViewFailure, ViewHandle, ViewOutcome, ViewRegistry,

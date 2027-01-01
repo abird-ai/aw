@@ -170,6 +170,7 @@ impl TurnAccess<'_> {
         invocation: &crate::InvocationContext,
         call: &crate::ToolCall,
         revision: Option<RevisionEvidence<'_>>,
+        result_budget_bytes: usize,
     ) -> Result<CapturedToolGrant> {
         let agent = self.agent;
         let owner = agent
@@ -202,6 +203,13 @@ impl TurnAccess<'_> {
         }
         self.check(reader).await?;
         self.check_tool(&call.name, revision)?;
+        approval.check_receipt(crate::ApprovalRequest {
+            invocation,
+            owner,
+            call,
+            binding,
+            result_budget_bytes,
+        })?;
         tokio::select! {
             biased;
             () = authority.wait_until_not_live(actor, binding) =>

@@ -44,6 +44,8 @@ impl Provider for ProviderFixture {
     }
 
     fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        call.require_admission()
+            .expect("Agent dispatch requires admission");
         let tools = call.request().tools();
         let options = call.request().options();
         assert!(tools.is_empty(), "tool preflight must precede dispatch");
@@ -68,8 +70,52 @@ impl Provider for ProviderFixture {
     }
 }
 #[derive(Default)]
-struct Journal(Arc<Mutex<Vec<String>>>);
+struct Journal(Arc<Mutex<Vec<String>>>, bool);
+impl aw_agent_core::RequestJournal for Journal {
+    fn start_planned_invocation<'a>(
+        &'a self,
+        plan: aw_agent_core::InvocationPlan<'a>,
+    ) -> JournalFuture<'a, JournalAppend> {
+        Box::pin(async move {
+            let ctx = plan.context();
+            let request = plan.request();
+            assert_eq!(plan.start().ordinal(), ctx.ordinal);
+            assert_eq!(plan.start().identity(), &ctx.identity);
+            assert_eq!(request.model(), "m");
+            assert_eq!(
+                plan.start().tool_declarations(),
+                Some(ToolDeclarationEvidence::from_specs(request.tools())?)
+            );
+            assert!(plan.remaining_bytes() > 0);
+            assert!(
+                ModelCall::bound(ctx, request.messages(), request.tools(), request.options())
+                    .require_admission()
+                    .is_err()
+            );
+            let prompt = &request.messages().last().unwrap().content;
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("plan:{}:{prompt}", ctx.ordinal));
+            let _start = plan.into_start();
+            if prompt == "lost" {
+                return Err(Error::Storage("admission ACK lost"));
+            }
+            Ok(JournalAppend::Committed)
+        })
+    }
+}
 impl TurnJournal for Journal {
+    fn invocation_scope(&self) -> Result<Option<aw_agent_core::InvocationScope>> {
+        Ok(self.1.then(|| aw_agent_core::InvocationScope {
+            session_id: "session".into(),
+            branch_id: "branch".into(),
+        }))
+    }
+    fn owner_incarnation(&self) -> Option<&str> {
+        self.1.then_some("writer")
+    }
+
     fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
         Box::pin(async move {
             let (_, source) = input.into_plain()?;
@@ -146,11 +192,44 @@ fn agent(
     let mut host = Agent::builder(provider, options).build().unwrap();
     host.load_history(
         aw_agent_core::HistoryState::default(),
-        Some(Arc::new(Journal(audit.clone()))),
+        Some(Arc::new(Journal(audit.clone(), false))),
     )
     .unwrap();
     (host, count, audit)
 }
+#[tokio::test]
+async fn planned_attempts_are_opt_in_and_uncertain_admission_never_dispatches() -> Result<()> {
+    use aw_agent_core::HistoryState;
+    assert!(ModelCall::direct("m", &[], &[])
+        .require_admission()
+        .is_err());
+    for prompt in ["hello", "lost"] {
+        let (mut host, count, audit) = agent(1, false, false, 1);
+        let journal = Arc::new(Journal(audit.clone(), true));
+        host.load_history_with_requests(HistoryState::default(), journal.clone())?;
+        assert!(host
+            .load_history_with_requests(HistoryState::default(), Arc::new(Journal::default()))
+            .is_err());
+        let turn = host.prompt(prompt, pending(), |_| Ok(())).await?;
+        let log = audit.lock().unwrap().clone();
+        assert_eq!(log[1], format!("plan:1:{prompt}"));
+        assert!(!log.iter().any(|s| s.starts_with("start:")));
+        if prompt == "lost" {
+            assert_eq!(turn.outcome, Outcome::Failed);
+            assert!(host.needs_reconciliation());
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+        } else {
+            assert_eq!(turn.outcome, Outcome::Completed);
+            assert!(log.iter().any(|s| s == "plan:2:hello"));
+            assert_eq!(count.load(Ordering::SeqCst), 2);
+            host.load_history(HistoryState::default(), Some(journal))?;
+            host.prompt("plain", pending(), |_| Ok(())).await?;
+            assert!(audit.lock().unwrap().iter().any(|s| s == "start:1"));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn generation_override_is_not_accepted_by_a_journal() {
     let request = TurnOptions::default().with_generation(42u32);

@@ -17848,6 +17848,7 @@ mod native_tool_ports {
             Ordinary,
             Approved,
             Declined,
+            Oversized,
             Missing,
             WrongArguments,
             WrongTool,
@@ -17890,6 +17891,19 @@ mod native_tool_ports {
             }
         }
         impl NativeToolApproval for Probe {
+            fn check_receipt(
+                &self,
+                request: aw_agent_core::ApprovalRequest<'_>,
+            ) -> aw_agent_core::Result<()> {
+                assert_eq!(request.call().name, "probe");
+                assert_eq!(self.step.load(Ordering::SeqCst), 0);
+                let budget = request.result_budget(512)?;
+                if self.case == Case::Oversized {
+                    // Raw content fits, the error envelope does not.
+                    ToolOutput::error("x".repeat(budget)).require_exact(budget)?;
+                }
+                ToolOutput::text("approved").require_exact(budget)
+            }
             fn approve<'a>(
                 &'a self,
                 _: &'a InvocationContext,
@@ -17943,6 +17957,7 @@ mod native_tool_ports {
             (ToolEffect::Write, Case::Approved),
             (ToolEffect::Process, Case::Approved),
             (ToolEffect::Write, Case::Declined),
+            (ToolEffect::Process, Case::Oversized),
             (ToolEffect::Process, Case::Missing),
             (ToolEffect::Write, Case::WrongArguments),
             (ToolEffect::Process, Case::WrongTool),
@@ -18013,6 +18028,10 @@ mod native_tool_ports {
                 turn.error
             );
             match case {
+                Case::Oversized => {
+                    assert!(turn.tool_records.is_empty());
+                    assert_eq!(probe.step.load(Ordering::SeqCst), 0);
+                }
                 Case::Declined | Case::Missing => assert!(turn.tool_records.is_empty()),
                 Case::Ordinary | Case::Approved => assert_eq!(probe.step.load(Ordering::SeqCst), 3),
                 _ => {

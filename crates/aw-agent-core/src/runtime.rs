@@ -7,12 +7,17 @@ use crate::{
     CancellationToken, Error, PrincipalId, Result,
 };
 use aw_agent_kernel::{
-    actor::{ActorDescriptor, ActorDirectory, ActorKey, ActorKind, ActorState, RuntimeKey},
+    actor::{ActorDescriptor, ActorDirectory},
     capability::Effect,
-    envelope::{Budget, Envelope, EnvelopeSpec, ExactGrant},
     hook_contract::{Continuation, HookFlow, Stage},
+    message::{Boundary, Class, Kind, Mailbox, Scope},
+};
+pub use aw_agent_kernel::{
+    actor::{ActorKey, ActorKind, ActorState, RuntimeKey},
+    envelope::{Access, Budget, Envelope, EnvelopeSpec, ExactGrant, Network},
     message::{
-        Accepted, ActorMessage, Boundary, Class, ControlKind, Kind, Mailbox, Scope, TurnTarget,
+        Accepted, ActorMessage, ContentType, ControlKind, Kind as MessageKind,
+        Scope as ControlScope, TurnTarget, MAX_PAYLOAD_BYTES,
     },
 };
 use sha2::{Digest as _, Sha256};

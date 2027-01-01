@@ -245,7 +245,8 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     &self.specs,
                     &self.turn.tool_records,
                 )?)
-            } else if resident_grants.is_some()
+            } else if agent.request_journal.is_some()
+                || resident_grants.is_some()
                 || (self.round_tools.is_some() && !self.specs.is_empty())
             {
                 Some(ToolDisclosure {
@@ -258,6 +259,13 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 None
             };
             self.selection_reader.revalidate()?;
+            let remaining = self.answer_limit.saturating_sub(self.turn.answer.len());
+            let request = crate::ModelRequest::for_attempt(
+                &invocation_context,
+                &self.messages,
+                &self.specs,
+                options,
+            );
             if let Some(j) = &agent.journal {
                 if let Some(segment) = self.journaled_authority_segment.as_ref() {
                     let identity_bytes = serde_json::to_vec(&self.identity).map_err(|_| {
@@ -337,9 +345,51 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                         .ok_or(Error::Protocol("opening retry lacks its settled refusal"))?;
                     start = start.after_opening_refusal(prior)?;
                 }
-                if let JournalAppend::DeferredByBudget(block) =
+                let admission = if let Some(binding) = &agent.request_journal {
+                    if self.messages.iter().any(|m| m.provider_context.is_some())
+                        || agent.compaction.has_window()
+                        || self
+                            .active_selection
+                            .provider()
+                            .delegated_binding()
+                            .is_some()
+                    {
+                        return Err(Error::Unavailable(
+                            "request admission cannot disclose private continuation",
+                        ));
+                    }
+                    controlled(
+                        access.check(&mut self.selection_reader),
+                        cancel.as_mut(),
+                        deadline,
+                    )
+                    .await?;
+                    tool_disclosure
+                        .as_ref()
+                        .ok_or(Error::Denied("missing request disclosure"))?
+                        .revalidate()?;
+                    binding.check(&invocation_context)?;
+                    // Even immediately ready validators can run past the deadline or signal Stop.
+                    if Instant::now() >= deadline {
+                        return Err(Error::Timeout);
+                    }
+                    if futures_util::FutureExt::now_or_never(cancel.as_mut()).is_some() {
+                        return Err(Error::Cancelled);
+                    }
+                    // Like start_invocation, do not abandon a possibly committed reservation on Stop.
+                    binding
+                        .journal
+                        .start_planned_invocation(crate::InvocationPlan {
+                            start,
+                            context: &invocation_context,
+                            request: &request,
+                            remaining,
+                        })
+                        .await?
+                } else {
                     j.start_invocation(id, start).await?
-                {
+                };
+                if let JournalAppend::DeferredByBudget(block) = admission {
                     let Some(refusal) = refusal else {
                         return Err(block);
                     };
@@ -351,7 +401,6 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
             if let Some(cursor) = &mut self.exchange {
                 cursor.pending = false;
             }
-            let remaining = self.answer_limit.saturating_sub(self.turn.answer.len());
             let mut sink = |text: &str| -> Result<()> {
                 self.sink_reader.revalidate()?;
                 self.turn.answer.push_str(text);
@@ -378,6 +427,9 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     if let Some(cursor) = &self.exchange {
                         cursor.validate_dispatch(agent, &invocation_context, binding.as_deref())?;
                     }
+                    if let Some(owner) = &agent.request_journal {
+                        owner.check(&invocation_context)?;
+                    }
                     let call = crate::ModelCall::admitted(
                         crate::provider::AdmittedInvocation {
                             context: &invocation_context,
@@ -390,9 +442,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                                 .map(|cursor| (cursor, binding.as_deref())),
                             tool_disclosure: tool_disclosure.as_ref(),
                         },
-                        &self.messages,
-                        &self.specs,
-                        options,
+                        request,
                     );
                     self.active_selection
                         .provider()

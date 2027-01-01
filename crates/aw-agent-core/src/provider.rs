@@ -186,6 +186,9 @@ impl<'a> AdmittedInvocation<'a> {
     pub fn revalidate(&self) -> Result<()> {
         self.selected.revalidate()?;
         self.agent.compaction_window(self.selected)?;
+        if let Some(binding) = &self.agent.request_journal {
+            binding.check(self.context)?;
+        }
         // A menu grant does not transfer a window if the same journal
         // changes branches during intent recording or transport setup.
         if self.window.is_some()

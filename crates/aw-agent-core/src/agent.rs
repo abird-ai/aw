@@ -371,6 +371,7 @@ impl AgentBuilder {
             events: None,
             needs_reconciliation: false,
             journal: None,
+            request_journal: None,
             execution_binding: None,
             execution_scope: None,
             frozen_harness: None,
@@ -688,6 +689,7 @@ pub struct Agent {
     events: Option<broadcast::Sender<AgentEvent>>,
     needs_reconciliation: bool,
     journal: Option<Arc<dyn TurnJournal>>,
+    pub(crate) request_journal: Option<Box<journal::RequestBinding>>,
     execution_binding: Option<AgentExecutionBinding>,
     execution_scope: Option<crate::ExecutionOwnershipScope>,
     frozen_harness: Option<crate::harness::FrozenHarness>,
@@ -1322,6 +1324,7 @@ impl Agent {
             events: self.events.clone(),
             needs_reconciliation: false,
             journal: None,
+            request_journal: None,
             execution_binding: None,
             execution_scope: None,
             frozen_harness: None,
@@ -2091,11 +2094,58 @@ impl Agent {
         state: HistoryState,
         journal: Option<Arc<dyn TurnJournal>>,
     ) -> Result<()> {
+        self.bind_history(state, journal, None)
+    }
+
+    /// Explicitly disclose each frozen public text request to this scoped journal
+    /// before provider polling. A successful ordinary load clears this enrollment.
+    pub fn load_history_with_requests(
+        &mut self,
+        state: HistoryState,
+        journal: Arc<dyn crate::RequestJournal>,
+    ) -> Result<()> {
+        self.bind_history(state, Some(journal.clone()), Some(journal))
+    }
+
+    fn bind_history(
+        &mut self,
+        state: HistoryState,
+        journal: Option<Arc<dyn TurnJournal>>,
+        requests: Option<Arc<dyn crate::RequestJournal>>,
+    ) -> Result<()> {
         let needs_reconciliation = state.needs_reconciliation;
         let previous_scope = self.journal_scope()?;
         let next_scope = journal
             .as_ref()
             .map_or(Ok(None), |journal| journal.invocation_scope())?;
+        let request_journal = if let Some(journal) = requests {
+            let scope = next_scope
+                .as_ref()
+                .filter(|s| !s.session_id.is_empty() && !s.branch_id.is_empty())
+                .ok_or(Error::Unavailable(
+                    "request admission requires a scoped journal",
+                ))?
+                .clone();
+            let owner = journal
+                .owner_incarnation()
+                .filter(|s| !s.is_empty())
+                .ok_or(Error::Unavailable(
+                    "request admission requires an owner incarnation",
+                ))?
+                .to_owned();
+            if journal.exchanges().is_some() {
+                return Err(Error::Unavailable(
+                    "request admission cannot replace exchange admission",
+                ));
+            }
+            Some(Box::new(journal::RequestBinding {
+                journal,
+                scope,
+                owner,
+            }))
+        } else {
+            None
+        };
         if self.frozen_harness.is_some()
             && (journal.is_none()
                 || previous_scope != next_scope
@@ -2163,6 +2213,7 @@ impl Agent {
         self.last_portable_trace.clear();
         self.needs_reconciliation = needs_reconciliation;
         self.journal = journal;
+        self.request_journal = request_journal;
         self.persistence_fault = false;
         Ok(())
     }
@@ -2741,6 +2792,16 @@ impl Agent {
             executor.current().check_binding(self.execution_binding())?;
             self.residence.check()?;
         }
+        if self.request_journal.is_some()
+            && (options.has_input_parts()
+                || self.compaction.has_window()
+                || self.executor.is_some()
+                || active_selection.provider().delegated_binding().is_some())
+        {
+            return Err(Error::Unavailable(
+                "request admission requires a local public text request",
+            ));
+        }
         let tool_checks = active_selection.preflight_turn_options(options)?;
         let identity = active_selection.identity().clone();
         let selection_reader = active_selection.reader()?;
@@ -3088,7 +3149,7 @@ impl Agent {
             .map(crate::retry::FailureEvidence::from_error);
         if let Err(e) = execution {
             portable_trace.push(machine.fail());
-            self.persistence_fault |= matches!(e, Error::Storage(_));
+            self.persistence_fault |= matches!(e, Error::Storage(_) | Error::StorageDetail(_));
             turn.outcome = if matches!(e, Error::Cancelled) {
                 Outcome::Cancelled
             } else {

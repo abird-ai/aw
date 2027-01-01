@@ -2120,7 +2120,22 @@ mod tests {
     struct Recorder {
         events: Arc<Mutex<Vec<String>>>,
     }
+    impl crate::RequestJournal for Recorder {
+        fn start_planned_invocation<'a>(
+            &'a self,
+            plan: crate::InvocationPlan<'a>,
+        ) -> JournalFuture<'a, JournalAppend> {
+            let id = plan.context().turn_id;
+            assert_eq!(plan.context().scope, self.invocation_scope().unwrap());
+            let prompt = &plan.request().messages().last().unwrap().content;
+            self.events.lock().unwrap().push(format!("plan:{prompt}"));
+            self.start_invocation(id, plan.into_start())
+        }
+    }
     impl TurnJournal for Recorder {
+        fn owner_incarnation(&self) -> Option<&str> {
+            Some("controller-writer")
+        }
         fn invocation_scope(&self) -> Result<Option<InvocationScope>> {
             Ok(Some(InvocationScope {
                 session_id: "test-session".into(),
@@ -2578,16 +2593,21 @@ mod tests {
         )
         .build()
         .unwrap();
+        let journal = Arc::new(Recorder {
+            events: Arc::default(),
+        });
         agent
-            .load_history(
-                HistoryState::default(),
-                Some(Arc::new(Recorder {
-                    events: Arc::new(Mutex::new(Vec::new())),
-                })),
-            )
+            .load_history_with_requests(HistoryState::default(), journal.clone())
             .unwrap();
         ctrl.send(input(actor, 1, 0, "paid intent"), 1).unwrap();
         assert!(ctrl.run_once(&mut agent, |_| Ok(())).await.is_err());
+        assert!(journal.events.lock().unwrap().starts_with(&[
+            "begin:1".into(),
+            "segment:1".into(),
+            "admission:1".into(),
+            "plan:paid intent".into(),
+            "intent:1".into(),
+        ]));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(
             ctrl.active().unwrap().is_some(),

@@ -172,6 +172,19 @@ impl<'a> ModelRequest<'a> {
             options: &PLAIN,
         }
     }
+    pub(crate) fn for_attempt(
+        context: &'a InvocationContext,
+        messages: &'a [Message],
+        tools: &'a [ToolSpec],
+        options: &'a TurnOptions,
+    ) -> Self {
+        Self {
+            model: &context.identity.model,
+            messages,
+            tools,
+            options,
+        }
+    }
     pub fn model(&self) -> &'a str {
         self.model
     }
@@ -213,28 +226,13 @@ impl<'a> ModelCall<'a> {
         options: &'a TurnOptions,
     ) -> Self {
         Self {
-            request: ModelRequest {
-                model: &context.identity.model,
-                messages,
-                tools,
-                options,
-            },
+            request: ModelRequest::for_attempt(context, messages, tools, options),
             access: Access::Bound(context),
         }
     }
-    pub(crate) fn admitted(
-        invocation: AdmittedInvocation<'a>,
-        messages: &'a [Message],
-        tools: &'a [ToolSpec],
-        options: &'a TurnOptions,
-    ) -> Self {
+    pub(crate) fn admitted(invocation: AdmittedInvocation<'a>, request: ModelRequest<'a>) -> Self {
         Self {
-            request: ModelRequest {
-                model: &invocation.context().identity.model,
-                messages,
-                tools,
-                options,
-            },
+            request,
             access: Access::Admitted(invocation),
         }
     }
@@ -254,6 +252,11 @@ impl<'a> ModelCall<'a> {
             Access::Admitted(a) => Some(a),
             _ => None,
         }
+    }
+    /// Require Agent admission, not merely a bound identity. Still revalidate at dispatch.
+    pub fn require_admission(&self) -> Result<&AdmittedInvocation<'a>> {
+        self.admission()
+            .ok_or(Error::Denied("Agent invocation admission required"))
     }
     pub fn revalidate(&self) -> Result<()> {
         if let Some(a) = self.admission() {
