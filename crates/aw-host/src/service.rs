@@ -27,6 +27,7 @@ use aw_store::SessionStore;
 use aw_tools::execution_ref::ExecutionRef;
 
 pub mod control;
+pub mod erasure;
 pub mod events;
 pub mod execution;
 pub mod harnesses;
