@@ -39,8 +39,13 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 
 ## Current work
 
-- [ ] **Held: open exchanges and scoped erasure.** Require approved owner,
-  claim, retirement and restore guarantees. No new replay or transfer.
+- [x] **[Admitted text](README.md#selection-on-admitted-text).** Share
+  borrowed whole-line windows and matching without changing file admission.
+- [x] **[Lifecycle SDK](CONTINUITY.md).** Direct journal claims and enrolled
+  Host erasure ports; isolated owners only. No SQLite, Actor or worker opt-in.
+- [ ] **Held: production continuation and erasure.** Require
+  approved owner, claim, retirement and restore guarantees. No new replay
+  or transfer.
 
 ### Execution resources
 
@@ -125,6 +130,19 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   providers, release performance, production load or deployment qualification.
 
 ## Tests and verification
+
+### Local SDK mechanisms
+
+- [x] A1, locked offline: workspace 3,652 passed, 26 ignored, no failures;
+  both process suites, strict all-target Clippy and formatting passed.
+  After tightening approval and terminal checks, Core/provider Clippy,
+  420 focused tests (1 ignored) and 9 reduced codec tests passed, including
+  native reader parity. Overlapping suites, not a second workspace run.
+
+- [x] A1: `aw-tools` read-only library (114), no-default Core generation,
+  parallel Read waves and retry (39). [Lifecycle fixtures](CONTINUITY.md#local-qualification)
+  exercise the direct journal and independently enrolled Host protocol.
+  No stock backend opt-in or restored-State activation.
 
 ### Original migration and review
 

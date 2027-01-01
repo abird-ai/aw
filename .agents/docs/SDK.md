@@ -1864,6 +1864,33 @@ impl Provider for Local {
   Return `Some(self)` for reviewed tools: approval and execution must use the
   same concrete instance. No fallback to ordinary execution.
 
+### Select already admitted text
+
+With `aw-tools` feature `read`, use `read::select(text, first, lines, bytes, stop)`
+for a borrowed whole-line window. Charge `raw.len()` with original terminators;
+`has_more` describes the suffix. Compile `search::LineMatcher::literal(pattern)`
+or `::regex(pattern, ignore_case)` once and iterate `matches(text, stop)` for
+one borrowed result per matching logical line. Handle cancellation as an error.
+These helpers never open or classify a file. Keep admission, revision, scan
+and disclosure budgets at the original owner.
+
+### Stage one model response
+
+- Derive `let spec = call.request().response_spec()?` after freezing the offer,
+  or build `aw_agent_core::response::ResponseSpec` from the exact inputs of
+  your own encoder. Limit calls and output before dispatch. No implicit tools.
+- `let mut stage = spec.stage();` gives one private `stage.writer()` for text,
+  media or indexed assembly. Use `stage.settle(result)` for a provider reply
+  or `stage.finish(result)` for a decoder's `ModelResponse`.
+- Only `ModelResponse::Reply` has a candidate terminal. Inspect `reply()`
+  and `answer()`; consume a selected capture with `forward(out)`. This does
+  not make a failing destination transactional. A refusal explanation is
+  private (`ModelReply::refusal_text()`), never an answer or history.
+- Before any physical dispatch becomes possible, mark the **original**
+  `ModelOutput` with `note_possible_dispatch()`. A hidden paid send followed
+  by an unsent correction cannot justify `BeforeDispatch`. This marker is
+  not a receipt: reserve, authorize, observe and settle each send separately.
+
 ### Use a restricted sender
 
 - Build `aw_providers::PreparedRequest::new(profile, request, evidence)?`
@@ -1881,6 +1908,31 @@ impl Provider for Local {
   if a correction is possible. `DecodedResponse::Rejected` carries a count
   and fault, not executable calls. Discard rejected text, settle the send
   separately and never infer retry permission from the fault.
+
+When **you** own encoding, disable `aw-providers` default features for a
+codec-only build. Use `aw_providers::codec::ResponsePlan::native(profile, &spec)`
+or [bind metered Chat](../plans/provider-contracts-2026-12-20/RESPONSES.md#restricted-sender-example).
+Indexed calls are opt-in. Raw argument and compact JSON limits are separate.
+Feed `plan.decoder(&mut observation, stage.writer())?` incrementally; consume
+`finish_model()` only at clean EOF. Check `observation.token_overrun()` even
+on failure. A typed rejection never grants retry or execution.
+
+### Continue or erase under owner custody
+
+- **Opt-in direct journals only.** Implement the [exchange protocol](../plans/shared-agent-apis/CONTINUITY.md#sealed-successor-not-transcript-replay)
+  on the same `TurnJournal`. Use versioned trusted Reads, no automatic retries
+  and an exact provider request projection. Inspect the authorized sealed head
+  and use `agent.continue_exchange(&reference, operation, &selected, cancel, on_event)`.
+  A claim must fence older writers, and `start_invocation` must atomically
+  consume its binding. Never reconstruct a new prompt from a paid prefix.
+- **Enrolled hosts only.** Under quarantine, open
+  `aw_host::service::erasure::Erasures::open(store, authority)` with the
+  [independent suppression authority](../plans/shared-agent-apis/CONTINUITY.md#required-host-boundary).
+  Inspect one canonical Session root, begin with that comparison and a stable
+  `OperationKey`, and use `status` and bounded `advance` under fresh authority.
+  `Fenced` is not `Complete`. Missing suppression must prevent opening.
+- Neither protocol is enabled on stock SQLite, Actor, worker or restored
+  Sessions. No wire operation, State migration or authority to activate a copy.
 
 ### Override one request
 

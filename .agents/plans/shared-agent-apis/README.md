@@ -148,6 +148,61 @@ pub enum GrepItem<'a> {
   the canonical target by disposition, not by comparing an error message.
   A wording change cannot affect scheduling or grant access.
 
+### Selection on admitted text
+
+A contained reader may authorize a different set of UTF-8 files from AW.
+Share the line algorithms, **not** the decision to open or classify a file.
+Available in `aw-tools` under `read`, without a filesystem backend:
+
+```rust
+// aw_tools::read
+pub struct TextWindow<'a> {
+    pub raw: &'a str,
+    pub first: usize,
+    pub lines: usize,
+    pub has_more: bool,
+}
+pub fn select<'a>(
+    text: &'a str, first: usize, lines: usize, max_bytes: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<TextWindow<'a>, ReadError>;
+
+// aw_tools::search
+impl LineMatcher {
+    pub fn literal(pattern: &str) -> Result<Self, QueryError>;
+    pub fn regex(pattern: &str, ignore_case: bool) -> Result<Self, QueryError>;
+    pub fn matches<'a>(
+        &'a self, text: &'a str, stop: &'a dyn Fn() -> bool,
+    ) -> impl Iterator<Item = Result<GrepLine<'a>, ReadError>> + 'a;
+}
+```
+
+- The caller admits a complete bounded `&str`, verifies source and revision,
+  hashes raw bytes, checks cancellation and charges the actual read, including
+  skipped, failed or nonmatching work. A form feed can be acceptable there.
+  Never retry a failed `window` or `grep_with` using a weaker classifier.
+  Keep the [default guard](../../../crates/aw-tools/src/text.rs), containment
+  and streaming I/O errors unchanged.
+- `select` borrows one contiguous whole-line slice. One-based first line,
+  positive count and cap, checked offset work as for `read::window`. Empty at
+  start gives an empty window; past EOF, cancellation or an oversized first
+  line fails. A later line that cannot fit leaves a whole prefix and
+  `has_more`. This flag means a suffix, not a skipped prefix. No numbering,
+  LF join, line vector or mid-line cursor. Share the whole-line fit decision
+  with the streaming reader without making that reader buffer the file.
+- Charge `raw.len()` including actual terminators. `raw.lines()` and match
+  rows omit LF and CRLF, preserve a lone CR and have no phantom trailing
+  line. `alpha\r\n` costs seven bytes and has one five-byte logical payload.
+  A caller requiring a nonempty range rejects an empty window.
+- Compile once per query. Reuse bounded grep pattern validation and matching;
+  literal is exact, case-sensitive substring search. Yield one borrowed
+  primary per matching line in file order, no context or path. Check `stop`
+  while scanning nonmatches too; terminate on the first error. Bound input
+  before scanning. The owner stops at its hit/byte limits, may look ahead
+  one match to prove truncation, and must not infer coverage after stopping.
+  Keep file ordering, cross-file budgets, digest, output escaping and context
+  obligations with their current owners. No implicit authority in a match.
+
 ## Validation
 
 ```rust
@@ -342,15 +397,17 @@ fn prepare_context<'a>(&'a self, read: ContextRead<'a>)
   each send once. Keep actual wire identity separate from declaration evidence.
   Corrections stay in the adapter before returning an accepted reply, never in
   the policy. Reuse `AuxiliaryExecutor` where one-shot work already fits.
-- **Held: open exchanges.** Reuse `RetryClaim` and `bind_claimed_retry` for
-  supported operations. Do not broaden [answer-only retry](../../../crates/aw-agent-core/src/agent/tool_checkpoint.rs)
-  or expose `resume(Vec<Message>)`. A future continuation must consume a live
+- [Response and send boundaries](../provider-contracts-2026-12-20/RESPONSES.md)
+  keep per-send metering separate from logical retries.
+- **Direct SDK only: [open exchanges](CONTINUITY.md#sealed-successor-not-transcript-replay).**
+  Reuse `RetryClaim` and `bind_claimed_retry` for supported operations. Do not broaden [answer-only retry](../../../crates/aw-agent-core/src/agent/tool_checkpoint.rs)
+  or expose `resume(Vec<Message>)`. `Agent::continue_exchange` requires a live
   claim bound to the exact prefix, request, declarations, prior IDs, receipts,
   remaining budgets, branch and writer generation. Revalidate sources and
   authority. Unknown effects or payment without a sealed successor require
   reconciliation, not replay.
-- **Held: Store transfer.** Candidate
-  `SessionStore::erase_session_tree(&self, claim: &ErasureClaim) -> Result<ErasureStatus>`.
+- **Held: [Store transfer](CONTINUITY.md#restartable-session-erasure).**
+  Use the enrolled Host erasure port, not a public delete by ID.
   One operation ID bound to tenant, root, scope and generation. Fence stale
   workers and readers before restartable cleanup. Cover children, branches,
   queued inputs, context, attachments, outputs and derived indexes. Protect
