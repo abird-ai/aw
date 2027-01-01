@@ -9,6 +9,28 @@ The same typed Clap Arg IDs, short flags, value parsers, environment names, stat
 This is a breaking source change; release/version decisions and unfinished qualification are tracked in [release readiness](../plans/release-readiness/TODO.md). Historical implementation is accepted at the [recorded Git checkpoint](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
 
+## Session execution
+
+`aw agent` (alias `aw serve`), `aw web` and `aw team serve` accept
+`--session-execution` at launch. The owner keeps the listener, credentials and Store.
+
+- `in-process` (default): run directly. Use this for writes, shell, Jobs,
+  policy hooks, media and other unsupported worker contracts.
+- `process`: start a private worker on first use and reuse it across successful
+  Turns. Separates crashes, **not** OS permissions.
+- `sandboxed-process`: require the Linux Compute profile. No fallback.
+
+For example, add `--session-execution process --tools-mode off` to an
+otherwise configured `aw agent` invocation. Start with text prompts. Check
+[worker support](../plans/shared-agent-apis/EXECUTION.md#current-support)
+before enabling Tools: an unsupported offer rejects the Turn before inference.
+After worker loss, inspect the original receipt and effects. The listener can
+stay up even though the affected Session needs reactivation. Do not replay
+an interrupted request just because the worker stopped.
+
+Use `--subagent-execution` separately for permitted native CLI children.
+The server switch does not grant delegation.
+
 ## Native Agent references
 
 In a durable Session, native Jobs and model history-source requests accept `^` for the current Agent’s visible parent. Forking history does not create a parent relation. A direct parent can queue work or request close on its delegated child, not on a sibling history fork in the child’s Session. Attached RPC clients use canonical refs instead.
@@ -1623,6 +1645,7 @@ The canonical run flags are:
 | `-a, --account-id ACCOUNT` | Override the permitted provider account. |
 | `--tools-mode MODE` | Override the local filesystem/shell tool grant/profile for this run. |
 | `--subagent-enabled` | Explicitly permit bounded durable child-Agent inference through the canonical `agent` tool. Separate from local file-tool grants. |
+| `--subagent-execution MODE` | With `--subagent-enabled` on the native SQLite CLI, grant a [placement](#session-execution). First value is the default; repeat to expose only granted choices to the model. |
 | `--subagent-tools MODE` | Host-selected child file tools: `off` (default), `read-only`, or `rw`; non-off requires `--subagent-enabled` and an isolated clean Git worktree. `full` is rejected for children. |
 | `--subagent-max-created N` | Root-turn child-allocation cap; default 32, hard max 32. |
 | `--subagent-max-active N` | Root-turn concurrent child cap; default 4, hard max 4 and cannot exceed max-created. |

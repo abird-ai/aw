@@ -1081,13 +1081,16 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                         .map(aw_agent_core::Generation::into_turn)
                 }
             };
-            #[cfg(target_os = "linux")]
-            let drive = observations::Capture::drive(capture.as_ref(), drive);
-            let result = host
-                .runtime
-                .as_ref()
-                .ok_or(Error::Storage("runtime missing"))?
-                .block_on(aw_tools_adapter::wait::observe(drive));
+            let result = {
+                // Only a pinned borrow crosses the Files and wait observation scopes.
+                let drive = std::pin::pin!(drive);
+                #[cfg(target_os = "linux")]
+                let drive = observations::Capture::drive(capture.as_ref(), drive);
+                host.runtime
+                    .as_ref()
+                    .ok_or(Error::Storage("runtime missing"))?
+                    .block_on(aw_tools_adapter::wait::observe(drive))
+            };
             drop(publisher);
             view.change(|s| s.live_input = None);
             host.remember_turn(&result, aw::config::TuiMode::Fullscreen);

@@ -64,6 +64,8 @@ pub mod sessions;
 pub mod terminal;
 #[cfg(feature = "web")]
 pub mod web;
+#[cfg(feature = "web")]
+pub use aw_host::execution::session_process;
 #[cfg(feature = "surfaces")]
 pub use aw_surfaces as surfaces;
 

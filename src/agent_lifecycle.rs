@@ -30,10 +30,10 @@ use std::sync::{
 };
 
 /// Build the executor for a host that waits synchronously for its next Turn.
-/// Finite Jobs need a worker that can progress between calls to `block_on`.
+/// Finite Jobs and child process brokers can need progress between calls to `block_on`.
 #[doc(hidden)]
-pub fn build_agent_runtime(owns_finite_jobs: bool) -> std::io::Result<tokio::runtime::Runtime> {
-    let mut builder = if owns_finite_jobs {
+pub fn build_agent_runtime(needs_progress: bool) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = if needs_progress {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.worker_threads(1);
         builder
@@ -672,6 +672,8 @@ pub struct HostAgentActivation {
     selection: ProviderSelection,
     options: AgentOptions,
     scheduled_retry: aw_store::RetryPolicy,
+    #[cfg(feature = "web")]
+    session_executor: Option<Arc<dyn aw_agent_core::resident::SessionExecutor>>,
     tools: aw_tools_adapter::LocalToolOptions,
     mcp_tools: Option<aw_mcp::PreparedTools>,
     router: Arc<agent_jobs::Router>,
@@ -724,6 +726,8 @@ impl HostAgentActivation {
             selection,
             options,
             scheduled_retry: Default::default(),
+            #[cfg(feature = "web")]
+            session_executor: None,
             tools,
             mcp_tools: None,
             router,
@@ -737,6 +741,16 @@ impl HostAgentActivation {
     /// Host-resolved policy for new durable operations, not a retry wake.
     pub fn with_scheduled_retry(mut self, policy: aw_store::RetryPolicy) -> Self {
         self.scheduled_retry = policy;
+        self
+    }
+
+    /// The host selects the executor; each activation gets its own residence.
+    #[cfg(feature = "web")]
+    pub fn with_session_executor(
+        mut self,
+        executor: Arc<dyn aw_agent_core::resident::SessionExecutor>,
+    ) -> Self {
+        self.session_executor = Some(executor);
         self
     }
 
@@ -932,18 +946,21 @@ impl HostAgentActivation {
                 builder,
                 &tools,
             )?;
+            #[cfg(feature = "web")]
+            agent.set_session_executor(self.session_executor.clone());
             if let Some((manager, rev)) = source_open {
                 self.store.agent_open_with_source(manager, rev, &source)?;
             }
             let (view, handle) = self.store.activate_with_source(&source)?;
-            let journal = handle.with_retry_policy(self.scheduled_retry.clone())?;
-            agent.load_history(view.history, Some(Arc::new(journal)))?;
+            let journal = Arc::new(handle.with_retry_policy(self.scheduled_retry.clone())?);
+            agent.load_history(view.history, Some(journal.clone()))?;
             agent.bind_execution_owner(execution)?;
             let owner = actor_owner::Service::attach_for_agent_with_source(
                 self.store.clone(),
                 &agent,
                 source,
-            )?;
+            )?
+            .with_worker_journal(journal)?;
             return start(agent, owner, None, None);
         }
         if source_open.is_some() {
@@ -956,12 +973,14 @@ impl HostAgentActivation {
         let (view, handle) =
             self.store
                 .activate(&self.actor, &binding.session_id, &binding.branch_id)?;
-        let journal = handle.with_retry_policy(self.scheduled_retry.clone())?;
+        let journal = Arc::new(handle.with_retry_policy(self.scheduled_retry.clone())?);
         let (builder, tools) = prepare(view.session.binding);
         let ceiling = builder.tool_policy_snapshot();
         let configured = self.configure_ambient(builder, tools)?;
         let mut agent = configured.builder.build()?;
-        agent.load_history(view.history, Some(Arc::new(journal)))?;
+        #[cfg(feature = "web")]
+        agent.set_session_executor(self.session_executor.clone());
+        agent.load_history(view.history, Some(journal.clone()))?;
         agent.bind_execution_owner(execution)?;
         let creation_ceiling =
             creation_harness::CreationCeiling::new(&ceiling, agent.options().max_output_bytes);
@@ -981,7 +1000,8 @@ impl HostAgentActivation {
             &binding.session_id,
             &binding.branch_id,
             &agent,
-        )?;
+        )?
+        .with_worker_journal(journal)?;
         start(agent, owner, configured.job_runtime, Some(creation_ceiling))
     }
 }

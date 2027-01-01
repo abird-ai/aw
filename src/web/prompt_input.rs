@@ -132,33 +132,35 @@ impl WebInput {
         self.owner.withdraw_unstarted_input(&self.input_id)?;
         Ok(())
     }
+}
 
-    pub fn failed_result(
-        &self,
-        error: Error,
-        p: &PersistentSession,
-        request: &str,
-        digest: &str,
-        run_id: u64,
-    ) -> Result<Turn> {
-        if self.withdraw_unstarted().is_ok() {
-            return Err(error);
-        }
-        // The final Turn can be durable while its original Input still owns an
-        // unresolved effect. Show that failure without settling or replaying the Input.
-        p.store
-            .web_result(&p.actor, request, digest)?
-            .filter(|(r, _)| {
-                r.run_id == run_id
-                    && r.state == "settled"
-                    && r.input_id.as_deref() == Some(self.input_id.as_str())
-            })
-            .and_then(|(_, turn)| turn)
-            .filter(|turn| {
-                turn.outcome != aw_agent_core::Outcome::Completed && turn.needs_reconciliation
-            })
-            .ok_or(Error::Storage("web Input settlement requires inspection"))
+// A committed Turn can outlive its worker or its Input claim. Project only
+// the exact receipt; reading it neither settles the claim nor permits replay.
+pub(super) fn failed_result(
+    input: Option<&WebInput>,
+    p: &PersistentSession,
+    request: &str,
+    digest: &str,
+    run_id: u64,
+    lost: bool,
+) -> Result<Option<Turn>> {
+    if !lost && input.is_none_or(|i| i.withdraw_unstarted().is_ok()) {
+        return Ok(None);
     }
+    let turn = p
+        .store
+        .web_result(&p.actor, request, digest)?
+        .filter(|(r, _)| {
+            r.run_id == run_id
+                && (r.state == "settled" || (lost && r.state == "interrupted"))
+                && r.input_id.as_deref() == input.map(|i| i.input_id.as_str())
+        })
+        .and_then(|(_, turn)| turn)
+        .filter(|turn| {
+            lost || (turn.outcome != aw_agent_core::Outcome::Completed && turn.needs_reconciliation)
+        })
+        .ok_or(Error::Storage("web Input settlement requires inspection"))?;
+    Ok(Some(turn))
 }
 
 pub(super) enum Reservation {
@@ -329,5 +331,19 @@ pub(super) fn bound_owner(
             agent,
         )?);
     }
-    Ok(owner.clone())
+    let retained = owner.clone();
+    drop(owner);
+    retained
+        .map(|owner| for_driver(owner, agent, p))
+        .transpose()
+}
+
+// A reload can replace the journal cursor without changing the Actor binding.
+// Bind the driver clone to the very handle installed by this projection.
+pub(super) fn for_driver(owner: Service, agent: &Agent, p: &PersistentSession) -> Result<Service> {
+    if agent.session_executor().is_some() {
+        owner.with_worker_journal(Arc::new(p.handle.clone()))
+    } else {
+        Ok(owner)
+    }
 }

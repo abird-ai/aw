@@ -39,6 +39,66 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 - [ ] **Held: open exchanges and scoped erasure.** Require approved owner,
   claim, retirement and restore guarantees. No new replay or transfer.
 
+### Execution placement
+
+[Host API and failure boundaries](EXECUTION.md) · base `4f186dbf`
+
+**Opt-in checkpoint** · `pvl-a1`, AW `main`, working tree only. No staging,
+publication or deployment. Use [current support](EXECUTION.md#current-support)
+and the [CLI](../../docs/CLI.md#session-execution) /
+[SDK](../../docs/SDK.md#hosted-session-workers) guides. Continue in the main
+session; no additional subagents.
+
+- Review fixes: revalidate installed grants at provider disclosure, preserve
+  exact per-call denials, distinguish incomplete replies from EOF and keep a
+  lost or abandoned generation fenced. Changed history invalidates warm
+  state even without a new Turn ID. A new Agent cannot inherit another
+  Agent's private Tool team.
+- The original Store ticket now disarms only its own pending retry under
+  the writer fence, even if failure settlement already committed. Web and
+  Actor callers no longer look it up again using the journal owner.
+- Fresh verification: locked offline core, host, Store and CLI including
+  rustdoc: **2,017 passed, 15 ignored, 0 failed**, plus both harness-free
+  process tests. After moving retry cleanup into Store, seven relevant
+  tests and both executables passed again. Covered cancellation, default
+  stack use and invalidating a claimed retry without touching a second wait.
+- Separate checks: 17 Node-backed Rust cases (overlap with ignored tests),
+  226 Node web/SDK and 8 release-output tests passed. Formatting and strict
+  all-target workspace Clippy passed with `aw-host/worker,aw-host/linux-sandbox`.
+  Reduced kernel, embedded `alloc`, stateless/minimal/durable/web CLI and
+  standalone host worker checks passed, plus three no-default core generation
+  tests. Durable and web cuts still report dead-code warnings.
+- Previous opt-in checkpoint: locked offline workspace sweep plus corrected
+  CLI target (workspace observation driver pinned on the default stack):
+  **3,641 passed, 30 ignored, no remaining failures**. Both harness-free
+  process executables passed.
+- Prior local debug sample: durable SQLite `aw agent`, Tools off, loopback
+  SSE through Follow end. Three launches per mode, 10 warm Turns each;
+  99 replies, one stable worker PID per process-mode Session. Median
+  first/warm ms: direct 45.9/34.4, process 65.8/36.3, sandboxed 49.3/38.8.
+  Median worker RSS after 11 Turns: 26.7/27.0 MiB (includes shared pages).
+  Not remeasured in review; not release, load or long-history qualification.
+
+- [x] Opt-in host composition: exact selectors, scoped groups, minimum
+  profiles, harness/placement grants. Preserve default direct CLI and SDK calls.
+- [x] Private worker and explicit child groups: retain the guest Agent and
+  installed Tools across successful Turns. Original owner keeps claim,
+  journal, provider and capability checks. Actor loss fences the incarnation;
+  exact Store recovery preserves committed results without replay.
+- [x] Bounded component teams, stateless Read callbacks, ABI 3 per-installation
+  launch, Linux Compute and explicit CLI placement. See
+  [supported contracts](EXECUTION.md#current-support).
+- [ ] **Before default cutover:** Replace mirrored Agent control flow
+  with one worker-driven generation and scoped owner services. Preserve
+  authority updates, continuation, paid results and cancellation. Cover
+  reviewed writes, authored Read/State, shell, Jobs, routed effects, hooks,
+  non-text options and independent placement inside resident Sessions.
+- [ ] Finish cross-controller accounting, quiescent retirement, managed
+  child reactivation and loss during an outstanding nested port request.
+  Qualify long-history and concurrent costs. Keep server defaults unchanged
+  until [cutover criteria](EXECUTION.md#cutover-criteria) pass. No Wasm engine
+  selected. Prior migration results below do not qualify this rollout.
+
 ## Tests and verification
 
 - [x] `cargo test --workspace --locked --offline --no-fail-fast`:

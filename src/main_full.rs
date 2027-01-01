@@ -521,6 +521,11 @@ pub(crate) struct ToolCliArgs {
     /// This can incur additional provider usage.
     #[arg(long)]
     subagents: bool,
+    /// Child Session placement (default: in-process). Repeat to let the model choose;
+    /// the first value remains the default when placement is omitted.
+    #[cfg(feature = "web")]
+    #[arg(long, value_enum, requires = "subagents")]
+    subagent_execution: Vec<SessionExecution>,
     /// File tools for isolated child worktrees: off, read-only or rw. No shell.
     #[arg(long, default_value = "off")]
     subagent_tools: aw::ToolMode,
@@ -753,6 +758,60 @@ impl OwnerTargetCliArgs {
             allow_context_transfer: self.allow_context_transfer,
             ..TargetCliArgs::default()
         }
+    }
+}
+
+#[cfg(feature = "web")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum SessionExecution {
+    InProcess,
+    Process,
+    SandboxedProcess,
+}
+
+#[cfg(feature = "web")]
+impl SessionExecution {
+    pub(crate) const SERVER_DEFAULT: Self = Self::InProcess;
+
+    fn child(self) -> aw_host::execution::Child {
+        use aw_host::execution::{Child, SandboxProfile, Worker};
+        match self {
+            Self::InProcess => Child::WithParent,
+            Self::Process => Child::Own(Worker::process()),
+            Self::SandboxedProcess => Child::Own(Worker::sandboxed(SandboxProfile::Compute)),
+        }
+    }
+
+    fn children(modes: &[Self]) -> Result<Option<Arc<subagents::ChildExecution>>> {
+        use clap::ValueEnum;
+        let default = match modes {
+            [] | [Self::InProcess] => return Ok(None),
+            [first, ..] => first,
+        };
+        let mut children = aw_host::execution::Children::new(default.child());
+        if modes.len() > 1 {
+            for mode in modes {
+                let label = mode
+                    .to_possible_value()
+                    .ok_or(Error::Denied("unknown child placement"))?;
+                children = children.offer(label.get_name(), mode.child())?;
+            }
+        }
+        Ok(Some(Arc::new(subagents::ChildExecution::new(children)?)))
+    }
+
+    pub(crate) fn executor(
+        self,
+    ) -> Result<Option<Arc<dyn aw_agent_core::resident::SessionExecutor>>> {
+        let sandboxed = match self {
+            Self::InProcess => return Ok(None),
+            Self::Process => false,
+            Self::SandboxedProcess => true,
+        };
+        Ok(Some(Arc::new(aw::session_process::SessionProcess::new(
+            std::env::current_exe()?,
+            sandboxed,
+        )?)))
     }
 }
 
@@ -1421,6 +1480,10 @@ struct RpcCommandCliArgs {
 
 #[derive(clap::Args, Debug)]
 struct AgentCliArgs {
+    /// Execution mode for this owner and its managed child Sessions.
+    #[cfg(feature = "web")]
+    #[arg(long, value_enum, default_value_t = SessionExecution::SERVER_DEFAULT)]
+    session_execution: SessionExecution,
     #[command(flatten)]
     startup: AgentStartupArgs,
     #[command(flatten)]
@@ -1437,6 +1500,10 @@ struct AgentCliArgs {
 
 #[derive(clap::Args, Debug)]
 struct WebCommandCliArgs {
+    /// Execution mode for Sessions served by this web host.
+    #[cfg(feature = "web")]
+    #[arg(long, value_enum, default_value_t = SessionExecution::SERVER_DEFAULT)]
+    session_execution: SessionExecution,
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[command(subcommand)]
     command: Option<web_service::Command>,
@@ -1493,6 +1560,8 @@ pub(crate) struct RunArgs {
     rpc_actor_remote: Option<ActorRemoteCliOptions>,
     diagnostics_protocol: bool,
     web: bool,
+    #[cfg(feature = "web")]
+    session_execution: SessionExecution,
     app_mode: AppModeArg,
     tui_mode_override: Option<config::TuiMode>,
     socket: Option<PathBuf>,
@@ -1598,6 +1667,8 @@ pub(crate) struct RunArgs {
     tool_root: Option<PathBuf>,
     bash: Option<PathBuf>,
     subagents: bool,
+    #[cfg(feature = "web")]
+    subagent_execution: Vec<SessionExecution>,
     subagent_tools: aw::ToolMode,
     subagent_max_created: u32,
     subagent_max_active: u32,
@@ -1798,6 +1869,12 @@ impl RunArgs {
             rpc_actor_remote: None,
             diagnostics_protocol: false,
             web,
+            #[cfg(feature = "web")]
+            session_execution: if web || agent_mode {
+                SessionExecution::SERVER_DEFAULT
+            } else {
+                SessionExecution::InProcess
+            },
             app_mode: AppModeArg::Agent,
             tui_mode_override: None,
             socket: owner.socket,
@@ -1917,6 +1994,8 @@ impl RunArgs {
             tool_root: tools.local.tool_root,
             bash: tools.local.bash,
             subagents: tools.subagents,
+            #[cfg(feature = "web")]
+            subagent_execution: tools.subagent_execution,
             subagent_tools: tools.subagent_tools,
             subagent_max_created: tools.subagent_max_created,
             subagent_max_active: tools.subagent_max_active,
@@ -2163,13 +2242,17 @@ impl AgentCliArgs {
             true,
         );
         run.agent_ref = self.startup.agent_ref;
+        #[cfg(feature = "web")]
+        {
+            run.session_execution = self.session_execution;
+        }
         run
     }
 }
 
 impl WebCommandCliArgs {
     fn into_run(self) -> RunArgs {
-        RunArgs::compose(
+        let run = RunArgs::compose(
             Vec::new(),
             false,
             true,
@@ -2182,7 +2265,13 @@ impl WebCommandCliArgs {
             None,
             false,
             false,
-        )
+        );
+        #[cfg(feature = "web")]
+        let run = RunArgs {
+            session_execution: self.session_execution,
+            ..run
+        };
+        run
     }
 }
 
@@ -2815,6 +2904,21 @@ fn run_agent_with_shell_containment(
             "--subagent-enabled requires the native single-user CLI",
         ));
     }
+    #[cfg(feature = "web")]
+    let child_execution = {
+        if !args.subagent_execution.is_empty()
+            && (!args.subagents
+                || args.rpc_actor_owner
+                || mcp_stdio
+                || args.no_state
+                || args.store_backend != resources_cli::SessionStoreBackendArg::Sqlite)
+        {
+            return Err(Error::Denied(
+                "--subagent-execution requires --subagent-enabled on a native SQLite owner",
+            ));
+        }
+        SessionExecution::children(&args.subagent_execution)?
+    };
     #[cfg(all(feature = "web", target_os = "linux"))]
     let child_mcp = args.server_control_child_mcp.is_some();
     #[cfg(not(all(feature = "web", target_os = "linux")))]
@@ -2846,6 +2950,8 @@ fn run_agent_with_shell_containment(
             "process extensions require native single-user Agent mode; not web/owner",
         ));
     }
+    #[cfg(feature = "web")]
+    let session_executor = args.session_execution.executor()?;
     let standalone_web = wants_web && !wants_owner;
     if !standalone_web && (args.web_save_defaults || args.web_ignore_defaults) {
         return Err(Error::Config("web defaults apply only to standalone aw web".into()));
@@ -3895,7 +4001,12 @@ fn run_agent_with_shell_containment(
                     directory.as_deref(),
                 )?;
                 let mut agent = configured.agent;
-                agent.set_pre_dispatch_policy(file_config.retry_settings(args.pre_dispatch_retries)?.policy)?;
+                agent.set_session_executor(session_executor);
+                agent.set_pre_dispatch_policy(
+                    file_config
+                        .retry_settings(args.pre_dispatch_retries)?
+                        .policy,
+                )?;
                 for (name, profile) in &profiles {
                     if name == &settings.profile_name && settings.profile.model.is_some() {
                         continue; // Already registered on the configured Agent.
@@ -4057,6 +4168,7 @@ fn run_agent_with_shell_containment(
                 args.workspace.clone(),
                 args.account.clone(),
             );
+            host.session_executor = session_executor;
             host.budget_owner = budget_owner;
             if let Some(owner) = store {
                 host.sqlite_store = Some(owner);
@@ -4417,6 +4529,10 @@ fn run_agent_with_shell_containment(
         args.workspace.clone(),
         args.account.clone(),
     );
+    #[cfg(feature = "web")]
+    {
+        host.child_execution = child_execution;
+    }
     host.budget_owner = budget_owner;
     if let Some(owner) = store {
         host.sqlite_store = Some(owner);
@@ -4734,6 +4850,9 @@ fn run_schedule_due(args: ScheduleRunDueCliArgs) -> Result<u8> {
         .map_err(|_| Error::Storage("system clock precedes Unix epoch"))?
         .as_micros()
         .min(i64::MAX as u128) as i64;
+    // Reject unsupported or ambiguous placement before claiming a scheduled run.
+    #[cfg(feature = "web")]
+    SessionExecution::children(&args.tools.subagent_execution)?;
     let (store, definitions) = sessions::open_sqlite_owner_with_definitions(&state)?;
     // One owner and one cutoff. Only a verified pre-intent wait yields
     // to another schedule. Each admitted pipeline prints its own result.
@@ -4961,6 +5080,8 @@ struct Host {
     #[cfg(target_os = "linux")]
     bash_sandbox: Option<aw_tools_adapter::BashSandbox>,
     subagents_enabled: bool,
+    #[cfg(feature = "web")]
+    child_execution: Option<Arc<subagents::ChildExecution>>,
     subagent_tools: aw::ToolMode,
     subagent_max_created: u32,
     subagent_max_active: u32,
@@ -4989,6 +5110,8 @@ struct Host {
     #[cfg(feature = "routing")]
     last_route_operation: Option<String>,
     agent: Option<Agent>,
+    #[cfg(feature = "web")]
+    session_executor: Option<Arc<dyn aw_agent_core::resident::SessionExecutor>>,
     actor_owner: Option<aw::actor_owner::Service>,
     #[cfg(feature = "workspace")]
     native_source_withdrawal: Option<Arc<native_source_root::Withdrawal>>,
@@ -5055,6 +5178,8 @@ struct StdioAgentCreatePort {
     settings: aw::config::Settings,
     retry: aw::retry::RetryPolicy,
     scheduled_retry: aw_store::RetryPolicy,
+    #[cfg(feature = "web")]
+    session_executor: Option<Arc<dyn aw_agent_core::resident::SessionExecutor>>,
     account_selector: Option<String>,
     tools: aw::LocalToolOptions,
     router: std::sync::Arc<aw::agent_jobs::Router>,
@@ -6113,7 +6238,12 @@ impl StdioAgentCreatePort {
             configured.options,
             self.tools.clone(),
             self.router.clone(),
-        )?.with_scheduled_retry(self.scheduled_retry.clone());
+        )?
+        .with_scheduled_retry(self.scheduled_retry.clone());
+        #[cfg(feature = "web")]
+        if let Some(executor) = &self.session_executor {
+            activation = activation.with_session_executor(executor.clone());
+        }
         if let Some(workers) = &self.child_workers {
             if let Some(key) = creation_key {
                 if let Some(tools) = workers.mcp_tools_for(key)? {
@@ -7005,6 +7135,8 @@ impl Host {
             #[cfg(target_os = "linux")]
             bash_sandbox: None,
             subagents_enabled,
+            #[cfg(feature = "web")]
+            child_execution: None,
             subagent_tools,
             subagent_max_created,
             subagent_max_active,
@@ -7033,6 +7165,8 @@ impl Host {
             #[cfg(feature = "routing")]
             last_route_operation: None,
             agent: None,
+            #[cfg(feature = "web")]
+            session_executor: None,
             actor_owner: None,
             #[cfg(feature = "workspace")]
             native_source_withdrawal: None,
@@ -7501,16 +7635,17 @@ impl Host {
             self.state_dir.as_deref(),
         )?;
         let job_runtime = configured.job_runtime;
-        if mode == AgentHostMode::Foreground
-            && !web
-            && job_runtime.is_some()
-            && self.runtime.is_none()
-        {
-            // A foreground owner blocks on terminal or RPC input between Turns.
-            // Keep its original background Jobs running while no prompt is active.
+        let needs_progress = job_runtime.is_some();
+        #[cfg(feature = "web")]
+        let needs_progress = needs_progress || self.child_execution.is_some();
+        if mode == AgentHostMode::Foreground && !web && needs_progress && self.runtime.is_none() {
+            // A foreground child's broker stays on the launching runtime after
+            // handoff. Keep it and background Jobs moving between prompts.
             self.runtime = Some(aw::agent_lifecycle::build_agent_runtime(true)?);
         }
         let mut agent = configured.agent;
+        #[cfg(feature = "web")]
+        agent.set_session_executor(self.session_executor.clone());
         // Without a journal there is no later Session registration. The
         // sandbox path may have already bound this exact live owner.
         if mode == AgentHostMode::Foreground
@@ -7712,6 +7847,8 @@ impl Host {
                     .any(|name| name == "harness"),
             )
             .with_child_tool_runtime(self.tools.concurrency, self.tools.limits)?;
+            #[cfg(feature = "web")]
+            let service_config = service_config.with_child_execution(self.child_execution.clone());
             let service = subagents::Service::new(
                 persistent.store.clone(),
                 agent.provider_accounts(),
@@ -7854,6 +7991,12 @@ impl Host {
                     &branch,
                     &agent,
                 )?;
+                #[cfg(feature = "web")]
+                let owner = if agent.session_executor().is_some() {
+                    owner.with_worker_journal(Arc::new(persistent.handle.clone()))?
+                } else {
+                    owner
+                };
                 // Registration can reconcile retained Inputs. Fence it before publication.
                 if let Some(pin) = startup {
                     if agent.execution_binding() != Some(pin.binding())
@@ -7910,6 +8053,8 @@ impl Host {
                     settings: self.settings.clone(),
                     retry: agent.options().retry,
                     scheduled_retry: sessions::scheduled_retry_policy(&self.file_config)?,
+                    #[cfg(feature = "web")]
+                    session_executor: agent.session_executor(),
                     account_selector: self.account_selector.clone(),
                     tools: child_tools,
                     router: router.clone(),
@@ -10718,6 +10863,21 @@ fn interactive(
     host.finish_tui(screen)
 }
 fn main() -> ExitCode {
+    #[cfg(feature = "web")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        let sandboxed = match (args.next(), args.next()) {
+            (Some(arg), None) if arg == "__aw-session-worker-v1" => Some(false),
+            (Some(arg), None) if arg == "__aw-session-worker-v1-sandboxed" => Some(true),
+            _ => None,
+        };
+        if let Some(sandboxed) = sandboxed {
+            return match aw::session_process::run_worker(sandboxed) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+    }
     tui::terminal_session::install_emergency_restore_hooks();
     match run() {
         Ok(n) => ExitCode::from(n),
@@ -13315,6 +13475,52 @@ mod phase54_cli_tests {
         shifted.apply_web_defaults(&saved).unwrap();
         assert_eq!(shifted.web_workspace, None);
         assert_ne!(shifted.allow_web_terminals, Some(true));
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn child_placement_requires_the_constructor_and_preserves_grant_order() {
+        let mut command = cli_taxonomy::command_tree::<Cli>();
+        assert!(command
+            .try_get_matches_from_mut(["aw", "--subagent-execution=process"])
+            .is_err());
+        let args = cli_taxonomy::parse::<Cli>([
+            "aw",
+            "--subagent-enabled",
+            "--subagent-execution=process",
+            "--subagent-execution=in-process",
+        ])
+        .run
+        .into_run();
+        assert_eq!(
+            args.subagent_execution,
+            [SessionExecution::Process, SessionExecution::InProcess]
+        );
+        assert_eq!(args.session_execution, SessionExecution::InProcess);
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn session_execution_is_a_server_launch_option() {
+        assert_eq!(
+            parse(&["aw"]).run.into_run().session_execution,
+            SessionExecution::InProcess
+        );
+        for role in ["agent", "serve", "web"] {
+            let mode = |args: &[&str]| match parse(args).command {
+                Some(TopCommand::Agent {
+                    args,
+                    command: None,
+                }) => args.into_run().session_execution,
+                Some(TopCommand::Web { args }) => args.into_run().session_execution,
+                _ => panic!("expected server launch"),
+            };
+            assert_eq!(mode(&["aw", role]), SessionExecution::SERVER_DEFAULT);
+            assert_eq!(
+                mode(&["aw", role, "--session-execution", "sandboxed-process"]),
+                SessionExecution::SandboxedProcess,
+            );
+        }
     }
 
     #[cfg(feature = "web")]

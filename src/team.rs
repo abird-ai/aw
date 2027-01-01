@@ -45,6 +45,9 @@ pub(crate) enum Command {
         config: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:8787")]
         listen: SocketAddr,
+        /// Execution mode for each private participant Session.
+        #[arg(long, value_enum, default_value_t = crate::SessionExecution::SERVER_DEFAULT)]
+        session_execution: crate::SessionExecution,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -403,10 +406,12 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
             team_file,
             config,
             listen,
+            session_execution,
         } => {
             if !listen.ip().is_loopback() {
                 return Err(Error::Denied("team listener must be numeric loopback"));
             }
+            let executor = session_execution.executor()?;
             let prepared = prepare(&team_file, config.as_deref())?;
             let store = open_store(&prepared)?;
             super::runtime()?.block_on(async move {
@@ -432,11 +437,12 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
                     let mut options=AgentOptions::new(member.default_account.clone(),member.default_model.clone());
                     options.system_prompt=SYSTEM.into();options.request_timeout=Duration::from_secs(prepared.config.timeout_seconds);
                     let builder=Agent::builder(provider,options);
-                    let agent = if delegated {
+                    let mut agent = if delegated {
                         builder.delegated_account(descriptor, actor.clone(), "local")
                     } else {
                         builder.account(descriptor, actor.clone(), "local")
                     }.build()?;
+                    agent.set_session_executor(executor.clone());
                     for (_, (d,p,delegated)) in providers {
                         if delegated {agent.provider_accounts().register_delegated(d,p)?;}else{agent.register_provider_account(d,p)?;}
                     }
@@ -729,7 +735,13 @@ mod tests {
             "0.0.0.0:8787",
         ])
         .unwrap();
-        if let Command::Serve { listen, .. } = a.command {
+        if let Command::Serve {
+            listen,
+            session_execution,
+            ..
+        } = a.command
+        {
+            assert_eq!(session_execution, crate::SessionExecution::SERVER_DEFAULT);
             assert!(!listen.ip().is_loopback());
         } else {
             panic!("wrong command")

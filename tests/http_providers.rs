@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::{future::pending, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::oneshot,
 };
 
@@ -46,26 +46,23 @@ async fn script(responses: Vec<(u16, &str, Vec<u8>)>) -> (String, Vec<Request>) 
         .unzip();
     tokio::spawn(async move {
         for (status, content_type, body, tx) in send {
-            serve(&listener, status, &content_type, body, tx).await;
+            if let Some((socket, headers, request)) = accept_request(&listener).await {
+                let _ = tx.send((headers, request));
+                reply(socket, status, &content_type, &body).await;
+            }
         }
     });
     (format!("http://{addr}"), receive)
 }
 
-async fn serve(
-    listener: &TcpListener,
-    status: u16,
-    content_type: &str,
-    body: Vec<u8>,
-    tx: oneshot::Sender<(String, Value)>,
-) {
+async fn accept_request(listener: &TcpListener) -> Option<(TcpStream, String, Value)> {
     let (mut socket, _) = listener.accept().await.unwrap();
     let mut request = Vec::new();
     let mut buffer = [0u8; 1024];
     loop {
         let n = socket.read(&mut buffer).await.unwrap();
         if n == 0 {
-            return;
+            return None;
         }
         request.extend_from_slice(&buffer[..n]);
         assert!(request.len() < 2 * 1024 * 1024);
@@ -82,11 +79,13 @@ async fn serve(
             if request.len() >= end + 4 + len {
                 let value: Value =
                     serde_json::from_slice(&request[end + 4..end + 4 + len]).unwrap();
-                let _ = tx.send((headers.into_owned(), value));
-                break;
+                return Some((socket, headers.into_owned(), value));
             }
         }
     }
+}
+
+async fn reply(mut socket: TcpStream, status: u16, content_type: &str, body: &[u8]) {
     let header=format!("HTTP/1.1 {status} fixture\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
     if socket.write_all(header.as_bytes()).await.is_err() {
         return;
@@ -1055,6 +1054,172 @@ async fn chat_error_keeps_reasoning_evidence_without_releasing_the_delta() -> aw
         }
     }
     Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "web"))]
+#[tokio::test]
+async fn agent_reuses_session_worker_and_survives_its_death_without_replay() {
+    use aw_client::{Client, Command, Receipt, Snapshot};
+    use aw_platform::pid_identity::{self, ProcessSignal};
+    use std::{
+        fs,
+        os::{
+            fd::{AsFd, OwnedFd},
+            unix::fs::MetadataExt,
+        },
+        path::{Path, PathBuf},
+        process::{self, Child, Stdio},
+    };
+
+    fn owns_root(path: &Path, held: &fs::File) -> bool {
+        let (Ok(now), Ok(original)) = (path.symlink_metadata(), held.metadata()) else {
+            return false;
+        };
+        path.is_absolute()
+            && path.canonicalize().is_ok_and(|p| p == path)
+            && now.is_dir()
+            && now.mode() & 0o077 == 0
+            && Some(now.uid()) == aw_platform::effective_uid()
+            && (now.dev(), now.ino()) == (original.dev(), original.ino())
+    }
+
+    struct Owner {
+        child: Child,
+        root: PathBuf,
+        held: fs::File,
+    }
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            if self.child.wait().is_ok() && owns_root(&self.root, &self.held) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+    }
+
+    fn require_parent(pid: u32, parent: u32) {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let expected = format!("PPid:\t{parent}");
+        assert!(status.lines().any(|line| line == expected));
+    }
+
+    fn session_worker(owner: &Child) -> (u32, OwnedFd) {
+        let parent = owner.id();
+        require_parent(parent, process::id());
+        let executable = fs::read_link(format!("/proc/{parent}/exe")).unwrap();
+        let mut worker = None;
+        for task in fs::read_dir(format!("/proc/{parent}/task")).unwrap() {
+            let children = fs::read_to_string(task.unwrap().path().join("children")).unwrap();
+            for pid in children.split_whitespace() {
+                let pid = pid.parse::<u32>().unwrap();
+                // Pin before inspecting the child. Only the original pidfd can be signalled.
+                let fd = pid_identity::open(pid).unwrap();
+                let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+                let mut args = cmd.split(|&b| b == 0).skip(1);
+                if args.next() != Some(b"__aw-session-worker-v1".as_slice()) {
+                    continue;
+                }
+                assert!(args.eq([b"".as_slice()]));
+                require_parent(pid, parent);
+                assert_eq!(
+                    fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
+                    executable
+                );
+                assert_eq!(pid_identity::live_pid(fd.as_fd()).unwrap(), pid);
+                assert!(worker.replace((pid, fd)).is_none(), "multiple workers");
+            }
+        }
+        worker.expect("missing aw session worker")
+    }
+
+    async fn dispatch(
+        client: &mut Client,
+        view: &Snapshot,
+        provider: &TcpListener,
+        text: &str,
+    ) -> (u64, TcpStream) {
+        let input = view.prepare(text.into(), text.into(), None).unwrap();
+        let receipt: Receipt = client.call(Command::Prompt(input)).await.unwrap();
+        let (stream, _, body) = accept_request(provider).await.unwrap();
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["content"], text);
+        (receipt.run_id, stream)
+    }
+
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = std::env::temp_dir();
+    assert!(base.is_absolute());
+    assert_eq!(base.canonicalize().unwrap(), base);
+    assert!(!base.starts_with(env!("CARGO_MANIFEST_DIR")));
+    if let Some(home) = std::env::var_os("HOME") {
+        assert!(!base.starts_with(home));
+    }
+    let root = test_support::temp_dir("worker");
+    assert_eq!(root.parent(), Some(base.as_path()));
+    let held = fs::File::open(&root).unwrap();
+    assert!(owns_root(&root, &held));
+    let socket = root.join("s");
+    let child = process::Command::new(env!("CARGO_BIN_EXE_aw"))
+        .env_clear()
+        .env("HOME", &root)
+        .env("TMPDIR", &root)
+        .current_dir(&root)
+        .stdin(Stdio::null())
+        .args(["agent", "--session-execution", "process", "--server-socket"])
+        .arg(&socket)
+        .arg("--state-dir")
+        .arg(root.join("state"))
+        .args(["--tools-mode", "off", "--provider-profile", "llama"])
+        .args(["--model-id", "fixture", "--provider-base-url"])
+        .arg(format!("http://{}/v1", provider.local_addr().unwrap()))
+        .spawn()
+        .unwrap();
+    let mut owner = Owner { child, root, held };
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let uid = aw_client::local::effective_uid().unwrap();
+        while aw_client::local::socket_identity(&socket, uid).is_err() {
+            assert!(owner.child.try_wait().unwrap().is_none(), "aw agent exited");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut client = Client::connect(&socket).await.unwrap();
+        let start = client.snapshot().await.unwrap();
+        let (first, stream) = dispatch(&mut client, &start, &provider, "first").await;
+        let (_, worker) = session_worker(&owner.child);
+        reply(stream, 200, "text/event-stream", &sse("ready")).await;
+        client.follow(first, |_| Ok(())).await.unwrap();
+        let ready = client.snapshot().await.unwrap();
+        assert_eq!(ready.turns[0]["outcome"], "completed");
+        assert_eq!(ready.turns[0]["answer"], "ready");
+
+        let (second, paused) = dispatch(&mut client, &ready, &provider, "second").await;
+        let (pid, _) = session_worker(&owner.child);
+        assert_eq!(pid_identity::live_pid(worker.as_fd()).unwrap(), pid);
+        pid_identity::signal(worker.as_fd(), ProcessSignal::Kill).unwrap();
+
+        // No provider response or EOF: worker loss alone must settle the Turn.
+        let view = tokio::select! {
+            biased;
+            _ = provider.accept() => panic!("provider request replayed after worker death"),
+            view = async {
+                client.follow(second, |_| Ok(())).await.unwrap();
+                Client::connect(&socket).await.unwrap().snapshot().await.unwrap()
+            } => view,
+        };
+        drop(paused);
+        assert_eq!(view.instance, start.instance);
+        assert!(!view.is_busy());
+        assert_eq!(view.turns.len(), 2, "{:?}", view.last_error);
+        assert_eq!(view.turns[0], ready.turns[0]);
+        assert_eq!(view.turns[1]["prompt"], "second");
+        let outcome = view.turns[1]["outcome"].as_str();
+        assert!(
+            matches!(outcome, Some("failed" | "cancelled")),
+            "{outcome:?}"
+        );
+        assert!(owner.child.try_wait().unwrap().is_none());
+    })
+    .await
+    .expect("aw agent did not settle the session worker regression in time");
 }
 
 #[tokio::test]

@@ -4145,6 +4145,39 @@ Standard Rust consumers can depend on aw-mcp as an optional external-tool host l
 
 aw-mcp::Options adds --mcp-sse for explicit old MCP 2024-11-05 two-endpoint compatibility. The transport-only bridge feeds standard rmcp AsyncRwTransport and ClientLifecycleMode::Initialize with protocol version V_2024_11_05. The canonical Agent ToolRegistry/authorization/journal remain unchanged. Untrusted server-announced POST URIs must match scheme/host/port; transport/HTTP/TLS/stream tasks stay entirely in standard Rust aw-mcp. R5a modern HTTP and stdio remain independent and neither retries uncertain effects. See [accepted history](../archive/2026-q4/plans/phases-0-68-source-checkpoint-2026-10-18.md).
 
+## Hosted Session workers
+
+Direct `Agent` calls require no launcher. With `aw-host/worker`, the trusted
+host can supply a private launcher for a compatible Agent:
+
+```rust
+use aw_host::execution::session_process::SessionProcess;
+use std::sync::Arc;
+
+// Absolute path to a matching, trusted worker image. Share capacity, not leases.
+let launcher = Arc::new(SessionProcess::new(executable, false)?); // process only
+agent.set_session_executor(Some(launcher.clone()));
+```
+
+The stock `aw` image supports a [limited Tool set](../plans/shared-agent-apis/EXECUTION.md#current-support).
+For linked Tools, dispatch `run_worker_with` before normal startup in your
+executable. Install the same validated contract at both ends. A Tool closure,
+live grant or journal cannot be sent to a worker. Keep provider credentials,
+approval and authoritative settlement with the host.
+
+Use [the Session example](../../tests/session_residency.rs) for private
+workers and independently placed stateless Reads on a direct Agent. Use
+[the group example](../../crates/aw-host/tests/component_workers.rs) for
+explicit sharing. A shared process also shares its failure boundary.
+A Tool bound with `Placement::per_agent` owns a private team: use a new
+builder and binding for each Agent. `fresh_execution_identity()` rejects
+those registrations instead of silently sharing them.
+
+Let an admitted Turn settle after signalling cancellation. Dropping its
+driver instead leaves the Session fenced. If `agent.residence_lost()` is
+true, inspect the original Run; resetting history or changing the launcher
+does not reconcile effects or authorize a retry.
+
 ## Hosted Agent and journal boundary
 
 The core owns tool-free summary execution and ordered context; the store owns source plans, immutable artifacts and exact application. Account/identity and personal-device boundaries remain explicit. The core contains no HTTP, SQLite, filesystem or renderer implementation.

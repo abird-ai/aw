@@ -359,6 +359,7 @@ pub struct Service {
     control_source: Source,
     update_sources: UpdateSources,
     agent_tools: Option<WeakToolBindingAuthority>,
+    worker_journal: Option<Arc<aw_store::SessionHandle>>,
     source_execution: Option<aw_store::SandboxExecution>,
     // Queue append and claim/ACK share this gate: a normal in-flight claim
     // must finish before send checks the original uncertainty flags.
@@ -627,6 +628,7 @@ impl Service {
             control_source: Source::default(),
             update_sources,
             agent_tools: None,
+            worker_journal: None,
             source_execution: None,
             queue_admission: Arc::default(),
             state,
@@ -738,6 +740,19 @@ impl Service {
         service.verify_rpc_agent(agent)?;
         service.agent_tools = Some(agent.tool_binding_authority().downgrade());
         Ok(service)
+    }
+
+    /// Supply the same Arc installed by Agent::load_history before publishing
+    /// the Service. The scoped journal begin checks the original cursor by identity.
+    pub fn with_worker_journal(mut self, journal: Arc<aw_store::SessionHandle>) -> Result<Self> {
+        if !self.shares_store(&journal.store())
+            || journal.session_id() != self.session
+            || journal.branch()?.id != self.branch
+        {
+            return Err(Error::Denied("worker journal differs from Actor owner"));
+        }
+        self.worker_journal = Some(journal);
+        Ok(self)
     }
 
     /// Attach the exact native source scope to the same original Actor
@@ -3712,26 +3727,35 @@ impl Service {
             state.busy = true;
             admission
         };
-        let participant_selected = (|| -> Result<Option<aw_agent_core::ProviderSelection>> {
+        let prepared = (|| -> Result<_> {
             self.store
                 .preflight_actor_input_claim(&self.owner, &admission)?;
-            if let Some(participant) = &admission.participant {
+            let participant_selected = if let Some(participant) = &admission.participant {
                 if selected.is_some() {
                     return Err(Error::Denied(
                         "participant Input provider is fixed by its durable admission",
                     ));
                 }
-                Ok(Some(
+                Some(
                     agent
                         .provider_accounts()
                         .select_exact(&participant.actor, &participant.identity)?,
-                ))
+                )
             } else {
-                Ok(None)
-            }
+                None
+            };
+            let worker = if agent.session_executor().is_some() {
+                let journal = self.worker_journal.as_ref().ok_or(Error::Denied(
+                    "Session worker requires the original Agent journal",
+                ))?;
+                Some(journal.worker_turn(admission.turn_id, Some(&admission))?)
+            } else {
+                None
+            };
+            Ok((participant_selected, worker))
         })();
-        let participant_selected = match participant_selected {
-            Ok(selection) => selection,
+        let (participant_selected, worker) = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => {
                 self.state
                     .lock()
@@ -3832,6 +3856,14 @@ impl Service {
                 }
             }
         };
+        // Keep the original controller, Queue permit and web receipt scopes.
+        let drive = async {
+            let drive = std::pin::pin!(drive);
+            match &worker {
+                Some(ticket) => ticket.scope(drive).await,
+                None => drive.await,
+            }
+        };
         let result = if let Some(run_id) = web_run {
             self.store
                 .run_web_input_with_options(
@@ -3846,6 +3878,35 @@ impl Service {
             drive.await
         };
         drop(dispatch);
+        if let Some(ticket) = worker.filter(|_| agent.residence_lost()) {
+            let settlement = (|| -> Result<()> {
+                // ClaimGuard fences the exact active claim. Cover loss just after
+                // release too, without ever substituting another active Turn.
+                if self.controller.active()?.is_none() {
+                    self.controller.fence_lost_residence(None)?;
+                }
+                ticket.settle_after_loss()?;
+                Ok(())
+            })();
+            let unknown = self.transition_input(
+                &admission,
+                InputAdmissionState::Dispatching,
+                InputAdmissionState::Unknown,
+            );
+            // Leave RunGuard armed and Queue custody intact even if a durable
+            // write failed. A paid result is not permission to advance the queue.
+            return match result {
+                Ok(Some(mut turn)) if turn.id == admission.turn_id => {
+                    turn.needs_reconciliation = true;
+                    Ok(Some(turn))
+                }
+                other => {
+                    settlement?;
+                    unknown?;
+                    Err(other.err().unwrap_or(Error::Conflict(RESTART_REQUIRED)))
+                }
+            };
+        }
         let turn = match result {
             Ok(Some(turn)) if turn.id == admission.turn_id => turn,
             Ok(_) => {

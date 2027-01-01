@@ -158,6 +158,8 @@ pub(super) async fn action(
         idle_revision(&app, body.expected_revision)?;
         // Destination must be the actor's owned active session in team mode.
         ensure_context_owner(&app, &p).await?;
+        let mut agent = app.0.session.agent.clone().lock_owned().await;
+        app.0.session.require_worker(&agent).map_err(api_error)?;
         let token = CancellationToken::new();
         let req = request_id.clone();
         let accepted_id = req.clone();
@@ -170,7 +172,6 @@ pub(super) async fn action(
         let owner = app.clone();
         let command = body.command;
         tokio::spawn(async move {
-            let mut agent = owner.0.session.agent.lock().await;
             let mut current = p;
             let cancel = async {
                 loop {
@@ -235,6 +236,9 @@ pub(super) async fn action(
     }
     let changes_view = body.command.mutates_view();
     let mut agent = app.0.session.agent.lock().await;
+    if changes_view {
+        app.0.session.require_worker(&agent).map_err(api_error)?;
+    }
     let mut current = p;
     let result = context_flow::execute(
         &mut agent,

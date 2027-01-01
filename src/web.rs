@@ -162,6 +162,8 @@ const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 const MAX_OWNER_BROWSER_SESSIONS: usize = 4;
 const MAX_BROWSER_INVITES_PER_MINUTE: usize = 4;
 const MAX_RECEIPTS: usize = 256;
+const WORKER_LOST: &str = "Session worker lost; execution unavailable. \
+    Inspect the original Turn and any effects. Do not replay.";
 const MAX_EVENT_CLIENTS: usize = 8;
 const API_BODY_LIMIT: usize = aw_agent_core::limits::MAX_PROMPT_BYTES + 4096;
 const CSP:&str="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
@@ -377,6 +379,9 @@ struct SessionState {
     files: workspace::files::Activity,
     snapshot: Snapshot,
     next_run: u64,
+    worker_lost: bool,
+    // A shared draft has its own journal, never the participant's private worker.
+    draft_agent: Option<Arc<tokio::sync::Mutex<Agent>>>,
     running: Option<ForegroundRun>,
     receipts: BTreeMap<String, ([u8; 32], Receipt)>,
     completions: BTreeMap<u64, serde_json::Value>,
@@ -715,6 +720,7 @@ impl IntoResponse for ApiError {
 type ApiResult<T> = std::result::Result<T, ApiError>;
 fn api_error(error: Error) -> ApiError {
     match error {
+        Error::Unavailable(WORKER_LOST) => ApiError(StatusCode::SERVICE_UNAVAILABLE, WORKER_LOST),
         Error::Denied(_) => ApiError(
             StatusCode::FORBIDDEN,
             "session/action not permitted by current context",
@@ -1884,6 +1890,14 @@ fn application_with_trust(
         }
         store.ensure_chat_budgets(&config.chat_budget)?;
     }
+    if agent.residence_lost() {
+        return Err(Error::Unavailable(WORKER_LOST));
+    }
+    if persistence.is_none() && agent.is_journaled() && agent.session_executor().is_some() {
+        return Err(Error::Denied(
+            "Session worker requires the original web journal",
+        ));
+    }
     if let Some(p) = &mut persistence {
         let pre_dispatch = bind_web_retry(p, retry_config.as_deref())?;
         if let Some(policy) = pre_dispatch.filter(|_| owned_sessions_only) {
@@ -2042,6 +2056,8 @@ fn application_with_trust(
                         recovery_hints: Vec::new(),
                     },
                     next_run: 1,
+                    worker_lost: false,
+                    draft_agent: None,
                     running: None,
                     receipts: BTreeMap::new(),
                     completions: BTreeMap::new(),
@@ -3703,8 +3719,28 @@ fn wire(snapshot: &mut Snapshot, kind: &'static str, data: serde_json::Value) ->
     }
 }
 impl Session {
+    // Acknowledgement or a view reload must not clear a lost incarnation.
+    fn require_worker(&self, agent: &Agent) -> Result<()> {
+        if agent.residence_lost() {
+            let mut state = lock(&self.state);
+            if !state.worker_lost {
+                state.worker_lost = true;
+                state.snapshot.needs_reconciliation = true;
+                state.snapshot.last_error = Some(WORKER_LOST.into());
+                if state.running.is_none() {
+                    self.changed(&mut state.snapshot);
+                }
+            }
+            return Err(Error::Unavailable(WORKER_LOST));
+        }
+        Ok(())
+    }
+
     // Inspection can settle a receipt, not restore the retained Runtime.
     fn require_live_input_owner(&self) -> ApiResult<()> {
+        if lock(&self.state).worker_lost {
+            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, WORKER_LOST));
+        }
         if let Some(owner) = lock(&self.web_actor).as_ref() {
             owner.require_live_input_owner().map_err(|_| {
                 ApiError(StatusCode::CONFLICT, crate::actor_owner::RESTART_REQUIRED)
@@ -3917,6 +3953,7 @@ async fn ensure_local_persistence(
         .unwrap_or_else(|| sessions::prompt_title(prompt).to_owned());
     let store = current_store(app)?;
     let mut agent = app.0.session.agent.lock().await;
+    app.0.session.require_worker(&agent).map_err(api_error)?;
     let mut replacement = if !app.0.owned_sessions_only
         && !agent
             .default_selection()
@@ -4267,7 +4304,7 @@ async fn admit_prompt(
         ensure_local_persistence(&app, &selected, &command.prompt, !options.is_empty()).await?
     };
     let created_here = originally_unsaved && persistence.is_some();
-    let next_revision = {
+    let (next_revision, prompt_agent) = {
         let state = lock(&app.0.session.state);
         if state.running.is_some()
             || state.snapshot.needs_reconciliation
@@ -4300,7 +4337,8 @@ async fn admit_prompt(
                 "ephemeral request limit reached",
             ));
         }
-        state.snapshot.revision + 1
+        let agent = state.draft_agent.as_ref().unwrap_or(&app.0.session.agent);
+        (state.snapshot.revision + 1, agent.clone())
     };
     if !options.is_empty() && persistence.is_none() {
         return Err(ApiError(
@@ -4315,9 +4353,10 @@ async fn admit_prompt(
         prompt_input::composer_source(&app)
     };
     let (receipt, actor_input, command, source) = if let Some(p) = &persistence {
+        let agent = prompt_agent.clone().lock_owned().await;
+        app.0.session.require_worker(&agent).map_err(api_error)?;
         let p = p.clone();
         let host = app.0.clone();
-        let agent = host.session.agent.clone().lock_owned().await;
         let selected = selected.clone();
         let digest = digest.clone();
         let (reservation, command, source) = store_work(move || {
@@ -4368,6 +4407,7 @@ async fn admit_prompt(
             }
         }
     } else {
+        // A memory receipt can be accepted and cancelled while the Agent is busy.
         (
             Receipt {
                 run_id: lock(&app.0.session.state).next_run,
@@ -4436,10 +4476,21 @@ async fn admit_prompt(
     #[cfg(target_os = "linux")]
     let driver_app = app.clone();
     tokio::spawn(async move {
+        let mut worker = None;
         let run = async {
-            let mut agent = session.agent.lock().await;
+            let mut agent = prompt_agent.lock().await;
+            session.require_worker(&agent)?;
             if let Some(p) = &persistence {
                 if actor_input.is_none() {
+                    if agent.session_executor().is_some() {
+                        let handle = p.handle.clone();
+                        let turn = agent.next_turn_id();
+                        let ticket =
+                            tokio::task::spawn_blocking(move || handle.worker_turn(turn, None))
+                                .await
+                                .map_err(|_| Error::Storage("worker Turn preparation failed"))??;
+                        worker = Some(ticket);
+                    }
                     p.handle.bind_web_receipt(run_id)?;
                 }
                 if let Some(operation) = &command.retry_operation_id {
@@ -4496,17 +4547,19 @@ async fn admit_prompt(
                     .await?
                     .ok_or(Error::Storage("accepted web Input produced no Turn"))
             } else {
-                agent
-                    .generate_from(
-                        source,
-                        aw_agent_core::Generate::text(&command.prompt)
-                            .using(&selected)
-                            .deliver(&mut publish),
-                        token.cancelled(),
-                        |_| {},
-                    )
-                    .await
-                    .map(aw_agent_core::Generation::into_turn)
+                let generate = std::pin::pin!(agent.generate_from(
+                    source,
+                    aw_agent_core::Generate::text(&command.prompt)
+                        .using(&selected)
+                        .deliver(&mut publish),
+                    token.cancelled(),
+                    |_| {},
+                ));
+                match &worker {
+                    Some(ticket) => ticket.scope(generate).await,
+                    None => generate.await,
+                }
+                .map(aw_agent_core::Generation::into_turn)
             }
         };
         // The Actor driver is large. Move only a pinned borrow through the
@@ -4522,48 +4575,54 @@ async fn admit_prompt(
                     "native execution panicked; restart and inspect durable receipt",
                 )))
         };
-        let mut result = match (result, &actor_input, &persistence) {
-            (Err(error), Some(input), Some(p)) => {
-                let (input, p, request) = (input.clone(), p.clone(), command.request_id);
-                tokio::task::spawn_blocking(move || {
-                    input.failed_result(error, &p, &request, &digest, run_id)
-                })
-                .await
-                .unwrap_or(Err(Error::Storage(
-                    "web Input settlement requires inspection",
-                )))
+        // Do not race the original generation's journal writes or replace a
+        // committed Turn with a later attachment/receipt error.
+        let lost = {
+            let agent = prompt_agent.lock().await;
+            if agent.needs_reconciliation() {
+                lock(&session.state).snapshot.needs_reconciliation = true;
             }
-            (result, _, _) => result,
+            session.require_worker(&agent).is_err()
         };
-        // Preflight can reject before journal.begin consumes this local hint.
-        // Clearing it never deletes the durable deduplication receipt.
-        if let Some(p) = &persistence {
-            if actor_input.is_none() && p.handle.clear_web_receipt(run_id).is_err() {
-                result = Err(Error::Storage("request binding unavailable; restart owner"));
-            }
-            if p.handle.clear_retry_operation().is_err() {
-                result = Err(Error::Storage("retry binding unavailable; restart owner"));
-            }
-        }
-        let gate = session.agent.lock().await.needs_reconciliation();
-        if gate {
-            lock(&session.state).snapshot.needs_reconciliation = true;
-        }
+        let mut result = result;
         let saved = if let Some(p) = persistence.as_ref().cloned() {
+            let direct = actor_input.is_none();
+            let recovery = result
+                .is_err()
+                .then(|| (actor_input.clone(), command.request_id, digest));
             let out = tokio::task::spawn_blocking(move || {
-                p.store.settle_web(&p.actor, run_id)?;
-                saved_selection(&p)
+                // Gated Inputs already settled their own ticket inside the Actor driver.
+                let settlement = worker
+                    .filter(|_| lost)
+                    .map(|ticket| ticket.settle_after_loss())
+                    .transpose();
+                let recovered = recovery.and_then(|(input, request, digest)| {
+                    prompt_input::failed_result(input.as_ref(), &p, &request, &digest, run_id, lost)
+                        .transpose()
+                });
+                // Preflight can reject before begin consumes these ephemeral hints.
+                let web = !direct || p.handle.clear_web_receipt(run_id).is_ok();
+                let retry = p.handle.clear_retry_operation().is_ok();
+                let receipt = p.store.settle_web(&p.actor, run_id);
+                let saved = if web && retry && receipt.is_ok() && settlement.is_ok() {
+                    saved_selection(&p).ok()
+                } else {
+                    None
+                };
+                (recovered, saved)
             })
             .await;
-            match out {
-                Ok(Ok(s)) => Some(s),
-                _ => {
-                    result = Err(Error::Storage(
-                        "receipt settlement failed; restart/recover before continuing",
-                    ));
-                    None
-                }
+            let (recovered, saved) = out.unwrap_or_default();
+            if let Some(recovered) = recovered {
+                result = recovered;
             }
+            if saved.is_none() {
+                lock(&session.state).snapshot.needs_reconciliation = true;
+                result = result.or(Err(Error::Storage(
+                    "receipt settlement failed; restart/recover before continuing",
+                )));
+            }
+            saved
         } else {
             None
         };
@@ -4678,6 +4737,7 @@ fn update_projection(
     {
         state.files = Default::default();
     }
+    state.draft_agent = None;
     state.snapshot.turns = agent.turns().to_vec();
     state.snapshot.saved = saved;
     state.snapshot.context_checkpoint = agent.history_state().summary.is_some();
@@ -4732,6 +4792,7 @@ async fn change_view_with_membership(
         .agent
         .try_lock()
         .map_err(|_| ApiError(StatusCode::CONFLICT, "run still settling"))?;
+    app.0.session.require_worker(&agent).map_err(api_error)?;
     let p = lock(&app.0.session.persistence).clone();
     let store = current_store(app)?;
     let actor = app.0.session.actor.clone();
@@ -4815,7 +4876,17 @@ async fn change_view_with_membership(
     })
     .await?;
     let shared_read_only = allow_explicit_member && view.session.owner != next.actor;
-    let shared_history = shared_read_only.then(|| view.history.clone());
+    let draft_agent = if shared_read_only {
+        // Keep the private binding parked. Only the sealed draft receipt can
+        // authorize a submission through this participant's shared projection.
+        let mut draft = agent.fresh_execution_identity().map_err(api_error)?;
+        draft
+            .load_history(view.history.clone(), Some(Arc::new(next.handle.clone())))
+            .map_err(api_error)?;
+        Some(Arc::new(tokio::sync::Mutex::new(draft)))
+    } else {
+        None
+    };
     #[cfg(target_os = "linux")]
     let mut retirement = None;
     if !shared_read_only {
@@ -4838,12 +4909,10 @@ async fn change_view_with_membership(
         }
     }
     *lock(&app.0.session.persistence) = Some(next);
-    let snapshot = if let Some(history) = shared_history {
-        // Legacy multiplayer "open shared" is an authorized read/edit surface
-        // over another owner's Session, not a coordinator transfer. Preserve
-        // this participant's immutable Agent↔Session binding and project the
-        // shared history into the UI only.
+    let snapshot = if let Some(draft) = draft_agent {
+        let history = view.history;
         let mut state = lock(&app.0.session.state);
+        state.draft_agent = Some(draft);
         let prior = state.snapshot.needs_reconciliation;
         #[cfg(all(feature = "surfaces", target_os = "linux"))]
         {
@@ -4901,6 +4970,7 @@ async fn reset(
         .agent
         .try_lock()
         .map_err(|_| ApiError(StatusCode::CONFLICT, "run still active"))?;
+    app.0.session.require_worker(&agent).map_err(api_error)?;
     agent.reset().map_err(api_error)?;
     Ok(Json(update_projection(&app, &agent, None, true)))
 }
@@ -4915,6 +4985,12 @@ async fn acknowledge(
         return Err(ApiError(StatusCode::UNAUTHORIZED, "session expired"));
     }
     idle_revision(&app, command.expected_revision)?;
+    if lock(&app.0.session.state).draft_agent.is_some() {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "shared view cannot acknowledge private effects",
+        ));
+    }
     if !command.confirmed_inspected {
         return Err(ApiError(
             StatusCode::CONFLICT,
@@ -4958,6 +5034,7 @@ async fn acknowledge(
             ))
         }
     }
+    app.0.session.require_worker(&agent).map_err(api_error)?;
     agent.acknowledge_reconciliation(match app.1 {
         Authority::Browser | Authority::Trusted(_) => "Paired browser explicitly confirms inspection of interrupted effects/imported history",
         Authority::Local(_) => "Authenticated same-UID native client explicitly confirms inspection of interrupted effects/imported history",

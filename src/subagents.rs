@@ -10,6 +10,8 @@ use aw_agent_core::{
 };
 #[cfg(feature = "routing")]
 use aw_agent_core::{RoutingExecutor, RoutingInput};
+#[cfg(feature = "web")]
+use aw_host::execution::{Child, Children, Execution, Supervisor, Worker};
 use aw_host::{
     execute_with_strategy, AuthenticatedToolGrantEvidence, DelegateAdmissionAuthority,
     DelegateAgentPort, DelegateExecution, DelegatedExecutionGate, DelegationRequest,
@@ -62,6 +64,110 @@ struct Lineage {
     root_id: String,
     allocation_id: String,
     depth: u8,
+    #[cfg(feature = "web")]
+    execution: Option<Execution>,
+}
+
+/// Immutable native launch grants. A factory can be shared, never its open lease.
+#[cfg(feature = "web")]
+pub(crate) struct ChildExecution {
+    supervisor: Supervisor,
+    root: Execution,
+    workers: Vec<(Worker, Arc<aw::session_process::SessionProcess>)>,
+}
+
+#[cfg(feature = "web")]
+struct ChildPlacement {
+    executor: Option<Arc<dyn aw_agent_core::resident::SessionExecutor>>,
+    descendants: Execution,
+}
+
+#[cfg(feature = "web")]
+impl ChildExecution {
+    pub(crate) fn new(children: Children) -> Result<Self> {
+        let executable = std::env::current_exe()?;
+        let mut supervisor = Supervisor::new();
+        let mut workers = Vec::new();
+        for (_, child) in children.offers() {
+            let worker = match child {
+                Child::WithParent => continue,
+                Child::Own(worker) => worker,
+                Child::Shared(_) => {
+                    return Err(Error::Denied("CLI cannot join a child worker group"))
+                }
+            };
+            if workers.iter().any(|(known, _)| known == worker) {
+                continue;
+            }
+            let process =
+                aw::session_process::SessionProcess::for_worker(executable.clone(), worker)?;
+            supervisor = supervisor.support(worker.clone());
+            workers.push((worker.clone(), Arc::new(process)));
+        }
+        Ok(Self {
+            supervisor,
+            root: Execution::local().children(children),
+            workers,
+        })
+    }
+
+    fn select(
+        &self,
+        plan: &Execution,
+        owner: &aw_agent_core::AgentExecutionBinding,
+        harness: Option<&aw_agent_core::HarnessExecutionPin>,
+        label: Option<&str>,
+    ) -> Result<ChildPlacement> {
+        // One immutable policy generation per Service; grants are parent-incarnation scoped.
+        const GENERATION: u64 = 1;
+        let session = self.supervisor.cohort().session(owner.clone());
+        let parent = self.supervisor.prepare(plan, &[], &session)?;
+        let offer = parent
+            .child_offers()
+            .find(|offer| offer.label() == label)
+            .ok_or(Error::Denied("child placement not granted"))?;
+        let grant = offer.grant(harness, GENERATION)?;
+        let selected = parent.resolve_child(harness, label, GENERATION, &[grant])?;
+        let Some(worker) = selected.worker() else {
+            return Ok(ChildPlacement {
+                executor: None,
+                descendants: plan.clone(),
+            });
+        };
+        if !matches!(offer.child(), Child::Own(_)) {
+            return Err(Error::Denied("CLI cannot share a resident parent worker"));
+        }
+        let (_, executor) = self
+            .workers
+            .iter()
+            .find(|(known, _)| known == worker)
+            .ok_or(Error::Unavailable("child worker is not installed"))?;
+
+        // Never send a resident's child back to the listener. Keep a stricter
+        // configured default; a sandboxed child inherits its exact profile.
+        let mut descendants = Execution::per_session(worker.clone());
+        if worker.profile().is_none()
+            && plan.child_options().offers().any(|(key, child)| {
+                key.is_some() && matches!(child, Child::Own(other) if other != worker)
+            })
+        {
+            let default = match plan.child_options().offers().next() {
+                Some((None, Child::Own(default))) => default,
+                _ => worker,
+            };
+            let mut options = Children::new(Child::Own(default.clone()));
+            for (key, child) in plan.child_options().offers() {
+                if let (Some(key), Child::Own(_)) = (key, child) {
+                    options = options.offer(key, child.clone())?;
+                }
+            }
+            descendants = descendants.children(options);
+        }
+        Ok(ChildPlacement {
+            executor: Some(executor.clone()),
+            descendants,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +240,8 @@ pub struct ChildRoutingConfig;
 
 #[derive(Clone)]
 pub struct ServiceConfig {
+    #[cfg(feature = "web")]
+    child_execution: Option<Arc<ChildExecution>>,
     retry: aw::retry::RetryPolicy,
     scheduled_retry: aw_store::RetryPolicy,
     child_tool_mode: ToolMode,
@@ -154,6 +262,8 @@ impl ServiceConfig {
         trusted_git: Option<PathBuf>,
     ) -> Self {
         Self {
+            #[cfg(feature = "web")]
+            child_execution: None,
             retry: Default::default(),
             scheduled_retry: Default::default(),
             child_tool_mode,
@@ -166,6 +276,12 @@ impl ServiceConfig {
             trusted_git,
             child_actors: None,
         }
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn with_child_execution(mut self, execution: Option<Arc<ChildExecution>>) -> Self {
+        self.child_execution = execution;
+        self
     }
 
     pub fn with_child_retry(mut self, retry: aw::retry::RetryPolicy) -> Self {
@@ -220,6 +336,8 @@ impl ServiceConfig {
 }
 
 struct Inner {
+    #[cfg(feature = "web")]
+    child_execution: Option<Arc<ChildExecution>>,
     store: SessionStore,
     accounts: ProviderAccounts,
     settings: Settings,
@@ -261,6 +379,9 @@ struct AgentSpawnArgs {
     from: Option<String>,
     #[serde(default)]
     harness_revision: Option<aw_control::HarnessRevisionRef>,
+    #[cfg(feature = "web")]
+    #[serde(default)]
+    placement: Option<String>,
 }
 
 #[derive(Clone)]
@@ -272,6 +393,8 @@ enum ChildRole<'a> {
     Agent {
         mode: SubagentMode,
         fingerprint: &'a str,
+        #[cfg(feature = "web")]
+        placement: Option<&'a str>,
         selection: aw_store::DelegatedAgentSelection<'a>,
     },
     Policy(Arc<DelegatedOriginalTool>),
@@ -1412,11 +1535,29 @@ struct Prepared {
     info: SubagentInfo,
     resource_owner: PrincipalId,
     agent: Agent,
+    journal: Arc<aw_store::SessionHandle>,
     selection: ProviderSelection,
     task: String,
     actor_lease: Option<crate::child_actors::ChildLease>,
     execution_lease: Option<ExecutionOwnershipLease>,
     job_runtime: Option<Arc<aw_tools_adapter::job_runtime::JobRuntime>>,
+    _slot: Option<ActiveBackground>,
+}
+
+impl Prepared {
+    fn needs_progress(&self, _inner: &Inner) -> bool {
+        // A foreground descendant can hand off its lease but not its broker task.
+        #[cfg(feature = "web")]
+        if _inner.child_execution.is_some()
+            && self
+                .info
+                .depth
+                .is_some_and(|depth| depth < _inner.budget.limits.max_depth)
+        {
+            return true;
+        }
+        self.job_runtime.is_some()
+    }
 }
 
 struct StableAgentRuntime {
@@ -1435,6 +1576,8 @@ impl Service {
         config: ServiceConfig,
     ) -> Result<Self> {
         let ServiceConfig {
+            #[cfg(feature = "web")]
+            child_execution,
             retry,
             scheduled_retry,
             child_tool_mode,
@@ -1493,6 +1636,8 @@ impl Service {
         };
         Ok(Self {
             inner: Arc::new(Inner {
+                #[cfg(feature = "web")]
+                child_execution,
                 store,
                 accounts,
                 settings,
@@ -1517,15 +1662,42 @@ impl Service {
         })
     }
 
-    fn for_child(&self, root_id: String, allocation_id: String, depth: u8) -> Self {
+    fn for_child(
+        &self,
+        root_id: String,
+        allocation_id: String,
+        depth: u8,
+        #[cfg(feature = "web")] execution: Option<Execution>,
+    ) -> Self {
         Self {
             inner: self.inner.clone(),
             lineage: Some(Lineage {
                 root_id,
                 allocation_id,
                 depth,
+                #[cfg(feature = "web")]
+                execution,
             }),
         }
+    }
+
+    #[cfg(feature = "web")]
+    fn execution_plan(&self) -> Option<&Execution> {
+        match &self.lineage {
+            Some(parent) => parent.execution.as_ref(),
+            None => self
+                .inner
+                .child_execution
+                .as_ref()
+                .map(|config| &config.root),
+        }
+    }
+
+    #[cfg(feature = "web")]
+    fn placement_labels(&self) -> impl Iterator<Item = &str> {
+        self.execution_plan()
+            .into_iter()
+            .flat_map(|plan| plan.child_options().offers().filter_map(|(key, _)| key))
     }
 
     pub fn policy_delegate_port(&self, parent_context: &ToolContext) -> Arc<dyn DelegateAgentPort> {
@@ -1893,6 +2065,15 @@ impl Service {
                 "Agent creation with a selected harness is not enabled",
             ));
         }
+        #[cfg(feature = "web")]
+        if let Some(value) = arguments.get("placement") {
+            if !self
+                .placement_labels()
+                .any(|label| Some(label) == value.as_str())
+            {
+                return Err(Error::Denied("child placement not granted"));
+            }
+        }
         let args: AgentSpawnArgs = serde_json::from_value(arguments.clone())
             .map_err(|_| Error::Denied("invalid agent constructor arguments"))?;
         if args.task.trim().is_empty()
@@ -1966,6 +2147,10 @@ impl Service {
         }
         if let Some(revision) = &args.harness_revision {
             request["harness_revision"] = json!(revision);
+        }
+        #[cfg(feature = "web")]
+        if let Some(label) = &args.placement {
+            request["placement"] = json!(label);
         }
         let mut hash = Sha256::new();
         hash.update(b"aw-agent-constructor-request-v1\0");
@@ -2134,6 +2319,45 @@ impl Service {
         }
     }
 
+    /// The stock image cannot host mutation or delegation callbacks.
+    /// Do not remove registrations to make an unsupported placement appear viable.
+    #[cfg(feature = "web")]
+    fn require_resident_child(
+        &self,
+        role: &ChildRole<'_>,
+        harness: Option<&aw_control::HarnessDefinition>,
+    ) -> Result<()> {
+        if matches!(role, ChildRole::Policy(_)) {
+            return Err(Error::Unavailable(
+                "policy delegate has no resident Tool factory",
+            ));
+        }
+        // Only the fixed host Toolset can expose non-read callbacks. Its explicit
+        // allowlist is a ceiling, not authority to manufacture a missing Tool.
+        let visible = |name: &str| {
+            harness.is_none_or(|definition| {
+                definition.toolset.revision == "fixed-v1"
+                    && definition
+                        .tools
+                        .as_ref()
+                        .is_none_or(|names| names.iter().any(|n| n == name))
+            })
+        };
+        let depth = self
+            .lineage
+            .as_ref()
+            .map_or(1, |parent| parent.depth.saturating_add(1));
+        if (depth < self.inner.budget.limits.max_depth && visible("agent"))
+            || (self.inner.child_tool_mode == ToolMode::Workspace
+                && (visible("write") || visible("edit")))
+        {
+            return Err(Error::Unavailable(
+                "child Toolset requires a resident implementation",
+            ));
+        }
+        Ok(())
+    }
+
     async fn prepare(
         &self,
         ctx: &ToolContext,
@@ -2149,12 +2373,72 @@ impl Service {
             ChildRole::Policy(gate) => (SubagentMode::Foreground, Some(gate), None),
         };
         let stable_agent = policy_gate.is_none();
+        let check_parent = || -> Result<()> {
+            ctx.check_cancellation()?;
+            if let (true, Some(gate)) = (stable_agent, &ctx.live_step_gate) {
+                gate.allow_tool("agent", &ctx.source, &ctx.effect)?;
+            }
+            Ok(())
+        };
+        check_parent()?;
+        // The fixed creation host rejects unknown settings and component or budget
+        // changes. Pin the very revision that passed before any child allocation.
+        let candidate = if let Some(revision) = harness_revision {
+            let owner = ctx.execution_owner.as_ref().ok_or(Error::Denied(
+                "selected harness requires a bound parent Agent",
+            ))?;
+            Some(inner.store.host_harness_get(
+                &ctx.actor,
+                owner.canonical_ref(),
+                revision.as_str(),
+            )?)
+        } else {
+            None
+        };
+        let pin = candidate
+            .as_ref()
+            .map(|candidate| aw_agent_core::HarnessExecutionPin {
+                revision: candidate.revision.as_str().to_owned(),
+                digest: candidate.digest.clone(),
+                binding_revision: 1,
+            });
+        let parent_selection = inner.accounts.select_exact(&ctx.actor, &ctx.identity)?;
+        #[cfg(feature = "web")]
+        let placement = {
+            let label = match &role {
+                ChildRole::Agent { placement, .. } => *placement,
+                ChildRole::Policy(_) => None,
+            };
+            match (&inner.child_execution, self.execution_plan()) {
+                (None, None) if label.is_none() => None,
+                (Some(config), Some(plan)) => {
+                    let owner = ctx.execution_owner.as_ref().ok_or(Error::Denied(
+                        "child placement requires a bound parent Agent",
+                    ))?;
+                    let selected = config.select(plan, owner, pin.as_ref(), label)?;
+                    if selected.executor.is_some() {
+                        self.require_resident_child(
+                            &role,
+                            candidate.as_ref().map(|c| &c.definition),
+                        )?;
+                    }
+                    Some(selected)
+                }
+                _ => return Err(Error::Denied("missing child execution plan")),
+            }
+        };
+        if let Some(candidate) = candidate {
+            aw::agent_lifecycle::validate_creation_harness(
+                candidate.definition,
+                &aw_agent_core::ToolPolicy::default(),
+                inner.settings.max_output_bytes,
+            )?;
+        }
         let child_tool_mode = if stable_agent {
             inner.child_tool_mode
         } else {
             ToolMode::Off
         };
-        ctx.check_cancellation()?;
         let scope = ctx.scope.as_ref().ok_or(Error::Denied(
             "subagents require a durable parent Session/branch",
         ))?;
@@ -2185,8 +2469,11 @@ impl Service {
             .map(|scope| scope.acquire())
             .transpose()?;
 
-        let parent_selection = inner.accounts.select_exact(&ctx.actor, &ctx.identity)?;
-
+        // Reserve only after admission; keep the slot across the first Turn and handoff.
+        check_parent()?;
+        let slot = stable_agent
+            .then(|| Self::reserve_background(inner))
+            .transpose()?;
         let title = title.unwrap_or_else(|| Self::default_title(&task));
         let task_sha256 = format!("{:x}", Sha256::digest(task.as_bytes()));
         let (root, allocation) = if let Some(lineage) = &self.lineage {
@@ -2221,7 +2508,11 @@ impl Service {
             self.select_child_target(ctx, &root, &allocation, parent_selection, &task)
                 .await
         };
-        let selected = match selected_result {
+        // Routing can suspend. Recheck before any worktree or child creation.
+        let selected = match selected_result.and_then(|selection| {
+            check_parent()?;
+            Ok(selection)
+        }) {
             Ok(selection) => selection,
             Err(error) => {
                 let detail = error.to_string();
@@ -2395,9 +2686,13 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
                 .fail_admitted_subagent(&resource_owner, &info.id, &bounded);
             return Err(error);
         }
-        let setup = (|| -> Result<(Agent, Option<Arc<aw_tools_adapter::job_runtime::JobRuntime>>)> {
+        let setup = (|| -> Result<_> {
             let mut builder = if participant_policy_delegate {
-                Agent::builder_for_explicit_selection(resource_owner.clone(), selected.clone(), options)
+                Agent::builder_for_explicit_selection(
+                    resource_owner.clone(),
+                    selected.clone(),
+                    options,
+                )
             } else {
                 Agent::builder_from_selection(selected.clone(), options)
             };
@@ -2436,13 +2731,20 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
                 if child_tool_mode != ToolMode::Off {
                     child_tools.private_state_dir = Some(inner.state_dir.clone());
                 }
-                let configured =
-                    aw_tools_adapter::configure_with_runtime(builder, ctx.actor.clone(), &child_tools)?;
+                let configured = aw_tools_adapter::configure_with_runtime(
+                    builder,
+                    ctx.actor.clone(),
+                    &child_tools,
+                )?;
                 builder = configured.builder;
                 job_runtime = configured.job_runtime;
             }
             let ceiling = builder.tool_policy_snapshot();
             let mut agent = builder.build()?;
+            #[cfg(feature = "web")]
+            if let Some(selected) = &placement {
+                agent.set_session_executor(selected.executor.clone());
+            }
             if let Some(scope) = execution_scope.as_ref() {
                 agent.bind_execution_scope(scope.clone())?;
             }
@@ -2463,18 +2765,25 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
                 }
             }
             if stable_agent && allocation.depth < root.limits.max_depth {
-                let descendant_service =
-                    self.for_child(root.id.clone(), allocation.id.clone(), allocation.depth);
+                let descendant_service = self.for_child(
+                    root.id.clone(),
+                    allocation.id.clone(),
+                    allocation.depth,
+                    #[cfg(feature = "web")]
+                    placement.map(|selected| selected.descendants),
+                );
                 agent.register_host_tool(descendant_service.agent_tool())?;
             }
             let (view, handle) =
                 inner
                     .store
                     .activate(&resource_owner, &child.id, &child_branch.id)?;
-            let journal = handle
-                .with_retry_policy(inner.scheduled_retry.clone())?
-                .with_delegation_budget(root.id.clone());
-            agent.load_history(view.history, Some(Arc::new(journal)))?;
+            let journal = Arc::new(
+                handle
+                    .with_retry_policy(inner.scheduled_retry.clone())?
+                    .with_delegation_budget(root.id.clone()),
+            );
+            agent.load_history(view.history, Some(journal.clone()))?;
             let execution =
                 inner
                     .store
@@ -2482,13 +2791,23 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
             agent.bind_execution_owner(execution.into_execution_binding()?)?;
             if harness_revision.is_some() {
                 aw::agent_lifecycle::install_creation_harness(
-                    &inner.store, &resource_owner, &selected, harness_revision,
-                    &ceiling, &mut agent,
+                    &inner.store,
+                    &resource_owner,
+                    &selected,
+                    harness_revision,
+                    &ceiling,
+                    &mut agent,
                 )?;
             }
-            Ok((agent, job_runtime))
+            if agent.harness_execution_pin() != pin.as_ref() {
+                return Err(Error::Conflict(
+                    "child placement harness changed during creation",
+                ));
+            }
+            check_parent()?;
+            Ok((agent, journal, job_runtime))
         })();
-        let (agent, job_runtime) = match setup {
+        let (agent, journal, job_runtime) = match setup {
             Ok(prepared) => prepared,
             Err(error) => {
                 let detail = error.to_string();
@@ -2541,11 +2860,13 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
             info,
             resource_owner,
             agent,
+            journal,
             selection: selected,
             task,
             actor_lease,
             execution_lease,
             job_runtime,
+            _slot: slot,
         })
     }
 
@@ -2731,7 +3052,8 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
             binding.session_id(),
             binding.branch_id(),
             &prepared.agent,
-        )?;
+        )?
+        .with_worker_journal(prepared.journal.clone())?;
         let router = self.agent_jobs_router()?.clone();
         let (wake_handle, receiver, control) = live_agent_channel();
         let receiver = LiveAgentSignals::for_delegation(
@@ -2918,27 +3240,25 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
         inner: Arc<Inner>,
         mut prepared: Prepared,
         mut runtime_state: StableAgentRuntime,
-        active: ActiveBackground,
     ) -> Result<()> {
         let name = format!(
             "aw-agent-{}",
             prepared.info.id.chars().rev().take(8).collect::<String>()
         );
         let spawn = thread::Builder::new().name(name).spawn(move || {
-            let _active = active;
-            let owns_jobs = prepared.job_runtime.is_some();
-            let runtime = match aw::agent_lifecycle::build_agent_runtime(owns_jobs) {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    Self::fail_stable_worker_creation(
-                        &inner,
-                        &prepared,
-                        &runtime_state,
-                        &format!("cannot start stable Agent runtime: {error}"),
-                    );
-                    return;
-                }
-            };
+            let runtime =
+                match aw::agent_lifecycle::build_agent_runtime(prepared.needs_progress(&inner)) {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        Self::fail_stable_worker_creation(
+                            &inner,
+                            &prepared,
+                            &runtime_state,
+                            &format!("cannot start stable Agent runtime: {error}"),
+                        );
+                        return;
+                    }
+                };
 
             Self::drive_stable_agent(&inner, &mut prepared, &mut runtime_state, &runtime);
         });
@@ -2949,7 +3269,6 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
         inner: Arc<Inner>,
         mut prepared: Prepared,
         mut runtime_state: StableAgentRuntime,
-        active: ActiveBackground,
     ) -> Result<()> {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<std::result::Result<(), String>>(1);
         let name = format!(
@@ -2966,17 +3285,21 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
             runtime_state.owner.bound_peer_scope();
         let cleanup_branch = cleanup_branch.to_owned();
         let spawn = thread::Builder::new().name(name).spawn(move || {
-            let _active = active;
-            let owns_jobs = prepared.job_runtime.is_some();
-            let runtime = match aw::agent_lifecycle::build_agent_runtime(owns_jobs) {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    let detail = format!("cannot start stable Agent runtime: {error}");
-                    let _ = ready_tx.send(Err(detail.clone()));
-                    Self::fail_stable_worker_creation(&inner, &prepared, &runtime_state, &detail);
-                    return;
-                }
-            };
+            let runtime =
+                match aw::agent_lifecycle::build_agent_runtime(prepared.needs_progress(&inner)) {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        let detail = format!("cannot start stable Agent runtime: {error}");
+                        let _ = ready_tx.send(Err(detail.clone()));
+                        Self::fail_stable_worker_creation(
+                            &inner,
+                            &prepared,
+                            &runtime_state,
+                            &detail,
+                        );
+                        return;
+                    }
+                };
             if let Err(error) = runtime_state.owner.submit_bound_text_from(
                 &prepared.agent,
                 &prepared.task,
@@ -3072,6 +3395,16 @@ impl Tool for AgentConstructor {
             }),
             effect: ToolEffect::Process,
         };
+        #[cfg(feature = "web")]
+        {
+            let labels: Vec<_> = self.service.placement_labels().collect();
+            if !labels.is_empty() {
+                spec.parameters["properties"]["placement"] = json!({
+                    "type":"string", "enum":labels,
+                    "description":"Optional child placement. Omit to use the host default."
+                });
+            }
+        }
         if self.service.permits_harness_selection() {
             spec.parameters["properties"]["harness_revision"] = json!({
                 "type":["string","null"], "minLength":1, "maxLength":128, "pattern":"^[A-Za-z0-9._:-]+$",
@@ -3112,25 +3445,6 @@ impl Tool for AgentConstructor {
                 .as_deref()
                 .map(|reference| self.service.resolve_agent_history_from(&ctx, reference))
                 .transpose()?;
-            if let Some(revision) = &args.harness_revision {
-                // Reject unknown or incompatible candidates before routing or allocating a child.
-                let owner = ctx.execution_owner.as_ref().ok_or(Error::Denied(
-                    "selected harness requires a bound parent Agent",
-                ))?;
-                let candidate = self.service.inner.store.host_harness_get(
-                    &ctx.actor,
-                    owner.canonical_ref(),
-                    revision.as_str(),
-                )?;
-                aw::agent_lifecycle::validate_creation_harness(
-                    candidate.definition,
-                    &aw_agent_core::ToolPolicy::default(),
-                    self.service.inner.settings.max_output_bytes,
-                )?;
-            }
-            // Reserve the live-worker slot before creating any child Session.
-            // A constructor that cannot retain the Agent must fail pre-effect.
-            let active = Service::reserve_background(&self.service.inner)?;
             let background = args.background;
             let role = ChildRole::Agent {
                 mode: if background {
@@ -3139,6 +3453,8 @@ impl Tool for AgentConstructor {
                     SubagentMode::Foreground
                 },
                 fingerprint: &fingerprint,
+                #[cfg(feature = "web")]
+                placement: args.placement.as_deref(),
                 selection: aw_store::DelegatedAgentSelection {
                     history_from: canonical_from.as_deref(),
                     harness_revision: args.harness_revision.as_ref(),
@@ -3174,7 +3490,6 @@ impl Tool for AgentConstructor {
                     self.service.inner.clone(),
                     prepared,
                     runtime_state,
-                    active,
                 )?;
                 let revision = self.service.inner.store.agent_public_revision(
                     &ctx.actor,
@@ -3257,12 +3572,7 @@ impl Tool for AgentConstructor {
                 )),
             };
 
-            Service::spawn_stable_idle_worker(
-                self.service.inner.clone(),
-                prepared,
-                runtime_state,
-                active,
-            )?;
+            Service::spawn_stable_idle_worker(self.service.inner.clone(), prepared, runtime_state)?;
             Ok(response)
         })
     }
@@ -3924,6 +4234,60 @@ mod tests {
         assert_eq!(spec.name, "agent");
         assert_eq!(spec.parameters["required"], json!(["task"]));
         assert!(spec.parameters["properties"].get("mode").is_none());
+        assert!(spec.parameters["properties"].get("placement").is_none());
+        assert!(constructor
+            .validate(&json!({"task":"review","placement":"process"}))
+            .is_err());
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn child_worker_grants_do_not_reopen_the_owner() -> Result<()> {
+        use crate::SessionExecution::{self, InProcess, Process};
+        let owner = AgentExecutionBinding::from_trusted_host("/d:d/i:i/p:p/a:a", "parent", "main")?;
+        let fixed = SessionExecution::children(&[Process])?.unwrap();
+        assert!(fixed
+            .select(&fixed.root, &owner, None, None)?
+            .executor
+            .is_some());
+        assert!(fixed
+            .select(&fixed.root, &owner, None, Some("process"))
+            .is_err());
+        let choices = SessionExecution::children(&[InProcess, Process])?.unwrap();
+        assert!(choices
+            .select(&choices.root, &owner, None, None)?
+            .executor
+            .is_none());
+        let child = choices.select(&choices.root, &owner, None, Some("process"))?;
+        assert!(child.executor.is_some());
+        assert!(choices
+            .select(&child.descendants, &owner, None, Some("in-process"))
+            .is_err());
+        assert!(choices
+            .select(&child.descendants, &owner, None, None)?
+            .executor
+            .is_some());
+        #[cfg(target_os = "linux")]
+        {
+            let grants =
+                SessionExecution::children(&[SessionExecution::SandboxedProcess, Process])?
+                    .unwrap();
+            let plain = grants.select(&grants.root, &owner, None, Some("process"))?;
+            let default = grants.select(&plain.descendants, &owner, None, None)?;
+            assert_eq!(
+                default.descendants.session_worker().unwrap().profile(),
+                Some(&aw_host::execution::SandboxProfile::Compute)
+            );
+            let locked = grants.select(&grants.root, &owner, None, Some("sandboxed-process"))?;
+            assert!(grants
+                .select(&locked.descendants, &owner, None, Some("process"))
+                .is_err());
+            assert_eq!(
+                locked.descendants.session_worker().unwrap().profile(),
+                Some(&aw_host::execution::SandboxProfile::Compute)
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -5986,19 +6350,22 @@ mod tests {
                 },
             )
             .unwrap();
-        let service = Service::new(
-            store.clone(),
-            accounts,
-            settings(),
-            ServiceConfig::new(
-                ToolMode::Off,
-                BudgetConfig::default(),
-                PathBuf::from("/tmp"),
-                None,
-            )
-            .with_harness_selection(true),
+        let config = ServiceConfig::new(
+            ToolMode::Off,
+            BudgetConfig::default(),
+            PathBuf::from("/tmp"),
+            None,
         )
-        .unwrap();
+        .with_harness_selection(true);
+        #[cfg(feature = "web")]
+        let config = config.with_child_execution(
+            crate::SessionExecution::children(&[
+                crate::SessionExecution::InProcess,
+                crate::SessionExecution::Process,
+            ])
+            .unwrap(),
+        );
+        let service = Service::new(store.clone(), accounts, settings(), config).unwrap();
         service
             .bind_agent_jobs_router(Arc::new(
                 aw::agent_jobs::Router::new(
@@ -6013,6 +6380,16 @@ mod tests {
         assert!(constructor.spec().parameters["properties"]
             .get("harness_revision")
             .is_some());
+        #[cfg(feature = "web")]
+        {
+            assert_eq!(
+                constructor.spec().parameters["properties"]["placement"]["enum"],
+                json!(["in-process", "process"])
+            );
+            assert!(constructor
+                .validate(&json!({"task":"review","placement":null}))
+                .is_err());
+        }
         let ctx = ToolContext {
             actor: actor.clone(),
             turn_id: 2,
@@ -6067,6 +6444,10 @@ mod tests {
                 .unwrap();
             let mut rejected_args = args.clone();
             rejected_args["harness_revision"] = json!(bad.revision);
+            #[cfg(feature = "web")]
+            {
+                rejected_args["placement"] = json!("process");
+            }
             assert!(matches!(
                 constructor.execute(ctx.clone(), &rejected_args).await,
                 Err(Error::Unavailable(_))
@@ -6152,6 +6533,23 @@ mod tests {
                 "Agent constructor call identity was reused with changed semantics"
             ))
         ));
+        #[cfg(feature = "web")]
+        {
+            let mut changed = args.clone();
+            changed["placement"] = json!("sandboxed-process");
+            assert!(matches!(
+                constructor.execute(ctx.clone(), &changed).await,
+                Err(Error::Denied("child placement not granted"))
+            ));
+            // Even an explicit choice of the default differs from omission.
+            changed["placement"] = json!("in-process");
+            assert!(matches!(
+                constructor.execute(ctx.clone(), &changed).await,
+                Err(Error::Denied(
+                    "Agent constructor call identity was reused with changed semantics"
+                ))
+            ));
+        }
         let replay_args = args;
         let turn_ref = format!("{}/t:2", child_binding.canonical_ref());
         assert_eq!(
@@ -6330,6 +6728,8 @@ mod tests {
                     ChildRole::Agent {
                         mode: SubagentMode::Foreground,
                         fingerprint: &fingerprint,
+                        #[cfg(feature = "web")]
+                        placement: args.placement.as_deref(),
                         selection: Default::default(),
                     },
                 )

@@ -68,7 +68,7 @@ session-interop = ["dep:aw-session-format"]
 prompt-media = ["prompt-image", "aw-agent-core/prompt-media", "aw-providers/prompt-media"]
 prompt-image = ["aw-agent-core/prompt-image", "aw-providers/prompt-image", "aw-store?/prompt-image"]
 mcp-server = ["durable", "aw-mcp/server"]
-web = ["durable", "dep:aw-client", "dep:axum", "dep:tokio-rustls", "tokio/process", "dep:url", "dep:futures-util", "dep:getrandom", "dep:sha2", "dep:subtle"]
+web = ["durable", "aw-host/worker", "dep:aw-client", "dep:axum", "dep:tokio-rustls", "tokio/process", "dep:url", "dep:futures-util", "dep:getrandom", "dep:sha2", "dep:subtle"]
 surfaces = ["dep:aw-surfaces"]
 web-workspace = ["web", "surfaces"]
 workspace = ["durable", "aw-host/git-source-effects", "dep:ed25519-dalek", "dep:aw-workspace", "dep:aw-git", "dep:aw-terminal", "dep:futures-util", "dep:syntect"]
@@ -184,3 +184,9 @@ strip = "symbols"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+[[test]]
+name = "session_residency"
+path = "tests/session_residency.rs"
+harness = false
+required-features = ["web"]

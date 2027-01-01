@@ -14,6 +14,17 @@ authoritative TurnJournal. Applications choose policy and own their effects.
 Use [aw-tools](../../../crates/aw-tools/README.md) as the model: small direct
 operations, typed facts, borrowed data and thin adapters.
 
+## Execution placement
+
+[Runtime scope and target design](EXECUTION.md) · [Rollout](TODO.md#execution-placement)
+
+The direct path is still the default. Opt into private workers with
+`--session-execution process` or `sandboxed-process` on the server commands.
+See [current support](EXECUTION.md#current-support) before selecting a Toolset.
+Unsupported bindings fail closed; a process by itself is not a sandbox.
+Signal cancellation and let the driver settle. On loss, inspect the original
+Run before explicit reactivation. See [worker lifetimes](../../docs/SDK.md#hosted-session-workers).
+
 ## One breaking Rust change
 
 The [SDK migration guide](../../docs/SDK.md#port-a-rust-host) covers the

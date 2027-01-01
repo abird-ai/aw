@@ -52,6 +52,8 @@ pub(super) fn send(
     {
         return Err(Error::Conflict("foreground Agent binding changed"));
     }
+    session.require_worker(&agent)?;
+    let owner = prompt_input::for_driver(owner, &agent, &persistent)?;
     owner.verify_rpc_agent(&agent)?;
     let selection = agent.default_selection()?;
     let runtime = tokio::runtime::Handle::try_current()
@@ -142,6 +144,7 @@ fn prepare_followup(
     publication: PublishedFollowup,
     after: u64,
 ) -> Result<Input> {
+    app.0.session.require_worker(&agent)?;
     if !auth_alive(app)
         || lock(&app.0.session.state).snapshot.needs_reconciliation
         || agent.needs_reconciliation()
@@ -424,6 +427,7 @@ impl Input {
     }
 
     fn admit(&self, session: &Session) -> Result<QueueAdmission<QueueExecutionPermit>> {
+        session.require_worker(&self.agent)?;
         self.revalidate()?;
         let claim = self.owner.admit_for_driver(
             &self.agent,
@@ -521,7 +525,10 @@ impl Input {
             ))
             .await
             .and_then(|turn| turn.ok_or(Error::Storage("claimed Input did not produce its Turn")));
-        if result.is_err() || self.agent.needs_reconciliation() {
+        if session.require_worker(&self.agent).is_err()
+            || result.is_err()
+            || self.agent.needs_reconciliation()
+        {
             lock(&session.state).snapshot.needs_reconciliation = true;
         }
         result
