@@ -17,6 +17,11 @@ decoder. Select `ResponseEvidence::Protocol` or, for streamed Chat with usage,
 `MeteredTokens`. The caller still owns disclosure, dispatch, staging, clean
 EOF and settlement. A rejected proposal carries no executable calls.
 
+An input error ends the response, including when using the Chat, Responses
+or Ollama decoder directly. Discard provisional output and the decoder.
+A later completion marker cannot release earlier calls. Gemini accepts
+complete function arguments only, not streamed partial proposals.
+
 ## Choose a provider
 
 ```sh

@@ -225,13 +225,23 @@ impl ChatEvidence {
     }
 }
 
+// Direct decoders can outlive a failed input call, unlike the HTTP body
+// that drops its decoder on failure. Never let a later terminal revive it.
+#[derive(Default, PartialEq, Eq)]
+enum StreamState {
+    #[default]
+    Open,
+    Ended,
+    Rejected,
+}
+
 #[derive(Default)]
 pub struct OpenAiDecoder {
     pub meta: CompletionMeta,
     metered: Option<Box<ChatEvidence>>,
     allow_tools: bool,
     calls: BTreeMap<u64, Fragments>,
-    ended: bool,
+    state: StreamState,
     pub(super) structured_answer: bool,
     refused: bool,
     extended_finish: bool,
@@ -278,6 +288,7 @@ impl OpenAiDecoder {
     }
     pub fn event(&mut self, data: &str) -> Result<Decoded> {
         self.event_observed(data, None)
+            .inspect_err(|_| self.state = StreamState::Rejected)
     }
 
     pub(super) fn event_observed(
@@ -285,7 +296,7 @@ impl OpenAiDecoder {
         data: &str,
         observation: Option<&mut crate::metering::Observation>,
     ) -> Result<Decoded> {
-        if self.ended {
+        if self.state != StreamState::Open {
             return Err(Error::Protocol("data after provider completion"));
         }
         if data.trim() == "[DONE]" {
@@ -324,7 +335,7 @@ impl OpenAiDecoder {
             if self.meta.finish_reason.is_empty() {
                 self.meta.finish_reason = "stop".into();
             }
-            self.ended = true;
+            self.state = StreamState::Ended;
             return Ok(Decoded {
                 text: None,
                 done: true,
@@ -333,7 +344,8 @@ impl OpenAiDecoder {
         if data.is_empty() && self.metered.is_none() {
             return Ok(Decoded::default());
         }
-        let o = event_object(data).map_err(|_| Error::Protocol("invalid chat-completions JSON"))?;
+        let mut o =
+            event_object(data).map_err(|_| Error::Protocol("invalid chat-completions JSON"))?;
         let choices = o.get("choices").and_then(Value::as_array);
         let choice = choices.and_then(|items| single_choice(items));
         let delta = choice.and_then(|c| c.get("delta"));
@@ -452,7 +464,7 @@ impl OpenAiDecoder {
             }
             .into();
         }
-        let text = text(d.get("content"))?;
+        let text = take_text(o["choices"][0]["delta"].get_mut("content"))?;
         self.saw_text |= text.as_deref().is_some_and(|value| !value.is_empty());
         Ok(Decoded { text, done: false })
     }
@@ -461,7 +473,7 @@ impl OpenAiDecoder {
     }
 
     pub(super) fn finish_response(self) -> Result<DecodedResponse> {
-        if !self.ended {
+        if self.state != StreamState::Ended {
             return Err(Error::Protocol(
                 "stream ended without its completion marker",
             ));
@@ -532,7 +544,7 @@ impl OpenAiDecoder {
 pub struct ResponsesDecoder {
     pub meta: CompletionMeta,
     pub(super) structured_answer: bool,
-    ended: bool,
+    state: StreamState,
     refused: bool,
     allow_tools: bool,
     calls: BTreeMap<u64, Fragments>,
@@ -559,6 +571,12 @@ impl ResponsesDecoder {
     // Streams may report only the part, the enclosing item or the aggregate.
     // Even after a refusal, check the rest before releasing a terminal.
     fn observe_output(&mut self, item: &Value) -> Result<()> {
+        if item["type"] == "message"
+            && ((!item["role"].is_null() && item["role"] != "assistant")
+                || (!item["content"].is_null() && !item["content"].is_array()))
+        {
+            return Err(Error::Protocol("invalid Responses assistant message"));
+        }
         for part in std::iter::once(item).chain(item["content"].as_array().into_iter().flatten()) {
             match part["type"].as_str() {
                 Some("refusal") => self.refused = true,
@@ -681,6 +699,7 @@ impl ResponsesDecoder {
 
     pub fn event(&mut self, data: &str) -> Result<Decoded> {
         self.event_observed(data, None)
+            .inspect_err(|_| self.state = StreamState::Rejected)
     }
 
     pub(super) fn event_observed(
@@ -697,7 +716,7 @@ impl ResponsesDecoder {
         observation: Option<&mut crate::metering::Observation>,
         capture: Option<&mut super::compaction::Capture>,
     ) -> Result<Decoded> {
-        if self.ended {
+        if self.state != StreamState::Open {
             return Err(Error::Protocol("data after provider completion"));
         }
         if data.trim() == "[DONE]" {
@@ -708,7 +727,7 @@ impl ResponsesDecoder {
         if data.trim().is_empty() {
             return Ok(Decoded::default());
         }
-        let event =
+        let mut event =
             event_object(data).map_err(|_| Error::Protocol("invalid Responses API event JSON"))?;
         if let Some(response) = event.get("response") {
             if let Some(obs) = observation {
@@ -746,7 +765,7 @@ impl ResponsesDecoder {
                 self.note_non_function(&event);
                 self.refused |= kind == "response.refusal.delta";
                 Ok(Decoded {
-                    text: text(event.get("delta"))?,
+                    text: take_text(event.get_mut("delta"))?,
                     done: false,
                 })
             }
@@ -874,7 +893,7 @@ impl ResponsesDecoder {
                         "tool_calls".into()
                     }
                 };
-                self.ended = true;
+                self.state = StreamState::Ended;
                 Ok(Decoded {
                     text: None,
                     done: true,
@@ -901,7 +920,7 @@ impl ResponsesDecoder {
     }
 
     pub fn finish(self) -> Result<ModelReply> {
-        if !self.ended {
+        if self.state != StreamState::Ended {
             return Err(Error::Protocol(
                 "stream ended without its completion marker",
             ));
@@ -955,10 +974,10 @@ fn append(out: &mut String, value: Option<&Value>, max: usize) -> Result<()> {
     out.push_str(part);
     Ok(())
 }
-fn text(value: Option<&Value>) -> Result<Option<String>> {
+fn take_text(value: Option<&mut Value>) -> Result<Option<String>> {
     match value {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(v)) => Ok(Some(v.clone())),
+        Some(Value::String(v)) => Ok(Some(std::mem::take(v))),
         _ => Err(Error::Protocol("non-text content unsupported")),
     }
 }
@@ -971,7 +990,7 @@ pub struct OllamaDecoder {
     thinking: String,
     saw_thinking: bool,
     saw_visible_text: bool,
-    ended: bool,
+    state: StreamState,
     nonce: u64,
 }
 impl Default for OllamaDecoder {
@@ -984,7 +1003,7 @@ impl Default for OllamaDecoder {
             thinking: String::new(),
             saw_thinking: false,
             saw_visible_text: false,
-            ended: false,
+            state: StreamState::Open,
             nonce: OLLAMA_INVOCATION.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -998,6 +1017,7 @@ impl OllamaDecoder {
     }
     pub fn line(&mut self, line: &str) -> Result<Decoded> {
         self.line_observed(line, None)
+            .inspect_err(|_| self.state = StreamState::Rejected)
     }
 
     pub(super) fn line_observed(
@@ -1008,10 +1028,10 @@ impl OllamaDecoder {
         if line.trim().is_empty() {
             return Ok(Decoded::default());
         }
-        if self.ended {
+        if self.state != StreamState::Open {
             return Err(Error::Protocol("data after Ollama completion"));
         }
-        let o = event_object(line).map_err(|_| Error::Protocol("invalid Ollama JSON"))?;
+        let mut o = event_object(line).map_err(|_| Error::Protocol("invalid Ollama JSON"))?;
         if o.get("error").is_some_and(|v| !v.is_null()) {
             return Err(Error::Protocol("Ollama error (body withheld)"));
         }
@@ -1035,14 +1055,19 @@ impl OllamaDecoder {
             }
             totals
         });
-        let m = o.get("message");
-        let images = &o["message"]["images"];
+        let mut message = o.get_mut("message").map(Value::take).unwrap_or_default();
+        if (!message.is_null() && !message.is_object())
+            || (!message["role"].is_null() && message["role"] != "assistant")
+        {
+            return Err(Error::Protocol("invalid Ollama assistant message"));
+        }
+        let images = &message["images"];
         if !images.is_null() && !images.as_array().is_some_and(Vec::is_empty) {
             return Err(Error::Protocol("unsupported Ollama image output"));
         }
-        if let Some(array) = m.and_then(|v| v.get("tool_calls")).filter(|v| !v.is_null()) {
+        if let Some(array) = message.get_mut("tool_calls").filter(|v| !v.is_null()) {
             let array = array
-                .as_array()
+                .as_array_mut()
                 .ok_or(Error::Protocol("invalid native tool calls"))?;
             if !array.is_empty() && !self.allow_tools {
                 return Err(Error::Protocol("tools not enabled"));
@@ -1055,45 +1080,42 @@ impl OllamaDecoder {
             for item in array {
                 check_function_kind(item)?;
                 let f = item
-                    .get("function")
+                    .get_mut("function")
                     .ok_or(Error::Protocol("tool function missing"))?;
                 let name = f
                     .get("name")
                     .and_then(Value::as_str)
-                    .ok_or(Error::Protocol("tool name missing"))?;
+                    .ok_or(Error::Protocol("tool name missing"))?
+                    .to_owned();
                 let arguments = f
-                    .get("arguments")
-                    .cloned()
+                    .get_mut("arguments")
+                    .map(Value::take)
                     .ok_or(Error::Protocol("tool arguments missing"))?;
                 let call = ToolCall {
                     id: format!("ollama_{}_{}", self.nonce, self.calls.len()),
-                    name: name.into(),
+                    name,
                     arguments,
                 };
                 call.validate_envelope()?;
                 self.calls.push(call);
             }
         }
-        let thinking = m
-            .and_then(|v| v.get("thinking"))
+        let thinking = message
+            .get("thinking")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty());
         if thinking.is_some() {
             self.saw_thinking = true;
         }
         if self.allow_tools {
-            append(
-                &mut self.thinking,
-                m.and_then(|v| v.get("thinking")),
-                MAX_REASONING,
-            )?;
+            append(&mut self.thinking, message.get("thinking"), MAX_REASONING)?;
         }
-        let visible = text(m.and_then(|v| v.get("content")))?;
+        let visible = take_text(message.get_mut("content"))?;
         if visible.as_deref().is_some_and(|value| !value.is_empty()) {
             self.saw_visible_text = true;
         }
         if let Some(usage) = usage {
-            self.ended = true;
+            self.state = StreamState::Ended;
             self.meta.finish_reason = match reported_reason(&o["done_reason"]) {
                 Some("content_filter" | "refusal") if self.structured_answer => "refusal",
                 Some(r) => reason(r),
@@ -1111,7 +1133,7 @@ impl OllamaDecoder {
         })
     }
     pub fn finish(self) -> Result<ModelReply> {
-        if !self.ended {
+        if self.state != StreamState::Ended {
             return Err(Error::Protocol("Ollama stream ended without completion"));
         }
         if !self.calls.is_empty()
@@ -1206,6 +1228,9 @@ mod tests {
         assert!(decoder
             .event(r#"{"type":"response.completed","response":{"status":"failed"}}"#)
             .is_err());
+        assert!(decoder.finish().is_err());
+        let mut decoder = ResponsesDecoder::with_tools(false);
+        decoder.structured_answer = true;
         decoder
             .event(r#"{"type":"response.content_part.done","part":{"type":"refusal"}}"#)
             .unwrap();
@@ -1227,7 +1252,7 @@ mod tests {
         assert!(decoder
             .event(r#"{"type":"response.completed","response":{"status":"failed"}}"#)
             .is_err());
-        assert!(decoder
+        assert!(ResponsesDecoder::default()
             .event(
                 r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#
             )
@@ -1244,6 +1269,10 @@ mod tests {
         let mut conflict = ResponsesDecoder::with_tools(true);
         conflict.event(done).unwrap();
         assert!(conflict.event(&done.replace("c1", "different")).is_err());
+        assert!(conflict
+            .event(r#"{"type":"response.completed","response":{}}"#)
+            .is_err());
+        assert!(conflict.finish().is_err());
         let mut dropped = ResponsesDecoder::with_tools(true);
         dropped.event(done).unwrap();
         assert!(dropped
@@ -1515,9 +1544,12 @@ mod tests {
     }
     #[test]
     fn non_text_rejected() {
-        assert!(OpenAiDecoder::default()
+        let mut chat = OpenAiDecoder::default();
+        assert!(chat
             .event(r#"{"choices":[{"delta":{"content":[1]}}]}"#)
             .is_err());
+        assert!(chat.event("[DONE]").is_err());
+        assert!(chat.finish().is_err());
     }
 }
 
@@ -1581,7 +1613,10 @@ mod tool_tests {
     #[test]
     fn native_argument_strings_not_guessed_as_json() {
         let mut d = OllamaDecoder::with_tools(true);
-        assert!(d.line(&json!({"message":{"tool_calls":[{"function":{"name":"read","arguments":"{}"}}]},"done":true}).to_string()).is_err());
+        assert!(d.line(r#"{"message":{"tool_calls":[{"function":{"name":"read","arguments":{}}},{"function":{"name":"bad","arguments":"{}"}}]},"done":true}"#).is_err());
+        // A later valid terminal cannot release the accepted prefix.
+        assert!(d.line(r#"{"done":true}"#).is_err());
+        assert!(d.finish().is_err());
     }
     #[test]
     fn tool_call_without_finish_marker_is_rejected() {

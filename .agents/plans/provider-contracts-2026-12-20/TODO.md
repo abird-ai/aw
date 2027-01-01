@@ -170,9 +170,10 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   terminal evidence and clean EOF; rejected proposals expose no calls.
 - [x] **Finite indexed assembly.** [Known-length media and text](../../docs/SDK.md#decode-interleaved-output-in-a-rust-provider)
   share one attempt budget. Validate each payload once and commit in logical
-  order only after an answer terminal. No change to stock HTTP admission.
-- [x] **Reject unexpected native media.** Gemini mixed payloads and
-  thought-marked calls, Ollama image results and Responses media events,
+  order only after an answer terminal. Both writers reject non-dispatch
+  claims after output. A failed decoder cannot resume at a later terminal.
+- [x] **Reject unexpected native payloads.** Gemini mixed payloads,
+  partial or thought-marked calls, Ollama image results and Responses media events,
   parts and aggregates cannot silently become text or Tool replies.
   Keep observed usage separate from acceptance.
 - [ ] **Extended operations.** Qualify concrete mixed-output codecs, custody,

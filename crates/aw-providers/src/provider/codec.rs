@@ -318,6 +318,14 @@ mod tests {
                 r#"data: {"candidates":[{"content":{"parts":[{"thought":true,"functionCall":{"name":"read","args":{}}}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":3}}"#,
             ),
             (
+                Gemini,
+                r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","partialArgs":[{"jsonPath":"$.path","stringValue":"a"}]}}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":3}}"#,
+            ),
+            (
+                Ollama,
+                r#"{"message":{"role":"user","content":"not an answer"},"done":true,"eval_count":3}"#,
+            ),
+            (
                 Ollama,
                 r#"{"message":{"content":"caption","images":["AA=="]},"done":true,"eval_count":3}"#,
             ),

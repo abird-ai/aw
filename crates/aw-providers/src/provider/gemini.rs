@@ -32,7 +32,7 @@ fn private_parts(
     if raw.len() > MAX_PRIVATE {
         return Err(Error::Limit("Gemini private continuation exceeds 512 KiB"));
     }
-    let saved =
+    let mut saved =
         aw_agent_core::json::object(raw.as_bytes(), MAX_PRIVATE, aw_agent_core::json::MAX_DEPTH)
             .map_err(|_| Error::Protocol("invalid Gemini private continuation"))?;
     if saved["provider"] != "gemini"
@@ -43,9 +43,9 @@ fn private_parts(
             "Gemini continuation belongs to another provider/model/destination",
         ));
     }
-    let parts = saved["parts"]
-        .as_array()
-        .ok_or(Error::Protocol("Gemini private continuation missing parts"))?;
+    let Value::Array(parts) = saved["parts"].take() else {
+        return Err(Error::Protocol("Gemini private continuation missing parts"));
+    };
     let ids = saved["call_ids"].as_array().ok_or(Error::Protocol(
         "Gemini private continuation missing tool IDs",
     ))?;
@@ -54,45 +54,38 @@ fn private_parts(
             "Gemini private continuation part count invalid",
         ));
     }
-    let mut text = String::new();
-    let mut calls = Vec::new();
-    let mut index = 0usize;
-    for part in parts {
-        validate_part(part)?;
-        if let Some(chunk) = part.get("text").and_then(Value::as_str) {
-            if !part["thought"].as_bool().unwrap_or(false) {
-                append(&mut text, chunk, MAX_TEXT)?;
-            }
-        } else if let Some(call) = part.get("functionCall") {
-            let id = ids
-                .get(index)
-                .and_then(Value::as_str)
-                .ok_or(Error::Protocol("Gemini saved tool index mismatch"))?;
-            let c = ToolCall {
-                id: id.to_owned(),
-                name: read_str(call, "name")?.to_owned(),
-                arguments: call.get("args").cloned().unwrap_or_else(|| json!({})),
-            };
-            c.validate_envelope()?;
-            // If Gemini supplied an id, it must still agree with the saved
-            // call mapping. Legacy-generated IDs never change the provider part.
-            if let Some(provider_id) = call.get("id").and_then(Value::as_str) {
-                if provider_id != id {
-                    return Err(Error::Protocol("Gemini function ID mismatched"));
+    const MISMATCH: Error =
+        Error::Protocol("Gemini continuation differs from public assistant content");
+    if ids.len() != message.tool_calls.len() {
+        return Err(MISMATCH);
+    }
+    let mut visible = message.content.as_str();
+    let mut calls = message.tool_calls.iter().zip(ids);
+    for part in &parts {
+        match part_payload(part)? {
+            Payload::Thought(_) => {}
+            Payload::Text(chunk) => visible = visible.strip_prefix(chunk).ok_or(MISMATCH)?,
+            Payload::Call { id, name, args } => {
+                let (expected, saved_id) = calls.next().ok_or(MISMATCH)?;
+                // A legacy local ID is never injected into the provider part.
+                let id_matches = match id {
+                    Some(id) => expected.id == id && !id.starts_with(GENERATED_ID_PREFIX),
+                    None => expected.id.starts_with(GENERATED_ID_PREFIX),
+                };
+                let args_match = match args {
+                    Some(args) => expected.arguments == *args,
+                    None => expected.arguments.as_object().is_some_and(|a| a.is_empty()),
+                };
+                if !id_matches || saved_id != &expected.id || name != expected.name || !args_match {
+                    return Err(MISMATCH);
                 }
-            } else if !id.starts_with(GENERATED_ID_PREFIX) {
-                return Err(Error::Protocol("Gemini unsigned legacy call ID invalid"));
             }
-            calls.push(c);
-            index += 1;
         }
     }
-    if calls.len() != ids.len() || text != message.content || calls != message.tool_calls {
-        return Err(Error::Protocol(
-            "Gemini continuation differs from public assistant content",
-        ));
+    if !visible.is_empty() || calls.next().is_some() {
+        return Err(MISMATCH);
     }
-    Ok(Some(parts.clone()))
+    Ok(Some(parts))
 }
 
 fn read_str<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -102,21 +95,22 @@ fn read_str<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or(Error::Protocol("Gemini streaming field missing or invalid"))
 }
 
-fn append(target: &mut String, content: &str, limit: usize) -> Result<()> {
-    if target.len().saturating_add(content.len()) > limit {
-        return Err(Error::Limit(
-            "Gemini streamed content exceeds bounded limit",
-        ));
-    }
-    target.push_str(content);
-    Ok(())
+enum Payload<'a> {
+    Text(&'a str),
+    Thought(&'a str),
+    Call {
+        id: Option<&'a str>,
+        name: &'a str,
+        args: Option<&'a Value>,
+    },
 }
 
-fn validate_part(part: &Value) -> Result<()> {
+// Use the same union and framing checks on live input and private replay.
+fn part_payload(part: &Value) -> Result<Payload<'_>> {
     let object = part
         .as_object()
         .ok_or(Error::Protocol("Gemini content part must be an object"))?;
-    if object.get("thoughtSignature").is_some() {
+    if object.contains_key("thoughtSignature") {
         let signature = read_str(part, "thoughtSignature")?;
         if signature.is_empty() || signature.len() > MAX_SIGNATURE {
             return Err(Error::Limit(
@@ -152,29 +146,38 @@ fn validate_part(part: &Value) -> Result<()> {
             if text.len() > MAX_TEXT {
                 return Err(Error::Limit("Gemini text part too large"));
             }
+            Ok(if part["thought"] == true {
+                Payload::Thought(text)
+            } else {
+                Payload::Text(text)
+            })
         }
         (None, Some(call)) if part["thought"] != true => {
-            let name = read_str(call, "name")?;
-            let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-            let id = if call["id"].is_null() {
-                "missing_legacy_id"
-            } else {
-                read_str(call, "id")?
-            };
-            let placeholder = ToolCall {
-                id: id.to_owned(),
-                name: name.to_owned(),
-                arguments: args,
-            };
-            placeholder.validate_envelope()?;
+            // This adapter accepts complete function arguments only. A
+            // partial proposal without args is not a no-argument call.
+            if ["partialArgs", "partial_args"].iter().any(|key| {
+                let v = &call[*key];
+                !v.is_null() && !v.as_array().is_some_and(Vec::is_empty)
+            }) || ["willContinue", "will_continue"].iter().any(|key| {
+                let v = &call[*key];
+                !v.is_null() && v != false
+            }) {
+                return Err(Error::Protocol("unsupported partial Gemini call"));
+            }
+            Ok(Payload::Call {
+                id: if call["id"].is_null() {
+                    None
+                } else {
+                    Some(read_str(call, "id")?)
+                },
+                name: read_str(call, "name")?,
+                args: call.get("args"),
+            })
         }
-        _ => {
-            return Err(Error::Protocol(
-                "Gemini returned unsupported or ambiguous content part",
-            ))
-        }
+        _ => Err(Error::Protocol(
+            "Gemini returned unsupported or ambiguous content part",
+        )),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -227,6 +230,14 @@ pub(super) fn body_with_parts(
                         "Gemini assistant preceded incomplete tool batch",
                     ));
                 }
+                for call in &message.tool_calls {
+                    call.validate_envelope()?;
+                    if pending.insert(call.id.clone(), call.name.clone()).is_some() {
+                        return Err(Error::Protocol(
+                            "Gemini duplicate tool-call ID in transcript",
+                        ));
+                    }
+                }
                 let raw = super::Continuation::native_content(continuation, index, message)?;
                 let mut parts = if let Some(saved) = private_parts(message, model, profile, raw)? {
                     saved
@@ -236,7 +247,6 @@ pub(super) fn body_with_parts(
                         constructed.push(json!({"text":message.content}));
                     }
                     for call in &message.tool_calls {
-                        call.validate_envelope()?;
                         let mut function = json!({"name":call.name,"args":call.arguments});
                         if !call.id.starts_with(GENERATED_ID_PREFIX) {
                             function["id"] = json!(call.id);
@@ -248,15 +258,9 @@ pub(super) fn body_with_parts(
                 if parts.is_empty() {
                     parts.push(json!({"text":""}));
                 }
-                for call in &message.tool_calls {
-                    call.validate_envelope()?;
-                    if pending.insert(call.id.clone(), call.name.clone()).is_some() {
-                        return Err(Error::Protocol(
-                            "Gemini duplicate tool-call ID in transcript",
-                        ));
-                    }
-                }
-                contents.push(json!({"role":"model","parts":parts}));
+                let mut content = json!({"role":"model"});
+                content["parts"] = Value::Array(parts);
+                contents.push(content);
             }
             Role::Tool => {
                 let id = message
@@ -381,11 +385,8 @@ impl Decoder {
         if data.trim().is_empty() {
             return Err(Error::Protocol("empty Gemini SSE data frame"));
         }
-        let chunk = super::decode::event_object(data)
+        let mut chunk = super::decode::event_object(data)
             .map_err(|_| Error::Protocol("invalid Gemini stream JSON"))?;
-        if chunk.get("error").is_some_and(|v| !v.is_null()) {
-            return Err(Error::Protocol("Gemini stream error (details withheld)"));
-        }
         let output = if let Some(usage) = chunk.get("usageMetadata") {
             if let Some(count) = usage.get("promptTokenCount").and_then(Value::as_u64) {
                 self.meta.usage.input_tokens = Some(count);
@@ -407,6 +408,9 @@ impl Decoder {
             obs.gemini(&chunk, &self.meta.usage);
         }
         output?;
+        if !chunk["error"].is_null() {
+            return Err(Error::Protocol("Gemini stream error (details withheld)"));
+        }
         let feedback = &chunk["promptFeedback"];
         if !feedback["blockReason"].is_null()
             && read_str(feedback, "blockReason")? != "BLOCK_REASON_UNSPECIFIED"
@@ -425,20 +429,27 @@ impl Decoder {
             self.meta.finish_reason = "refusal".into();
             return Ok(Decoded::default());
         }
-        let Some(candidates) = chunk.get("candidates") else {
+        let has_usage = chunk.get("usageMetadata").is_some();
+        let Some(candidates) = chunk.get_mut("candidates") else {
             return Ok(Decoded::default());
         };
         let candidates = candidates
-            .as_array()
+            .as_array_mut()
             .ok_or(Error::Protocol("Gemini candidate list is invalid"))?;
         // Gemini can send usage-only bookkeeping after the final candidate.
         // Such frames never change a completed tool proposal or grant.
-        if candidates.is_empty() && chunk.get("usageMetadata").is_some() {
+        if candidates.is_empty() && has_usage {
             return Ok(Decoded::default());
         }
-        let candidate = single_choice(candidates).ok_or(Error::Protocol(
+        single_choice(candidates).ok_or(Error::Protocol(
             "Gemini requires exactly one response candidate",
         ))?;
+        let candidate = &mut candidates[0];
+        if !candidate.is_object()
+            || (!candidate["content"].is_null() && !candidate["content"].is_object())
+        {
+            return Err(Error::Protocol("invalid Gemini candidate"));
+        }
         if self.seen_finish {
             return Err(Error::Protocol(
                 "Gemini returned candidate after finishReason",
@@ -450,69 +461,75 @@ impl Decoder {
             return Err(Error::Protocol("Gemini response content has invalid role"));
         }
         let mut text = String::new();
-        if let Some(parts) = candidate["content"].get("parts") {
-            let parts = parts
-                .as_array()
-                .ok_or(Error::Protocol("Gemini candidate parts invalid"))?;
+        if let Some(parts) = candidate
+            .get_mut("content")
+            .and_then(|c| c.get_mut("parts"))
+        {
+            let Value::Array(parts) = parts.take() else {
+                return Err(Error::Protocol("Gemini candidate parts invalid"));
+            };
             if parts.len().saturating_add(self.parts.len()) > MAX_PARTS {
                 return Err(Error::Limit("Gemini content part count exceeded"));
             }
             for part in parts {
-                validate_part(part)?;
-                if let Some(call) = part.get("functionCall") {
-                    if !self.allow_tools {
-                        return Err(Error::Protocol(
-                            "Gemini proposed tools while none were granted",
-                        ));
-                    }
-                    if self.calls.len() >= MAX_TOOL_CALLS_PER_ROUND {
-                        return Err(Error::Limit("too many Gemini tool calls"));
-                    }
-                    let id = if let Some(id) = call.get("id").and_then(Value::as_str) {
-                        if id.starts_with(GENERATED_ID_PREFIX) {
-                            return Err(Error::Protocol("Gemini returned reserved local call ID"));
-                        }
-                        id.to_owned()
-                    } else {
-                        if self
-                            .model
-                            .strip_prefix("models/")
-                            .unwrap_or(&self.model)
-                            .starts_with("gemini-3")
-                        {
+                match part_payload(&part)? {
+                    Payload::Call { id, name, args } => {
+                        if !self.allow_tools {
                             return Err(Error::Protocol(
-                                "Gemini 3 call missing native function ID",
+                                "Gemini proposed tools while none were granted",
                             ));
                         }
-                        format!(
-                            "{GENERATED_ID_PREFIX}{}",
-                            NEXT_LEGACY_ID.fetch_add(1, Ordering::Relaxed)
-                        )
-                    };
-                    let proposal = ToolCall {
-                        id,
-                        name: read_str(call, "name")?.to_owned(),
-                        arguments: call.get("args").cloned().unwrap_or_else(|| json!({})),
-                    };
-                    proposal.validate_envelope()?;
-                    if self.calls.iter().any(|item| item.id == proposal.id) {
-                        return Err(Error::Protocol("Gemini reused a tool-call ID"));
-                    }
-                    self.calls.push(proposal);
-                } else if let Some(part_text) = part.get("text").and_then(Value::as_str) {
-                    if part["thought"] == true {
-                        if let Some(obs) = observation.as_deref_mut() {
-                            obs.saw_reasoning |= !part_text.is_empty();
+                        if self.calls.len() >= MAX_TOOL_CALLS_PER_ROUND {
+                            return Err(Error::Limit("too many Gemini tool calls"));
                         }
-                    } else {
-                        if self.visible_bytes.saturating_add(part_text.len()) > MAX_TEXT {
+                        let id = if let Some(id) = id {
+                            if id.starts_with(GENERATED_ID_PREFIX) {
+                                return Err(Error::Protocol(
+                                    "Gemini returned reserved local call ID",
+                                ));
+                            }
+                            id.to_owned()
+                        } else {
+                            if self
+                                .model
+                                .strip_prefix("models/")
+                                .unwrap_or(&self.model)
+                                .starts_with("gemini-3")
+                            {
+                                return Err(Error::Protocol(
+                                    "Gemini 3 call missing native function ID",
+                                ));
+                            }
+                            format!(
+                                "{GENERATED_ID_PREFIX}{}",
+                                NEXT_LEGACY_ID.fetch_add(1, Ordering::Relaxed)
+                            )
+                        };
+                        let proposal = ToolCall {
+                            id,
+                            name: name.to_owned(),
+                            arguments: args.cloned().unwrap_or_else(|| json!({})),
+                        };
+                        proposal.validate_envelope()?;
+                        if self.calls.iter().any(|item| item.id == proposal.id) {
+                            return Err(Error::Protocol("Gemini reused a tool-call ID"));
+                        }
+                        self.calls.push(proposal);
+                    }
+                    Payload::Thought(thought) => {
+                        if let Some(obs) = observation.as_deref_mut() {
+                            obs.saw_reasoning |= !thought.is_empty();
+                        }
+                    }
+                    Payload::Text(chunk) => {
+                        self.visible_bytes += chunk.len();
+                        if self.visible_bytes > MAX_TEXT {
                             return Err(Error::Limit("Gemini visible response exceeds 512 KiB"));
                         }
-                        self.visible_bytes += part_text.len();
-                        text.push_str(part_text);
+                        text.push_str(chunk);
                     }
                 }
-                self.parts.push(part.clone());
+                self.parts.push(part);
             }
         }
         if !candidate["finishReason"].is_null() {
@@ -586,16 +603,17 @@ impl Decoder {
                     || part["thought"].as_bool().unwrap_or(false)
             })
         {
-            let envelope = json!({
+            let mut envelope = json!({
                 "provider":"gemini", "model":self.model, "endpoint":self.endpoint,
-                "parts":self.parts,
-                "call_ids":self.calls.iter().map(|call| call.id.clone()).collect::<Vec<_>>(),
-            })
-            .to_string();
-            if envelope.len() > MAX_PRIVATE {
-                return Err(Error::Limit("Gemini private continuation exceeds 512 KiB"));
-            }
-            private = Some(envelope);
+                "call_ids":self.calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(),
+            });
+            envelope["parts"] = Value::Array(self.parts);
+            let bytes = aw_agent_core::limits::bounded_json(&envelope, MAX_PRIVATE)
+                .map_err(|_| Error::Limit("Gemini private continuation exceeds 512 KiB"))?;
+            private = Some(
+                String::from_utf8(bytes)
+                    .map_err(|_| Error::Protocol("invalid Gemini continuation encoding"))?,
+            );
         }
         ModelReply::from_parts(
             CompletionMeta {
