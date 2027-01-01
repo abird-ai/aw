@@ -165,8 +165,10 @@ records remain available and authorized.
    same transaction** as ordinal admission, request comparison and budget
    reservation. Do not convert a delegated allocation into a direct one.
    No `commit_claim()` after sending. Revalidate `ModelCall` and external
-   authority again at each handoff. Settle through the original journal.
-5. **Failure.** Dropping a claim never rearms it. After a crash before
+   authority and deadline at each handoff. Settle through the original journal.
+5. **Failure.** A live veto before sealing settles the failed Turn. An
+   uncertain seal or interrupted claim requires reconciliation; dropping a
+   claim never rearms it. After a crash before
    consumption only a fenced owner proving the original claim unused can
    authorize reacquisition. After consumption inspect the exact operation;
    an unknown handoff requires reconciliation. Duplicate resume requests
@@ -224,6 +226,9 @@ pub enum ErasureBlock {
   secret-bearing inventory. Only the authenticated host decides who may
   request deletion, consent, applicable retention and child ownership. A
   generic AW grant to read, archive or stop an Agent does not grant erasure.
+- Check Stop and deadline after inspection, before independent preparation
+  or a cleanup step. Once admitted, finish fencing or recording the bounded
+  step even if the caller disconnects.
 - `begin` requires a live writer fence, compares scope, records one
   irreversible intent and closes local admission atomically. Prevent new
   links or descendants racing the cut. Reject overlapping incompatible

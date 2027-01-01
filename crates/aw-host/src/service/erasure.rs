@@ -342,7 +342,8 @@ impl<'a> Erasures<'a> {
         key: &OperationKey,
         expected: &ErasureTarget,
     ) -> Result<ErasureStatus> {
-        let caller = ctx.into().enter()?.origin;
+        let request = ctx.into().enter()?;
+        let caller = request.origin;
         writer(caller)?;
         let origin = self.scope(caller, Some(key))?;
         if expected.lineage != self.identity.lineage || expected.origin != origin {
@@ -358,6 +359,9 @@ impl<'a> Erasures<'a> {
                 if &self.target(caller, origin, &expected.tree.root)? != expected {
                     return Err(INCONSISTENT);
                 }
+                // Inspection may block. Check Stop at the irreversible cut,
+                // then finish fencing even if the caller loses the reply.
+                request.check()?;
                 self.authority.prepare(self.identity, caller, &intent)?
             }
         };
@@ -376,7 +380,8 @@ impl<'a> Erasures<'a> {
         if max_items.get() > MAX_STEP {
             return Err(Error::Limit("erasure step too large"));
         }
-        let caller = ctx.into().enter()?.origin;
+        let request = ctx.into().enter()?;
+        let caller = request.origin;
         let writer = writer(caller)?;
         let origin = self.scope(caller, Some(key))?;
         let barrier = self.lookup(origin, key)?.ok_or(INCONSISTENT)?;
@@ -387,6 +392,7 @@ impl<'a> Erasures<'a> {
         if !matches!(status, ErasureStatus::Fenced | ErasureStatus::Cleaning) {
             return Ok(status);
         }
+        request.check()?;
         self.store.erase_session_tree(&ErasureClaim {
             store: self.identity,
             caller,

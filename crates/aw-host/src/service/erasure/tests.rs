@@ -23,6 +23,7 @@ fn tree() -> TreeFence {
 struct Independent {
     log: Mutex<Vec<Barrier>>,
     offline: AtomicBool,
+    stop_after_lookup: aw_agent_core::CancellationToken,
     lose_prepare: AtomicBool,
     lose_confirm: AtomicBool,
 }
@@ -52,6 +53,7 @@ impl ErasureAuthority for Independent {
         if self.offline.load(Ordering::SeqCst) {
             return Err(INCONSISTENT);
         }
+        self.stop_after_lookup.cancel();
         Ok(self
             .log
             .lock()
@@ -225,6 +227,16 @@ fn irreversible_before_ack_and_suppressed_on_older_images() -> Result<()> {
     let key = OperationKey::new("erase:01").unwrap();
     let one = NonZeroUsize::MIN;
     let target = host.inspect(&ctx, "root")?;
+    let request = ctx.for_request(
+        &independent.stop_after_lookup,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        &|| Ok(()),
+    );
+    assert!(matches!(
+        host.begin(request, &key, &target),
+        Err(Error::Cancelled)
+    ));
+    assert!(image.disclose_or_continue(&independent));
     assert!(host.begin(&origin, &key, &target).is_err());
     assert!(host
         .begin(&origin.with_agent_state_writer_epoch(4), &key, &target)

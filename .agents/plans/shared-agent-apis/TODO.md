@@ -133,6 +133,10 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 
 ### Local SDK mechanisms
 
+- [x] Review on A1: strict workspace Clippy, formatting, 746 Core/provider/Tools
+  tests (1 contention measurement ignored), scoped erasure and 68 HTTP
+  loopbacks passed. Reduced suites overlap. Live vetoes settle before
+  sealing; failed claims stay fenced. No production lifecycle opt-in.
 - [x] A1, locked offline: workspace 3,652 passed, 26 ignored, no failures;
   both process suites, strict all-target Clippy and formatting passed.
   After tightening approval and terminal checks, Core/provider Clippy,
