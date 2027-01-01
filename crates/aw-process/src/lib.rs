@@ -7,10 +7,7 @@
 //! Agent/Job authority remain at the host edge.
 
 use aw_tools::{
-    execution_stop::{
-        ExecutionEventSink, ExecutionLifecycleEvent, StopEvidence, StopReason, StopRecord,
-        StopTracker,
-    },
+    execution_stop::{ExecutionLifecycleEvent, StopEvidence, StopRecord, StopTracker},
     filesystem::runner::{
         Cleanup, Drain, Occupancy, ProcessExit, ProcessOutputMeta, ProcessTerminal, SinkState,
         StreamCapture,
@@ -39,6 +36,13 @@ use tokio::{
     time::{sleep_until, timeout, Instant},
 };
 
+mod capture;
+pub use aw_tools::execution_stop::{ExecutionEventSink, StopReason};
+pub use capture::{Capture, CaptureError, CaptureLimits, CapturedProcess, CapturingProcess};
+#[cfg(feature = "job-output")]
+mod job_output;
+#[cfg(feature = "job-output")]
+pub use job_output::job_sink;
 mod launch;
 pub use launch::Launch;
 pub mod worker;
@@ -2152,15 +2156,18 @@ mod tests {
                 requirement,
             )
             .await,
-            Err(Error::ContainmentUnavailable)
+            Err(error @ Error::ContainmentUnavailable) if error.proves_no_start()
         ));
+        // Even a likely missing executable is not a typed pre-launch refusal.
+        let control = SpawnControl::new(
+            Instant::now() + Duration::from_secs(3),
+            || false,
+            std::future::pending(),
+        );
+        let launch = Launch::direct(Command::new("/definitely/not/an/aw-process-command"));
         assert!(matches!(
-            Process::spawn(
-                Command::new("/definitely/not/an/aw-process-command"),
-                SpawnOptions::default(),
-            )
-            .await,
-            Err(Error::Io(_))
+            launch.capture(CaptureLimits::per_stream(0)).spawn(control).await,
+            Err(error @ Error::Io(_)) if !error.proves_no_start()
         ));
     }
 
@@ -2446,6 +2453,32 @@ mod tests {
                 "request handler outlived original Process"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_capture_never_returns_a_truncated_success() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .env_clear()
+            .current_dir("/")
+            .args(["-c", r"printf '\377\000x'; printf 'abcd' >&2; exit 7"]);
+        let control = SpawnControl::new(
+            Instant::now() + Duration::from_secs(5),
+            || false,
+            std::future::pending(),
+        );
+        let running = Launch::direct(command)
+            .capture(CaptureLimits::per_stream(3))
+            .spawn(control)
+            .await
+            .unwrap();
+        assert_ne!(running.pid(), 0);
+        let result = running.wait(std::future::pending()).await;
+        assert_eq!(result.stdout.unwrap(), b"\xff\0x");
+        assert_eq!(result.stderr, Err(CaptureError::Overflow));
+        assert_eq!(result.process.terminal.exit, ProcessExit::Code(7));
+        assert_eq!(result.process.terminal.output.stderr.exact_total(), Some(4));
     }
 
     #[cfg(unix)]

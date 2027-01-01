@@ -8,6 +8,7 @@ license = "MIT"
 description = "Agent-neutral async Process lifetime, containment, pipe and settlement runtime for aw"
 
 [features]
+job-output = ["aw-tools/durable"]
 bubblewrap = ["aw-platform/bubblewrap"]
 
 [dependencies]

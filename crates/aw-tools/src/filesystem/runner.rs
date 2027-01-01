@@ -177,6 +177,7 @@ impl ProcessTerminal {
 
     /// The aggregate status has an 8 KiB ceiling for 64 nodes. Keep the
     /// command and per-stream verdicts here; full evidence lives on each node.
+    #[cfg(feature = "durable")]
     pub(super) fn append_graph_detail(self, text: &mut String) {
         write!(text, "exit={}", self.exit).expect("string");
         if let Some(reason) = self.stop_reason() {

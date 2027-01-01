@@ -513,30 +513,6 @@ impl OutputSink for HostSpoolSink {
     }
 }
 
-struct JobSink(OutputWriter);
-
-impl OutputSink for JobSink {
-    fn discard_if_full(&mut self, seen: u64) -> Result<bool, SinkError> {
-        self.0.discard_if_full(seen).map_err(|_| SinkError)
-    }
-
-    fn append(&mut self, bytes: &[u8]) -> Result<usize, SinkError> {
-        self.0.append(bytes).map_err(|_| SinkError)
-    }
-
-    fn observe_after_failure(&mut self, seen: u64) -> Result<(), SinkError> {
-        self.0.observe_after_failure(seen).map_err(|_| SinkError)
-    }
-
-    fn mark_failed(&mut self) {
-        let _ = self.0.mark_failed();
-    }
-
-    fn finish(&mut self) -> Result<(), SinkError> {
-        self.0.finish().map_err(|_| SinkError)
-    }
-}
-
 /// Host-only cursored delivery/ACK projection. The acknowledged range is a
 /// contiguous byte prefix actually returned by this cursor, never a guessed
 /// high-water mark over an unavailable head/tail gap.
@@ -1275,8 +1251,8 @@ impl PipeProcess {
             }
             SpawnOutputTarget::Job { stdout, stderr } => RuntimeOutput {
                 spools: None,
-                stdout: Some(Box::new(JobSink(stdout))),
-                stderr: Some(Box::new(JobSink(stderr))),
+                stdout: Some(Box::new(aw_process::job_sink(stdout, || {}))),
+                stderr: Some(Box::new(aw_process::job_sink(stderr, || {}))),
             },
             SpawnOutputTarget::None => RuntimeOutput {
                 spools: None,
