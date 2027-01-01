@@ -464,12 +464,22 @@ class NativeTerminal(unittest.TestCase):
             self.assertEqual(len(requests), 2)
 
     def test_activity_rechecks_the_original_running_process_without_reading_output(self):
+        self.check_running_job(graph=False)
+
+    def test_activity_shows_the_pending_graph_dependency_without_reading_output(self):
+        self.check_running_job(graph=True)
+
+    def check_running_job(self, *, graph):
         bash = self.system_bash()
         requests = []
-        url = self.serve_ollama(requests, dict(name="bash", arguments=dict(
-            command='read -r line < note.txt && echo "$line" && read -r -t 15 < gate',
-            background=True,
-        )))
+        command = 'read -r line < note.txt && echo "$line" && read -r -t 15 < gate'
+        if graph:
+            call = dict(name="batch", arguments=dict(background=True, ops=[
+                ["bash", dict(command=command)], ["read", {"path": "note.txt"}, "1.ok"],
+            ]))
+        else:
+            call = dict(name="bash", arguments=dict(command=command, background=True))
+        url = self.serve_ollama(requests, call)
         with tempfile.TemporaryDirectory() as project:
             folder = Path(project)
             (folder / "note.txt").write_text("PrivateProcessBytes\n")
@@ -478,7 +488,7 @@ class NativeTerminal(unittest.TestCase):
             fd = os.open(folder / "gate", os.O_RDWR | os.O_NONBLOCK)
             with os.fdopen(fd, "wb", buffering=0) as gate:
                 self.launch("--ui-mode", "workspace", "--tools-mode", "full",
-                            "--tools-allow", "bash", "--tools-bash", bash,
+                            "--tools-allow", "bash,batch,read" if graph else "bash", "--tools-bash", bash,
                             cwd=folder, unconfigured=True, config=(
                                 'default_profile="desk"\n[profiles.desk]\nkind="ollama"\n'
                                 f'base_url="{url.decode()}"\nmodel="fixture"\n'
@@ -493,19 +503,28 @@ class NativeTerminal(unittest.TestCase):
                 suffix = f"/t:1/{job}".encode()
                 start = len(self.output)
                 self.expect(suffix, b"b")
-                self.assertIn(b"Process", self.output[start:])
-                self.assertIn(b"0/1", self.output[start:])
+                self.assertIn(b"Graph" if graph else b"Process", self.output[start:])
+                self.assertIn(b"0/2" if graph else b"0/1", self.output[start:])
+                if graph:
+                    gap = rb"(?: +|\x1b\[\d+;\d+H)"
+                    self.assertRegex(self.output[start:], gap.join(b"depends on 1: ok".split()))
+                    self.assertRegex(self.output[start:], gap.join(b"awaiting results from 1".split()))
                 gate.write(b"finish\n")
                 self.expect(b"launch", b"\r")
-                self.expect(suffix, b"\x1b")
+                self.expect(b"/t:1/j:", b"\x1b")
                 self.expect(b"ok", b"b")
-                # Reopen the checked page to see the full row, not a differential paint.
                 self.expect(b"launch", b"\r")
+                self.expect(b"/t:1/j:", b"\x1b")
+                # The transcript includes the Job ID. Esc need not repaint
+                # every matching digit. Resize to verify the whole reference.
                 start = len(self.output)
-                self.expect(suffix, b"\x1b")
+                termios.tcsetwinsize(self.slave, (30, 105))
+                self.child.send_signal(signal.SIGWINCH)
+                self.expect(suffix)
                 self.assertIn(b"settled", self.output[start:])
                 self.assertNotIn(b"unsettled", self.output[start:])
-                self.assertIn(b"1/1", self.output[start:])
+                self.assertIn(b"2/2" if graph else b"1/1", self.output[start:])
+                self.assertNotIn(b"awaiting", self.output[start:])
                 self.expect(LEAVE, b"\x1bOP/quit\r")
                 self.finished(0)
         self.assertEqual(len(requests), 2)

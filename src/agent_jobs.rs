@@ -1471,6 +1471,42 @@ impl Router {
         target: &aw_control::FiniteRef,
         deadline: tokio::time::Instant,
     ) -> Result<aw_tools_adapter::finite_job_get::InspectedJob> {
+        self.inspect_owned_job(owner, origin, target, deadline, |publication, scope| {
+            publication
+                .host
+                .inspect_finite_job(&publication.authority, target, scope, |job| {
+                    publication.verify(job)
+                })
+        })
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "workspace")]
+    pub fn inspect_workspace_job(
+        &self,
+        owner: &actor_owner::Service,
+        origin: &aw_control::AgentRef,
+        target: &aw_control::FiniteRef,
+        deadline: tokio::time::Instant,
+    ) -> Result<aw_tools_adapter::finite_job_get::WorkspaceJob> {
+        self.inspect_owned_job(owner, origin, target, deadline, |publication, scope| {
+            publication
+                .host
+                .inspect_workspace_job(&publication.authority, target, scope, |job| {
+                    publication.verify(job)
+                })
+        })
+    }
+
+    #[cfg(feature = "workspace")]
+    fn inspect_owned_job<T>(
+        &self,
+        owner: &actor_owner::Service,
+        origin: &aw_control::AgentRef,
+        target: &aw_control::FiniteRef,
+        deadline: tokio::time::Instant,
+        inspect: impl FnOnce(&FinitePublication<'_>, (&str, &str)) -> Result<T>,
+    ) -> Result<T> {
         let (actor, _, _, site, _) = owner.bound_peer_scope();
         if site != "local" || actor != &self.actor || target.is_node() {
             return Err(FINITE_UNAVAILABLE);
@@ -1485,12 +1521,7 @@ impl Router {
             if !publication.owner.same_instance(owner) {
                 return Err(FINITE_UNAVAILABLE);
             }
-            publication.host.inspect_finite_job(
-                &publication.authority,
-                target,
-                (actor.as_str(), site),
-                |job| publication.verify(job),
-            )
+            inspect(&publication, (actor.as_str(), site))
         })
     }
 

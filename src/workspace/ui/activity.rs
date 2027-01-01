@@ -333,9 +333,55 @@ impl<'a> FileRows<'a> {
     }
 }
 
+// Format the compiled rule, never the proposed arguments. Preserve grouping
+// when the operator changes, without nesting long chains of the same operator.
+fn dependency_rule(line: &mut String, expr: &aw_tools::filesystem::batch::Expr) {
+    use aw_tools::filesystem::batch::{Expr, Predicate};
+    use std::fmt::Write as _;
+    match expr {
+        Expr::Root => {}
+        Expr::Atom { step, predicate } => {
+            let label = match predicate {
+                Predicate::Complete => "complete",
+                Predicate::Ok => "ok",
+                Predicate::Unchanged => "unchanged",
+                Predicate::More => "more",
+                Predicate::Incomplete => "incomplete",
+                Predicate::Fail => "fail",
+                Predicate::Mixed => "mixed",
+                Predicate::Unknown => "unknown",
+                Predicate::Skip => "skip",
+                Predicate::Terminal => "terminal",
+            };
+            write!(line, "{step}: {label}").unwrap();
+        }
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            let operator = if matches!(expr, Expr::And(..)) {
+                " and "
+            } else {
+                " or "
+            };
+            for (prefix, child) in [("", left.as_ref()), (operator, right.as_ref())] {
+                let group = matches!(
+                    (expr, child),
+                    (Expr::And(..), Expr::Or(..)) | (Expr::Or(..), Expr::And(..))
+                );
+                line.push_str(prefix);
+                if group {
+                    line.push('(');
+                }
+                dependency_rule(line, child);
+                if group {
+                    line.push(')');
+                }
+            }
+        }
+    }
+}
+
 impl Rows {
     fn job_details(&mut self, job: &turn_jobs::Job, width: u16) {
-        use aw_tools::filesystem::job::NodeState;
+        use aw_tools::filesystem::{batch::Expr, job::NodeState, job_manager::PendingCondition};
         use std::fmt::Write as _;
 
         let root = &job.root;
@@ -376,7 +422,8 @@ impl Rows {
         if let Some(text) = retention {
             self.lines.extend(wrap(text, width));
         }
-        for (index, (node, dependencies)) in details.nodes.iter().enumerate() {
+        for (index, step) in details.nodes.iter().enumerate() {
+            let node = &step.status;
             let mut line = match root.kind {
                 aw_control::FiniteJobKind::Graph => format!("  Node {} · ", index + 1),
                 aw_control::FiniteJobKind::Process => "  ".to_owned(),
@@ -402,11 +449,21 @@ impl Rows {
                     }
                 }
             }
-            // Static activation edges, not evidence of a live wait.
-            if let Some((first, rest)) = dependencies.split_first() {
-                write!(line, " · depends on {first}").unwrap();
-                for n in rest {
-                    write!(line, ", {n}").unwrap();
+            // The owner evaluated the condition at this revision. A met
+            // condition alone says nothing about capacity or permission.
+            if !matches!(step.when, Expr::Root) {
+                line.push_str(" · depends on ");
+                dependency_rule(&mut line, &step.when);
+                match &step.condition {
+                    Some(PendingCondition::AwaitingResults(missing)) => {
+                        line.push_str(" · awaiting results from");
+                        for n in missing {
+                            write!(line, " {n}").unwrap();
+                        }
+                    }
+                    Some(PendingCondition::Met) => line.push_str(" · condition met"),
+                    Some(PendingCondition::Unmet) => line.push_str(" · condition not met"),
+                    None => {}
                 }
             }
             self.lines.extend(wrap(&line, width));
@@ -1636,9 +1693,9 @@ fn turn_jobs_keep_settlement_distinct_and_do_not_follow_replaced_history() {
     use super::render_tests::{model, turn_with_trace};
     use aw_control::{FiniteJobKind, FiniteJobState, FiniteJobView};
     use aw_tools::filesystem::{
-        batch::{NodeTool, Status},
+        batch::{Expr, NodeTool, Predicate, Status},
         job::NodeState,
-        job_manager::{FiniteDetails, NodeStatus, OutputObligation},
+        job_manager::{FiniteNode, FiniteRules, NodeStatus, OutputObligation, PendingCondition},
         runner::{ProcessExit, ProcessTerminal},
         schema::Tool,
         status::Primary,
@@ -1690,22 +1747,75 @@ fn turn_jobs_keep_settlement_distinct_and_do_not_follow_replaced_history() {
         occupancy: Default::default(),
         output: Default::default(),
     };
-    let details = FiniteDetails {
+    let atom = |step, predicate| Expr::Atom { step, predicate };
+    let details = FiniteRules {
         nodes: vec![
-            (
-                node(NodeTool::Native(Tool::Read), Primary::Ok, None),
-                vec![],
-            ),
-            (
-                node(NodeTool::Bash, Primary::Unknown, Some(process)),
-                vec![1],
-            ),
+            FiniteNode {
+                status: node(NodeTool::Native(Tool::Read), Primary::Ok, None),
+                when: Expr::Root,
+                condition: None,
+            },
+            FiniteNode {
+                status: node(NodeTool::Bash, Primary::Unknown, Some(process)),
+                when: atom(1, Predicate::Complete),
+                condition: None,
+            },
         ],
         outstanding: Some(OutputObligation {
             pending_streams: 2,
             unacked_bytes: 37,
         }),
     };
+    let mut live = turn_jobs::Job {
+        root: FiniteJobView {
+            state: FiniteJobState::Running,
+            finished: 1,
+            total: 3,
+            ..job("live", false)
+        },
+        details: Some(FiniteRules {
+            nodes: vec![
+                FiniteNode {
+                    status: details.nodes[0].status,
+                    when: Expr::Root,
+                    condition: None,
+                },
+                FiniteNode {
+                    status: NodeStatus {
+                        state: NodeState::Running { sequence: 7 },
+                        ..details.nodes[0].status
+                    },
+                    when: Expr::Root,
+                    condition: None,
+                },
+                FiniteNode {
+                    status: NodeStatus {
+                        state: NodeState::Pending,
+                        ..details.nodes[0].status
+                    },
+                    when: Expr::Or(
+                        Box::new(atom(1, Predicate::Ok)),
+                        Box::new(Expr::And(
+                            Box::new(atom(2, Predicate::Fail)),
+                            Box::new(atom(2, Predicate::More)),
+                        )),
+                    ),
+                    condition: Some(PendingCondition::AwaitingResults(vec![2])),
+                },
+            ],
+            outstanding: None,
+        }),
+    };
+    let mut observed = Rows::default();
+    observed.job_details(&live, 24);
+    assert!(observed
+        .lines
+        .concat()
+        .contains("depends on 1: ok or (2: fail and 2: more) · awaiting results from 2"));
+    live.details.as_mut().unwrap().nodes[2].condition = None;
+    let mut unknown = Rows::default();
+    unknown.job_details(&live, 24);
+    assert!(!unknown.lines.concat().contains("awaiting results"));
     let next = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
     assert!(ui.jobs_key(next).is_none(), "still pending");
     assert!(check

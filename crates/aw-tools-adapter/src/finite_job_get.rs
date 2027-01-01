@@ -9,7 +9,8 @@ use crate::{
 };
 use aw_agent_core::{AuthoredReadRequest, ToolContext, ToolOutput};
 use aw_tools::filesystem::job_manager::{
-    Error as JobError, FiniteJobKind, JobManager, MAX_COMPACT_JOB_STATUS_BYTES,
+    Error as JobError, FiniteDetails, FiniteJobKind, FiniteObservation, FiniteRules, JobManager,
+    MAX_COMPACT_JOB_STATUS_BYTES,
 };
 use std::sync::Arc;
 
@@ -61,9 +62,15 @@ impl AuthoredReadRequest for JobsGet<'_> {
 }
 
 /// Native-only observation, not part of the portable Job snapshot.
-pub struct InspectedJob {
+pub type InspectedJob = JobInspection<FiniteDetails>;
+
+#[doc(hidden)]
+pub type WorkspaceJob = JobInspection<FiniteRules>;
+
+#[doc(hidden)]
+pub struct JobInspection<D> {
     pub root: aw_control::FiniteJobView,
-    pub details: Option<aw_tools::filesystem::job_manager::FiniteDetails>,
+    pub details: Option<D>,
 }
 
 impl crate::job_runtime::AgentListHost {
@@ -79,7 +86,9 @@ impl crate::job_runtime::AgentListHost {
         aw_control::FiniteJobView,
         Option<tokio::sync::watch::Receiver<u64>>,
     )> {
-        let (job, changes) = self.observe_status(authority, reference, subscribe, None, verify)?;
+        let (job, changes) = self.observe_status(authority, reference, verify, |manager, id| {
+            manager.observe_finite_with_details(id, subscribe, None)
+        })?;
         Ok((job.root, changes))
     }
 
@@ -91,18 +100,36 @@ impl crate::job_runtime::AgentListHost {
         owner: (&str, &str),
         verify: impl FnOnce(&crate::job_host::FiniteJobProvenance) -> Result<()>,
     ) -> Result<InspectedJob> {
-        self.observe_status(authority, reference, false, Some(owner), verify)
-            .map(|(job, _)| job)
+        self.observe_status(authority, reference, verify, |manager, id| {
+            manager.observe_finite_with_details(id, false, Some(owner))
+        })
+        .map(|(job, _)| job)
     }
 
-    fn observe_status(
+    #[doc(hidden)]
+    pub fn inspect_workspace_job(
         &self,
         authority: &aw_agent_core::tool::ToolBindingAuthority,
         reference: &aw_control::FiniteRef,
-        subscribe: bool,
-        owner: Option<(&str, &str)>,
+        owner: (&str, &str),
         verify: impl FnOnce(&crate::job_host::FiniteJobProvenance) -> Result<()>,
-    ) -> Result<(InspectedJob, Option<tokio::sync::watch::Receiver<u64>>)> {
+    ) -> Result<WorkspaceJob> {
+        self.observe_status(authority, reference, verify, |manager, id| {
+            manager.observe_finite_with_rules(id, false, Some(owner))
+        })
+        .map(|(job, _)| job)
+    }
+
+    fn observe_status<D>(
+        &self,
+        authority: &aw_agent_core::tool::ToolBindingAuthority,
+        reference: &aw_control::FiniteRef,
+        verify: impl FnOnce(&crate::job_host::FiniteJobProvenance) -> Result<()>,
+        observe: impl FnOnce(
+            &JobManager,
+            &str,
+        ) -> std::result::Result<(FiniteObservation, Option<D>), JobError>,
+    ) -> Result<(JobInspection<D>, Option<tokio::sync::watch::Receiver<u64>>)> {
         const UNAVAILABLE: Error = Error::Denied("finite Job is unavailable");
         self.require_original_tools(authority)?;
         if reference.is_node() {
@@ -111,10 +138,7 @@ impl crate::job_runtime::AgentListHost {
         let host = self.host()?;
         self.check_publication(reference.as_str())?;
         let (_, id) = reference.as_str().rsplit_once("/j:").ok_or(UNAVAILABLE)?;
-        let (observed, details) = host
-            .manager()
-            .observe_finite_with_details(id, subscribe, owner)
-            .map_err(|_| UNAVAILABLE)?;
+        let (observed, details) = observe(host.manager(), id).map_err(|_| UNAVAILABLE)?;
         let provenance = host.provenance_for_task(id, &observed.task)?;
         if provenance.canonical_job_ref != reference.as_str() {
             return Err(UNAVAILABLE);
@@ -132,7 +156,7 @@ impl crate::job_runtime::AgentListHost {
         };
         verify(&provenance)?;
         self.check()?;
-        Ok((InspectedJob { root: job, details }, observed.changes))
+        Ok((JobInspection { root: job, details }, observed.changes))
     }
 }
 

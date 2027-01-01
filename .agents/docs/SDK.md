@@ -498,6 +498,13 @@ Use the canonical Turn/Job ref across clients. A bare `j:<id>` identifies a Job 
 
 A finite snapshot reports the exact Job ref, its kind, state, settlement and finished/total node counts. A Job can finish with an unknown outcome. An unresolved journal transition can also report `unknown` while work is outstanding, so use `settled` to distinguish the two cases. To wait for visible status to change, pass the same ref, the returned `version` as `after`, and `wait_ms` up to 30,000. An `unchanged` response retains the version. After `stale`, request a fresh snapshot under current authority. The original manager must still serve the Job. A host restart can make the ref unavailable. Status reads preserve output delivery and acknowledgement credits.
 
+The original Rust owner's `FiniteDetails.nodes` remains a list of
+`(NodeStatus, Vec<usize>)` pairs. The coordinates are static dependencies.
+[Native Activity](WORKSPACE.md#native-surfaces) additionally displays
+the compiled rule and pending predicate at the same manager revision.
+This is not scheduler readiness. No change to Control snapshots,
+single-node status or output grants.
+
 Native finite `jobs_get({ref, rev, wait_ms})` compares the Job’s numeric `rev`, shared by the root and its nodes. A different revision returns immediately, even while running. A control reservation can advance `rev` without changing the attached snapshot `version`. Omit `rev` to wait for the selected root or node to settle. At the deadline you get current status. An unknown journal ends either wait without proving settlement. Output alone does not advance `rev`; use `jobs_read` with an absolute offset for bytes or writer EOF. Cancelling an observation does not stop the Process.
 
 Native `jobs_read` keeps its original grant and Job namespace while `AgentJobRouter::read` runs. Replacing the router invalidates its answer, including `Ok(None)` for finite fallback. Retry as a new read under current authority. A refused handoff earns no delivery credit.

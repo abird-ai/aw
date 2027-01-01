@@ -6,7 +6,7 @@ use aw_control::{
     AgentRef, Call, JobListPage, ListChildrenRequest, Outcome, Request, RequestId, ResultValue,
     TurnRef,
 };
-pub use aw_tools_adapter::finite_job_get::InspectedJob as Job;
+pub use aw_tools_adapter::finite_job_get::WorkspaceJob as Job;
 use std::{
     sync::{Arc, OnceLock, Weak},
     time::Duration,
@@ -137,7 +137,7 @@ impl Check {
         for child in page.children {
             jobs.push(
                 router
-                    .inspect_own_finite(owner, &origin, &child, self.deadline)
+                    .inspect_workspace_job(owner, &origin, &child, self.deadline)
                     .ok()?,
             );
         }

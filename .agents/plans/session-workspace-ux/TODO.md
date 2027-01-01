@@ -203,6 +203,10 @@ surfaces before closing this plan.
 - [x] Native Now and History, observed foreground waits, typed node and
   Process facts, available retention and exact returns. Idle Jobs remain
   separate from the Agent's own authorized calls.
+- [x] Show a pending Graph's actual condition in native Jobs. Distinguish
+  the compiled rule (including grouped alternatives), missing results
+  and met/unmet predicates at the owner's revision. No inference of a
+  live Agent wait, grant, launch or skip.
 - [x] Inspect local descendants by generation without switching the writer.
   Find saved editors by the Draft label, not their contents. F1 remote
   inspection and Command Center share the same nested Back path. Now
@@ -333,6 +337,23 @@ surfaces before closing this plan.
   supported behavior and limitations when implementation lands.
 
 ## Tests and verification
+
+- [x] A1 Linux, locked/offline `cargo test --lib --bins` for Agent Core,
+  Providers, Store, Tools and CLI: 1,985 passed, five ignored. After
+  preserving the Rust coordinate pairs alongside native rules, 69 focused
+  CLI, Tools and adapter tests passed. Workspace format, strict all-target
+  Clippy and Full build passed.
+- [x] Final `tests/native_tui_pty.py` selection: 10/10. Five Activity Job
+  cases including a FIFO-held Graph → pending Read → settlement. Verified
+  the original Job ID after repaint, no private output in UI or model.
+  Also checked Files/Git independence, worktrees at 80×24, committed
+  source, mixed edits and monochrome focus. No automatic follow or ACK.
+- [x] Installed A1 Full `b057f1ea`, Chrome/Xvfb
+  [coding fixture](../../docs/BROWSER-WORKSPACE.md#use-aw-for-daily-coding):
+  Now → exact running command → Back. After restart, Files → Changed →
+  Changes → Back focused the same row at 390×780 with touch emulation.
+  Git changes stayed visible; no reconstructed attribution or terminal
+  launch. Not owner acceptance or physical phone testing.
 
 **Foreground and navigation · Linux x86_64**
 

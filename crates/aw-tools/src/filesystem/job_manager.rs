@@ -993,10 +993,73 @@ impl JobObservation {
     }
 }
 
+/// A pending Graph predicate, not scheduler readiness or a launch grant.
+#[doc(hidden)]
+#[cfg(feature = "async")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingCondition {
+    /// Unfinished direct inputs in coordinate order, without duplicates.
+    AwaitingResults(Vec<usize>),
+    Met,
+    Unmet,
+}
+
+/// Only disclosed with the original owner's whole-Job inspection.
+#[doc(hidden)]
+#[cfg(feature = "async")]
+pub struct FiniteNode {
+    pub status: NodeStatus,
+    pub when: super::batch::Expr,
+    pub condition: Option<PendingCondition>,
+}
+
+#[cfg(feature = "async")]
+impl FiniteNode {
+    fn inspect(
+        job: &Job,
+        coordinate: usize,
+        status: NodeStatus,
+        when: &super::batch::Expr,
+    ) -> Result<Self, Error> {
+        let condition = if !matches!(when, super::batch::Expr::Root)
+            && status.state == NodeState::Pending
+            && !status.journal_unknown
+            && job.lifecycle() == Lifecycle::Running
+        {
+            Some(
+                match job.pending_condition(coordinate).map_err(Error::Job)? {
+                    None => {
+                        let mut missing = when.dependencies();
+                        missing.retain(|&n| job.state(n).and_then(NodeState::result).is_none());
+                        PendingCondition::AwaitingResults(missing)
+                    }
+                    Some(true) => PendingCondition::Met,
+                    Some(false) => PendingCondition::Unmet,
+                },
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            status,
+            when: when.clone(),
+            condition,
+        })
+    }
+}
+
 /// One entry per coordinate, in plan order. No arguments, handles or payloads.
 #[cfg(feature = "async")]
 pub struct FiniteDetails {
     pub nodes: Vec<(NodeStatus, Vec<usize>)>,
+    pub outstanding: Option<OutputObligation>,
+}
+
+/// Native Activity keeps the compiled predicates instead of flattening them.
+#[doc(hidden)]
+#[cfg(feature = "async")]
+pub struct FiniteRules {
+    pub nodes: Vec<FiniteNode>,
     pub outstanding: Option<OutputObligation>,
 }
 
@@ -2264,6 +2327,41 @@ impl JobManager {
         subscribe: bool,
         owner: Option<(&str, &str)>,
     ) -> Result<(FiniteObservation, Option<FiniteDetails>), Error> {
+        self.observe_finite_nodes(
+            id,
+            subscribe,
+            owner,
+            |_, _, status, when| Ok((status, when.dependencies())),
+            |nodes, outstanding| FiniteDetails { nodes, outstanding },
+        )
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "async")]
+    pub fn observe_finite_with_rules(
+        &self,
+        id: &str,
+        subscribe: bool,
+        owner: Option<(&str, &str)>,
+    ) -> Result<(FiniteObservation, Option<FiniteRules>), Error> {
+        self.observe_finite_nodes(
+            id,
+            subscribe,
+            owner,
+            FiniteNode::inspect,
+            |nodes, outstanding| FiniteRules { nodes, outstanding },
+        )
+    }
+
+    #[cfg(feature = "async")]
+    fn observe_finite_nodes<N, D>(
+        &self,
+        id: &str,
+        subscribe: bool,
+        owner: Option<(&str, &str)>,
+        node: impl Fn(&Job, usize, NodeStatus, &super::batch::Expr) -> Result<N, Error>,
+        details: impl FnOnce(Vec<N>, Option<OutputObligation>) -> D,
+    ) -> Result<(FiniteObservation, Option<D>), Error> {
         self.with_exposed(id, |managed| {
             let root = FiniteObservation {
                 task: managed.task_binding.clone().ok_or(Error::InvalidPlans)?,
@@ -2277,12 +2375,10 @@ impl JobManager {
             }
             let mut nodes = Vec::with_capacity(root.snapshot.total);
             for (i, step) in managed.job.graph().steps().iter().enumerate() {
-                nodes.push((Self::node_status(managed, i + 1)?, step.when.dependencies()));
+                let status = Self::node_status(managed, i + 1)?;
+                nodes.push(node(&managed.job, i + 1, status, &step.when)?);
             }
-            let details = FiniteDetails {
-                nodes,
-                outstanding: Self::obligation(managed, None, None, false).ok(),
-            };
+            let details = details(nodes, Self::obligation(managed, None, None, false).ok());
             Ok((root, Some(details)))
         })?
     }
@@ -9807,7 +9903,16 @@ mod tests {
 
     #[test]
     fn multi_node_task_keeps_original_binding_without_minting_task_result_projection() {
-        let graph = graph();
+        let graph = Graph::compile(
+            &json!({"ops":[
+                ["write",{"path":"src/a","content":"x"}],
+                ["read",{"path":"src/a"},"1.ok"],
+                ["read",{"path":"docs/a"},"1.fail"],
+                ["read",{"path":"docs/b"},"1.ok | (2.fail & 2.more)"]
+            ]}),
+            |_, _| true,
+        )
+        .unwrap();
         let plans = plans(&graph);
         let task = TaskIdentity {
             actor: "a".into(),
@@ -9836,6 +9941,68 @@ mod tests {
             )
             .unwrap();
         assert_eq!(manager.task_binding("graph-task").unwrap(), task);
+        #[cfg(feature = "async")]
+        {
+            use PendingCondition::*;
+            let id = "graph-task";
+            manager.set_finite_kind(id, FiniteJobKind::Graph).unwrap();
+            let (_, details) = manager
+                .observe_finite_with_details(id, false, Some(("a", "local")))
+                .unwrap();
+            let (status, dependencies) = &details.as_ref().unwrap().nodes[3];
+            assert_eq!(status.state, NodeState::Pending);
+            assert_eq!(dependencies, &[1, 2]);
+            let inspect = |actor| {
+                manager
+                    .observe_finite_with_rules(id, false, Some((actor, "local")))
+                    .unwrap()
+                    .1
+            };
+            assert!(inspect("other").is_none());
+            let before = inspect("a").unwrap();
+            assert_eq!(before.nodes[1].when.dependencies(), [1]);
+            assert_eq!(before.nodes[1].condition, Some(AwaitingResults(vec![1])));
+            assert_eq!(before.nodes[3].condition, Some(AwaitingResults(vec![1, 2])));
+            manager.claim(id, 1, true, 2, |_, _| Ok(())).unwrap();
+            manager
+                .start(
+                    id,
+                    StartRequest {
+                        coordinate: 1,
+                        claimed_sequence: 2,
+                        source_live: true,
+                        launch_authorized: true,
+                        sequence: 3,
+                    },
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+            manager
+                .settle(
+                    id,
+                    1,
+                    NodeState::Running { sequence: 3 },
+                    Status {
+                        primary: Primary::Ok,
+                        more: false,
+                        incomplete: false,
+                    },
+                    4,
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+            let after = inspect("a").unwrap();
+            assert_eq!(after.nodes[1].condition, Some(Met));
+            assert_eq!(after.nodes[2].condition, Some(Unmet));
+            // Graph joins wait for every input, even across a true OR arm.
+            assert_eq!(after.nodes[3].condition, Some(AwaitingResults(vec![2])));
+            manager.cancel(id, 5, |_, _| Ok(())).unwrap();
+            assert!(inspect("a")
+                .unwrap()
+                .nodes
+                .iter()
+                .all(|node| node.condition.is_none()));
+        }
         assert!(matches!(
             manager.task_projection("graph-task", true),
             Err(Error::InvalidOutput)

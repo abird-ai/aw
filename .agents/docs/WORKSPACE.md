@@ -60,7 +60,13 @@
   **↑/↓** scroll the eight-root page. **n** or **Next page** asks
   the same owner for the next page when available. **b** checks the first
   page again; **Enter** opens the turn. An unknown outcome can be settled
-  or outstanding. Node dependencies describe the plan, not live waits.
+  or outstanding. **Depends on** shows the Graph rule, for example
+  `1: ok or (2: fail and 3: terminal)`. The numbers identify nodes.
+  **Complete** means ok or unchanged with neither more nor incomplete;
+  **terminal** accepts any settled result. A join waits for all its inputs,
+  even across **or**. **Awaiting results from** lists only unfinished
+  inputs at the last check. A met or unmet condition is the owner's
+  predicate result, not proof of launch, skip or permission.
   Process records distinguish exit, stop and observed output bytes.
   Owner retention counters may be unavailable; they never imply EOF.
   **Esc** from Jobs restores the filter, selected turn or tool and scroll
