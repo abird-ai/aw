@@ -59,6 +59,57 @@ fn sandbox_pages_keep_exact_rows_and_cursor_or_refuse_the_complete_result() {
 }
 
 #[test]
+fn finite_page_fits_the_final_timestamped_mcp_envelope() {
+    use aw_mcp_protocol::{serialized_result_len, ResultProjection};
+    use aw_tools::{
+        filesystem::job_manager::{JobReadEncoding, OutputPage, OutputSource},
+        receipt_policy::ReceiptProfile,
+        OperationId,
+    };
+    let bytes = "雪\n\"".repeat(128).into_bytes();
+    let page = OutputPage {
+        offset: 0,
+        next_offset: None,
+        observed_bytes: bytes.len() as u64,
+        retained_bytes: bytes.len() as u64,
+        writer_finished: true,
+        truncated: false,
+        source: OutputSource::Materialized,
+        bytes,
+    };
+    let ceiling = SerializedResultBytes::new(256).unwrap();
+    let projection = ResultProjection::new(
+        ReceiptProfile {
+            unix_ts: true,
+            ..Default::default()
+        },
+        OperationId::JobsRead,
+        Some(77),
+        ceiling,
+    );
+    let (result, represented) = page
+        .fit(JobReadEncoding::Text, |chunk| {
+            projection.try_exact(CallToolResult::success(vec![
+                ContentBlock::text(chunk.data.to_owned()),
+                ContentBlock::text(format!("next={}", chunk.next_offset)),
+            ]))
+        })
+        .unwrap()
+        .unwrap();
+    assert!(represented > 0 && represented < page.bytes.len());
+    assert_eq!(
+        result.content[0].as_text().unwrap().text.as_bytes(),
+        &page.bytes[..represented]
+    );
+    assert_eq!(
+        result.content[1].as_text().unwrap().text,
+        format!("next={represented}")
+    );
+    assert!(serialized_result_len(&result).unwrap() <= ceiling.get());
+    assert!(aw_mcp_protocol::has_visible_receipt_timestamp(&result, 77));
+}
+
+#[test]
 fn largest_escaped_stream_page_preserves_the_complete_raw_range() {
     use aw_control::{job_contracts::payload::MAX_STREAM_BYTES, FiniteRef, Stream, StreamPage};
     let page = StreamPage {

@@ -550,32 +550,73 @@ fn rollback_receipt_marker(result: &mut CallToolResult, placement: ReceiptMarker
     }
 }
 
-/// Decorate an indivisible result. Unlike text fitting this never shortens
-/// represented output, so a successful projection can safely earn read credit.
+/// A fixed receipt policy and serialized envelope for all probes of one result.
+#[derive(Clone, Copy, Debug)]
+pub struct ResultProjection {
+    profile: ReceiptProfile,
+    operation: OperationId,
+    timestamp: Option<u64>,
+    ceiling: SerializedResultBytes,
+}
+
+impl ResultProjection {
+    pub fn new(
+        profile: ReceiptProfile,
+        operation: OperationId,
+        timestamp: Option<u64>,
+        ceiling: SerializedResultBytes,
+    ) -> Self {
+        Self {
+            profile,
+            operation,
+            timestamp,
+            ceiling,
+        }
+    }
+
+    /// None only for a valid candidate exceeding the final envelope.
+    pub fn try_exact(&self, mut result: CallToolResult) -> Result<Option<CallToolResult>> {
+        validate_complete_result(&result)?;
+        if self.profile.timestamps(self.operation) {
+            let ts = stored_receipt_timestamp(&result)
+                .or(self.timestamp)
+                .ok_or(Error::Config("timestamped receipt requires host timestamp"))?;
+            set_stored_receipt_timestamp(&mut result, ts)?;
+            if !has_visible_receipt_timestamp(&result, ts) {
+                append_receipt_marker(&mut result, &format!("ts={ts}"))?;
+            }
+            validate_complete_result(&result)?;
+        }
+        Ok((serialized_result_len(&result)? <= self.ceiling.get()).then_some(result))
+    }
+
+    pub fn exact(&self, result: CallToolResult) -> Result<CallToolResult> {
+        self.try_exact(result)?.ok_or(Error::Limit(
+            "complete receipt exceeds serialized result ceiling",
+        ))
+    }
+
+    /// Only for results that explicitly permit text truncation.
+    pub fn fit(&self, result: CallToolResult) -> Result<CallToolResult> {
+        decorate_and_fit_complete_result(
+            self.profile,
+            self.operation,
+            result,
+            self.timestamp,
+            self.ceiling,
+        )
+    }
+}
+
+/// Decorate an indivisible result without shortening represented output.
 pub fn decorate_exact_result(
     profile: ReceiptProfile,
     operation: OperationId,
-    mut result: CallToolResult,
+    result: CallToolResult,
     host_timestamp: Option<u64>,
     ceiling: SerializedResultBytes,
 ) -> Result<CallToolResult> {
-    validate_complete_result(&result)?;
-    if profile.timestamps(operation) {
-        let ts = stored_receipt_timestamp(&result)
-            .or(host_timestamp)
-            .ok_or(Error::Config("timestamped receipt requires host timestamp"))?;
-        set_stored_receipt_timestamp(&mut result, ts)?;
-        if !has_visible_receipt_timestamp(&result, ts) {
-            append_receipt_marker(&mut result, &format!("ts={ts}"))?;
-        }
-    }
-    validate_complete_result(&result)?;
-    if serialized_result_len(&result)? > ceiling.get() {
-        return Err(Error::Limit(
-            "complete receipt exceeds serialized result ceiling",
-        ));
-    }
-    Ok(result)
+    ResultProjection::new(profile, operation, host_timestamp, ceiling).exact(result)
 }
 
 /// Apply shared receipt policy and fit one complete result.
@@ -775,6 +816,14 @@ mod tests {
             ..Default::default()
         };
         let long = CallToolResult::success(vec![ContentBlock::text("x".repeat(4096))]);
+        let ceiling = SerializedResultBytes::new(512).unwrap();
+        let plan = ResultProjection::new(profile, OperationId::JobsGet, Some(77), ceiling);
+        assert!(plan.try_exact(long.clone()).unwrap().is_none());
+        assert!(matches!(
+            ResultProjection::new(profile, OperationId::JobsGet, None, ceiling)
+                .try_exact(long.clone()),
+            Err(Error::Config(_))
+        ));
         let tight = decorate_and_fit_complete_result(
             profile,
             OperationId::JobsGet,
