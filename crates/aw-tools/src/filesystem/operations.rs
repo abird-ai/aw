@@ -60,6 +60,81 @@ fn admitted<E>(path: &str) -> Result<(), Error<E>> {
     lifecycle::exact_path(path).map_err(Error::InvalidPath)
 }
 
+pub(super) fn preflight_content<B: SecuredFilesystem>(
+    backend: &B,
+    path: &str,
+    access: MutationAccess,
+) -> Result<(), B::Error> {
+    backend.preflight_mutation(&[MutationPath {
+        path,
+        access,
+        extent: MutationExtent::Exact,
+    }])
+}
+
+pub(super) fn preflight_copy<B: SecuredFilesystem>(
+    backend: &B,
+    source: &str,
+    destination: &str,
+    recursive: bool,
+) -> Result<(), B::Error> {
+    let extent = if recursive {
+        MutationExtent::Subtree
+    } else {
+        MutationExtent::Exact
+    };
+    backend.preflight_mutation(&[
+        MutationPath {
+            path: source,
+            access: MutationAccess::Read,
+            extent,
+        },
+        MutationPath {
+            path: destination,
+            access: MutationAccess::Write,
+            extent,
+        },
+    ])
+}
+pub(super) fn preflight_move<B: SecuredFilesystem>(
+    backend: &B,
+    source: &str,
+    destination: &str,
+) -> Result<(), B::Error> {
+    let subtree = |path| MutationPath {
+        path,
+        access: MutationAccess::Write,
+        extent: MutationExtent::Subtree,
+    };
+    let pair = [subtree(source), subtree(destination)];
+    backend.preflight_mutation(if source == destination {
+        &pair[..1]
+    } else {
+        &pair
+    })
+}
+
+pub(super) fn preflight_remove<B: SecuredFilesystem>(
+    backend: &B,
+    paths: &[String],
+    recursive: bool,
+) -> Result<(), B::Error> {
+    let extent = if recursive {
+        MutationExtent::Subtree
+    } else {
+        MutationExtent::Exact
+    };
+    let preflight = paths
+        .iter()
+        .map(|path| MutationPath {
+            path,
+            access: MutationAccess::Write,
+            extent,
+        })
+        .collect::<Vec<_>>();
+    backend.preflight_mutation(&preflight)
+}
+
 /// Canonical full-byte publication. No equality probe: Write authority
 /// alone never reveals whether old bytes matched. The pinned backend keeps
 /// existing target access protection during staged publication.
@@ -88,17 +163,12 @@ fn publish_bytes<B: SecuredFilesystem>(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    backend
-        .preflight_mutation(&[MutationPath {
-            path,
-            access: if reviewed.is_some() {
-                MutationAccess::ReadWrite
-            } else {
-                MutationAccess::Write
-            },
-            extent: MutationExtent::Exact,
-        }])
-        .map_err(Error::Backend)?;
+    let access = if reviewed.is_some() {
+        MutationAccess::ReadWrite
+    } else {
+        MutationAccess::Write
+    };
+    preflight_content(backend, path, access).map_err(Error::Backend)?;
     let _guard = backend
         .lock(&[path.to_owned()], cancel)
         .map_err(Error::Backend)?;
@@ -169,13 +239,7 @@ pub(super) fn edit_text_observed<B: SecuredFilesystem>(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    backend
-        .preflight_mutation(&[MutationPath {
-            path,
-            access: MutationAccess::ReadWrite,
-            extent: MutationExtent::Exact,
-        }])
-        .map_err(Error::Backend)?;
+    preflight_content(backend, path, MutationAccess::ReadWrite).map_err(Error::Backend)?;
     let _guard = backend
         .lock(&[path.to_owned()], cancel)
         .map_err(Error::Backend)?;
@@ -225,13 +289,7 @@ pub fn edit_binary<B: SecuredFilesystem>(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    backend
-        .preflight_mutation(&[MutationPath {
-            path,
-            access: MutationAccess::ReadWrite,
-            extent: MutationExtent::Exact,
-        }])
-        .map_err(Error::Backend)?;
+    preflight_content(backend, path, MutationAccess::ReadWrite).map_err(Error::Backend)?;
     let _guard = backend
         .lock(&[path.to_owned()], cancel)
         .map_err(Error::Backend)?;
@@ -302,42 +360,14 @@ pub fn edit_binary<B: SecuredFilesystem>(
     Ok(Primary::Ok)
 }
 
-/// Execute the canonical strict Codex Update/Add patch as one fully planned
-/// mutation. Compatibility-only directory prefixes/best-effort behavior belong
-/// in host adapters; this path is the portable semantics shared by AW/dotlink.
-pub fn patch_text<B: SecuredFilesystem + ExplicitPathBackend>(
+type PatchSection = (usize, crate::patch::PatchOp, String, usize, MutationAccess);
+
+pub(super) fn preflight_patch<B: SecuredFilesystem + ExplicitPathBackend>(
     backend: &B,
-    patch: &str,
-    max_read: usize,
-    max_write: usize,
-    cancel: &dyn Fn() -> bool,
-) -> Result<Primary, Error<B::Error>> {
-    use crate::{
-        mutation::PlanBudget,
-        patch::{apply_patch_hunks, parse_patch, PatchOp},
-    };
+    ops: Vec<crate::patch::PatchOp>,
+) -> Result<Vec<PatchSection>, Error<B::Error>> {
+    use crate::patch::PatchOp;
     use std::collections::BTreeSet;
-
-    #[derive(Debug)]
-    struct Plan {
-        section: usize,
-        path: String,
-        expected: Option<Vec<u8>>,
-        replacement: Vec<u8>,
-    }
-
-    let ops = parse_patch(patch).map_err(|error| Error::Patch(error.to_string()))?;
-    if cancel() {
-        return Err(Error::Cancelled);
-    }
-    let total_hunks = ops
-        .iter()
-        .map(|op| match op {
-            PatchOp::Update { hunks, .. } => hunks.len(),
-            PatchOp::Add { .. } => 0,
-        })
-        .sum::<usize>();
-
     // Resolve every final content symlink and prove complete authority before
     // any mutation lock or private staging object exists.
     let mut next_hunk = 0usize;
@@ -381,6 +411,44 @@ pub fn patch_text<B: SecuredFilesystem + ExplicitPathBackend>(
     backend
         .preflight_mutation(&preflight)
         .map_err(Error::Backend)?;
+    Ok(prepared)
+}
+
+/// Execute the canonical strict Codex Update/Add patch as one fully planned
+/// mutation. Compatibility-only directory prefixes/best-effort behavior belong
+/// in host adapters; this path is the portable semantics shared by AW/dotlink.
+pub fn patch_text<B: SecuredFilesystem + ExplicitPathBackend>(
+    backend: &B,
+    patch: &str,
+    max_read: usize,
+    max_write: usize,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Primary, Error<B::Error>> {
+    use crate::{
+        mutation::PlanBudget,
+        patch::{apply_patch_hunks, parse_patch, PatchOp},
+    };
+    #[derive(Debug)]
+    struct Plan {
+        section: usize,
+        path: String,
+        expected: Option<Vec<u8>>,
+        replacement: Vec<u8>,
+    }
+
+    let ops = parse_patch(patch).map_err(|error| Error::Patch(error.to_string()))?;
+    if cancel() {
+        return Err(Error::Cancelled);
+    }
+    let total_hunks = ops
+        .iter()
+        .map(|op| match op {
+            PatchOp::Update { hunks, .. } => hunks.len(),
+            PatchOp::Add { .. } => 0,
+        })
+        .sum::<usize>();
+
+    let prepared = preflight_patch(backend, ops)?;
     let paths = prepared
         .iter()
         .map(|(_, _, path, _, _)| path.clone())
@@ -561,25 +629,7 @@ pub fn copy_path<B: SecuredFilesystem>(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let extent = if recursive {
-        MutationExtent::Subtree
-    } else {
-        MutationExtent::Exact
-    };
-    backend
-        .preflight_mutation(&[
-            MutationPath {
-                path: source,
-                access: MutationAccess::Read,
-                extent,
-            },
-            MutationPath {
-                path: destination,
-                access: MutationAccess::Write,
-                extent,
-            },
-        ])
-        .map_err(Error::Backend)?;
+    preflight_copy(backend, source, destination, recursive).map_err(Error::Backend)?;
     let _guard = backend
         .lock(&[source.to_owned(), destination.to_owned()], cancel)
         .map_err(Error::Backend)?;
@@ -627,21 +677,7 @@ pub fn move_path<B: SecuredFilesystem>(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let mut preflight = vec![MutationPath {
-        path: source,
-        access: MutationAccess::Write,
-        extent: MutationExtent::Subtree,
-    }];
-    if source != destination {
-        preflight.push(MutationPath {
-            path: destination,
-            access: MutationAccess::Write,
-            extent: MutationExtent::Subtree,
-        });
-    }
-    backend
-        .preflight_mutation(&preflight)
-        .map_err(Error::Backend)?;
+    preflight_move(backend, source, destination).map_err(Error::Backend)?;
     let mut paths = vec![source.to_owned()];
     if source != destination {
         paths.push(destination.to_owned());
@@ -681,22 +717,7 @@ pub fn remove_paths<B: SecuredFilesystem>(
     if cancel() {
         return Err(Error::Cancelled);
     }
-    let extent = if recursive {
-        MutationExtent::Subtree
-    } else {
-        MutationExtent::Exact
-    };
-    let preflight = paths
-        .iter()
-        .map(|path| MutationPath {
-            path,
-            access: MutationAccess::Write,
-            extent,
-        })
-        .collect::<Vec<_>>();
-    backend
-        .preflight_mutation(&preflight)
-        .map_err(Error::Backend)?;
+    preflight_remove(backend, paths, recursive).map_err(Error::Backend)?;
     let _guard = backend.lock(paths, cancel).map_err(Error::Backend)?;
     if cancel() {
         return Err(Error::Cancelled);
@@ -803,7 +824,7 @@ mod tests {
     }
     impl super::super::backend::ExplicitPathBackend for Memory {
         fn resolve_content_path(&self, path: &str, _: bool) -> Result<String, Fault> {
-            Ok(path.to_owned())
+            Ok(if path == "link.txt" { "f.txt" } else { path }.to_owned())
         }
         fn resolve_directory_path(&self, path: &str) -> Result<String, Fault> {
             Ok(path.to_owned())
@@ -1001,6 +1022,37 @@ mod tests {
         ));
         let state = shared.lock().unwrap();
         assert_eq!(state.preflight_calls, 1);
+        drop(state);
+        use super::super::{
+            request::{self, MutationScope, PreflightError},
+            schema::Tool,
+        };
+        let request = request::parse(
+            Tool::Write,
+            &serde_json::json!({"path":"f.txt","content":"new"}),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            request.check_mutation(&fs, MutationScope::AsRequested),
+            Err(PreflightError::Backend(Fault::Denied))
+        ));
+        let state = shared.lock().unwrap();
+        assert_eq!(state.preflight_calls, 2);
+        drop(state);
+        let patch = request::parse(
+            Tool::Patch,
+            &serde_json::json!({"patch":"*** Begin Patch\n*** Update File: link.txt\n@@\n-old\n+new\n*** Add File: f.txt\n+new\n*** End Patch\n"}),
+            Default::default(),
+        ).unwrap();
+        assert!(matches!(
+            patch.check_mutation(&fs, MutationScope::AsRequested),
+            Err(PreflightError::Invalid(request::Error::Detail(message))) if message.contains("more than one section")
+        ));
+        let state = shared.lock().unwrap();
+        assert_eq!(state.preflight_calls, 2);
+        assert_eq!(state.read_calls, 0);
+        assert_eq!(state.stage_calls, 0);
         assert_eq!(state.lock_calls, 0);
         assert_eq!(state.commits, 0);
     }

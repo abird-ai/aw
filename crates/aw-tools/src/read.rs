@@ -174,6 +174,30 @@ pub struct TextWindow<'a> {
     pub has_more: bool,
 }
 
+/// Source bytes and logical payload of one admitted line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineSpan<'a> {
+    /// Byte start relative to TextWindow::raw.
+    pub offset: usize,
+    pub raw: &'a str,
+    pub text: &'a str,
+}
+
+impl<'a> TextWindow<'a> {
+    /// Borrow the source, not the window handle. Match str::lines for CRLF and lone CR.
+    pub fn line_spans(&self) -> impl Iterator<Item = LineSpan<'a>> + 'a {
+        let mut offset = 0;
+        self.raw.split_inclusive('\n').map(move |raw| {
+            let text = raw
+                .strip_suffix('\n')
+                .map_or(raw, |line| line.strip_suffix('\r').unwrap_or(line));
+            let span = LineSpan { offset, raw, text };
+            offset += raw.len();
+            span
+        })
+    }
+}
+
 /// Selection only. The caller owns file admission, classification and scan costs.
 pub fn select<'a>(
     text: &'a str,
@@ -312,6 +336,24 @@ mod tests {
             (selected.raw, selected.lines, selected.has_more),
             ("alpha\r\n", 1, true)
         );
+        let mut spans = select(text, 2, 2, 32, &stop).unwrap().line_spans();
+        assert_eq!(
+            spans.next(),
+            Some(LineSpan {
+                offset: 0,
+                raw: "alpha\r\n",
+                text: "alpha"
+            })
+        );
+        assert_eq!(
+            spans.next(),
+            Some(LineSpan {
+                offset: 7,
+                raw: "\x0cbeta\r",
+                text: "\x0cbeta\r"
+            })
+        );
+        assert_eq!(spans.next(), None);
         assert!(select(text, 2, 1, 6, &stop).is_err());
         assert!(select(text, 4, 1, 9, &stop).is_err());
         let query = crate::search::LineMatcher::literal("beta").unwrap();

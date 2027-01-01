@@ -4,11 +4,9 @@
 //! presentation budgets, transport projection and filesystem effects remain
 //! host-owned.
 
+use super::backend::{ExplicitPathBackend, MutationAccess, SecuredFilesystem};
 #[cfg(feature = "batch")]
-use super::{
-    backend::ExplicitPathBackend,
-    footprint::{Access as FootprintAccess, Extent, Footprint, Scope},
-};
+use super::footprint::{Access as FootprintAccess, Extent, Footprint, Scope};
 use super::{lifecycle, path, Filter, Kind, MetaKey, Selection, Sort, TimeRange, MAX_WALK_DEPTH};
 use crate::{
     binary::{RequestedSplice, MAX_EDIT_RANGES},
@@ -347,6 +345,10 @@ pub struct Copy {
     pub from: String,
     pub to: String,
 }
+impl Copy {
+    // The canonical cp grammar admits directories, even if today's source is a file.
+    pub(super) const RECURSIVE: bool = true;
+}
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Move {
@@ -517,6 +519,36 @@ pub enum RequestKind {
     Bedit(Bedit),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationScope {
+    AsRequested,
+    /// Require subtrees even for a file-only copy. Canonical cp already does so.
+    IncludeCopySubtrees,
+}
+
+#[derive(Debug)]
+pub enum PreflightError<E> {
+    Invalid(Error),
+    Backend(E),
+}
+
+impl<E: fmt::Display> fmt::Display for PreflightError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(error) => error.fmt(f),
+            Self::Backend(error) => error.fmt(f),
+        }
+    }
+}
+impl<E: std::error::Error + 'static> std::error::Error for PreflightError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Invalid(error) => error,
+            Self::Backend(error) => error,
+        })
+    }
+}
+
 /// Executable canonical request. The inner typed representation is inspectable
 /// for footprint/budget planning, but only this module can mint the validated
 /// wrapper. Consumers cannot bypass parser/schema limits by constructing a
@@ -526,6 +558,58 @@ pub struct Request {
     kind: RequestKind,
 }
 impl Request {
+    /// Resolve against a prepared capability and check the full mutation set.
+    /// No lock, preimage read or transferable permission. Execution checks again.
+    pub fn check_mutation<B: SecuredFilesystem + ExplicitPathBackend>(
+        &self,
+        backend: &B,
+        scope: MutationScope,
+    ) -> Result<(), PreflightError<B::Error>> {
+        use super::operations;
+        use PreflightError::{Backend, Invalid};
+        let content = |path: &str, access| {
+            lifecycle::exact_path(path)
+                .map_err(|_| Invalid(Error::Invalid("invalid mutation path")))?;
+            let resolved = backend
+                .resolve_content_path(path, access == MutationAccess::Write)
+                .map_err(Backend)?;
+            lifecycle::exact_path(&resolved)
+                .map_err(|_| Invalid(Error::Invalid("invalid resolved mutation path")))?;
+            operations::preflight_content(backend, &resolved, access).map_err(Backend)
+        };
+        match self.kind() {
+            RequestKind::Write(a) => content(&a.path, MutationAccess::Write),
+            RequestKind::Bwrite(a) => content(&a.path, MutationAccess::Write),
+            RequestKind::Edit(a) => content(&a.path, MutationAccess::ReadWrite),
+            RequestKind::Bedit(a) => content(&a.path, MutationAccess::ReadWrite),
+            RequestKind::Patch(a) => {
+                let ops =
+                    parse_patch(&a.patch).map_err(|e| Invalid(Error::Detail(e.to_string())))?;
+                operations::preflight_patch(backend, ops)
+                    .map(|_| ())
+                    .map_err(|e| match e {
+                        operations::Error::Backend(e) => Backend(e),
+                        operations::Error::Patch(detail) => Invalid(Error::Detail(detail)),
+                        _ => Invalid(Error::Invalid("invalid resolved patch path")),
+                    })
+            }
+            RequestKind::Copy(a) => {
+                let recursive = match scope {
+                    MutationScope::AsRequested => Copy::RECURSIVE,
+                    MutationScope::IncludeCopySubtrees => true,
+                };
+                operations::preflight_copy(backend, &a.from, &a.to, recursive).map_err(Backend)
+            }
+            RequestKind::Move(a) => {
+                operations::preflight_move(backend, &a.from, &a.to).map_err(Backend)
+            }
+            RequestKind::Remove(a) => {
+                operations::preflight_remove(backend, &a.paths, a.recursive).map_err(Backend)
+            }
+            _ => Err(Invalid(Error::Invalid("expected a mutation request"))),
+        }
+    }
+
     pub fn kind(&self) -> &RequestKind {
         &self.kind
     }

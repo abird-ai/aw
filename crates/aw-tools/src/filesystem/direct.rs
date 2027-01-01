@@ -998,7 +998,11 @@ where
             cancelled,
         )),
         RequestKind::Copy(args) => operation_result(operations::copy_path(
-            backend, &args.from, &args.to, true, cancelled,
+            backend,
+            &args.from,
+            &args.to,
+            super::request::Copy::RECURSIVE,
+            cancelled,
         )),
         RequestKind::Move(args) => operation_result(operations::move_path(
             backend, &args.from, &args.to, cancelled,
