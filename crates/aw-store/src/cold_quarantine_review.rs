@@ -201,8 +201,7 @@ impl RunTools {
         if record.execution_site.is_empty() {
             return Err(Error::Denied("cold Tool journal lacks original site"));
         }
-        // An unclosed child at EOF remains an inspection obligation. Another
-        // Tool event cannot overtake its receipt in the same Run.
+        // An unclosed child at EOF is still an inspection obligation.
         if self
             .child
             .take()
@@ -295,6 +294,11 @@ pub(crate) fn original_tools(c: &Connection) -> Result<OriginalTools> {
             OR json_extract(payload,'$.type') IN ('tool_started','tool_finished')
          ORDER BY run_id,seq LIMIT ?1",
     ))?;
+    // seq is global. Only for an authored start, check the immediate
+    // successor via events_by_run, including entries outside the Tool scan.
+    let mut successor = db(
+        c.prepare("SELECT kind FROM run_events WHERE run_id=?1 AND seq>?2 ORDER BY seq LIMIT 1")
+    )?;
     let mut rows = db(query.query([MAX_REVIEW_EVENTS + 1]))?;
     let mut tools = OriginalTools::default();
     let mut current = String::new();
@@ -317,7 +321,16 @@ pub(crate) fn original_tools(c: &Connection) -> Result<OriginalTools> {
             tools.finish_run(&current, std::mem::take(&mut run).calls);
             id.clone_into(&mut current);
         }
-        run.observe(crate::journal::sequenced_journal_row(row)?.1)?;
+        let (seq, entry) = crate::journal::sequenced_journal_row(row)?;
+        run.observe(entry)?;
+        if run.child.is_some() {
+            let mut next = db(successor.query((id, seq)))?;
+            if let Some(row) = db(next.next())? {
+                if !matches!(db(row.get_ref(0))?.as_str(), Ok("tool_finished")) {
+                    return Err(Error::Denied("cold authored Read receipt out of order"));
+                }
+            }
+        }
     }
     tools.finish_run(&current, run.calls);
     Ok(tools)
@@ -994,6 +1007,21 @@ mod recent_correctness_review_tests {
         c.execute("UPDATE run_events SET seq=4 WHERE kind='tool_finished'", [])
             .unwrap();
         assert!(original_tools(&c).is_err(), "overtaken child");
+        c.execute(
+            "UPDATE run_events SET kind='assistant',payload='{\"type\":\"assistant\"}' WHERE seq=3",
+            [],
+        )
+        .unwrap();
+        assert!(
+            original_tools(&c).is_err(),
+            "non-Tool event overtook the child"
+        );
+        c.execute("UPDATE run_events SET run_id='unrelated' WHERE seq=3", [])
+            .unwrap();
+        assert!(
+            original_tools(&c).is_ok(),
+            "global sequence can interleave Runs"
+        );
         c.execute("DELETE FROM run_events WHERE seq=3", []).unwrap();
         c.execute("UPDATE run_events SET kind='assistant' WHERE seq=2", [])
             .unwrap();

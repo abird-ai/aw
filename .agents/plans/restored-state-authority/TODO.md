@@ -35,8 +35,9 @@ Accepted/provenance checkpoint: `47ee8a03abecbb3aee84a49c0a590096d76ed1a7`.
 - [x] Use one bounded, ordered pass over original Tool events for counts
   and exact evidence in the pinned snapshot. Check the entire intent
   including authored origin and the single open parent in the same Run
-  and site. Check journal kind against payload. Drop arguments at the
-  Run boundary and keep only unresolved identities. Never infer a start
+  and site. Check kind against payload. The next event in that Run must
+  be the child's receipt; an open child at EOF remains unresolved. Other
+  Runs can interleave. Drop arguments at the Run boundary. Never infer a start
   from a receipt. The private review binds the original child rows and
   parent proposal, revision and Tool facts without changing ordinary
   Tool review identities.
