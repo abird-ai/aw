@@ -900,7 +900,7 @@ mod direct_scope_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn direct_scope_observes_remaining_group_members_not_the_leader() {
-        let mut leader_only = grouped_shell("sleep 30");
+        let mut leader_only = grouped_shell("exec sleep 30");
         let mut scope = DirectScope::attach(leader_only.id()).expect("direct scope");
         assert!(!scope.observe().expect("leader is excluded"));
         assert!(scope.terminate().expect("cleanup leader"));
