@@ -3,7 +3,10 @@ use crate::{tool::MAX_TOOL_CALLS_PER_ROUND, CompletionMeta, Error, Result, ToolC
 
 /// A nonempty proposal with bounded envelopes and distinct IDs, not a grant.
 #[derive(Clone, Debug)]
-pub struct CallBatch(Vec<ToolCall>);
+pub struct CallBatch {
+    calls: Vec<ToolCall>,
+    largest_argument_bytes: usize,
+}
 
 impl TryFrom<Vec<ToolCall>> for CallBatch {
     type Error = Error;
@@ -14,23 +17,31 @@ impl TryFrom<Vec<ToolCall>> for CallBatch {
         if calls.len() > MAX_TOOL_CALLS_PER_ROUND {
             return Err(Error::Limit("too many tool calls"));
         }
+        let mut largest_argument_bytes = 0;
         for (index, call) in calls.iter().enumerate() {
-            call.validate_envelope()?;
+            largest_argument_bytes = largest_argument_bytes.max(call.validated_argument_bytes()?);
             // Bounded group, usually one call. Do not allocate a set per invocation.
             if calls[..index].iter().any(|prior| prior.id == call.id) {
                 return Err(Error::Protocol("duplicate tool-call ID; no replay"));
             }
         }
-        Ok(Self(calls))
+        Ok(Self {
+            calls,
+            largest_argument_bytes,
+        })
     }
 }
 
 impl CallBatch {
     pub fn as_slice(&self) -> &[ToolCall] {
-        &self.0
+        &self.calls
     }
     pub fn into_vec(self) -> Vec<ToolCall> {
-        self.0
+        self.calls
+    }
+    /// Largest compact argument object. Measured once at envelope admission.
+    pub fn largest_argument_bytes(&self) -> usize {
+        self.largest_argument_bytes
     }
 }
 

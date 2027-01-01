@@ -17,6 +17,7 @@ pub enum InputDescriptor {
 pub struct ModelIntent<'a> {
     model: &'a str,
     source: &'a TurnOptions,
+    #[cfg(feature = "prompt-image")]
     controls: Option<TurnOptions>,
 }
 
@@ -25,6 +26,7 @@ impl<'a> ModelIntent<'a> {
         Self {
             model,
             source: options,
+            #[cfg(feature = "prompt-image")]
             controls: options.has_input_parts().then(|| TurnOptions {
                 generation: options.generation.clone(),
                 #[cfg(feature = "structured-output")]
@@ -82,7 +84,11 @@ impl<'a> ModelIntent<'a> {
 
     /// Only settings cross this boundary. No original prompt part is reachable.
     pub fn options(&self) -> &TurnOptions {
-        self.controls.as_ref().unwrap_or(self.source)
+        #[cfg(feature = "prompt-image")]
+        if let Some(controls) = &self.controls {
+            return controls;
+        }
+        self.source
     }
 
     /// A provider implementing just ordinary text can opt into declarations.

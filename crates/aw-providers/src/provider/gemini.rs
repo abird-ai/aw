@@ -775,6 +775,19 @@ mod tests {
         let visible = read_turn(&mut decoder, &chunks).unwrap();
         assert_eq!(visible, "Checking ");
         let reply = decoder.finish().unwrap();
+        let spec = crate::codec::ResponseSpec::new("gemini-3.8-flash", Default::default())
+            .unwrap()
+            .with_calls(["read"], [])
+            .unwrap();
+        let capture = |reply| {
+            let mut stage = spec.stage();
+            stage.writer().text(&visible).unwrap();
+            stage.settle(Ok(reply)).unwrap()
+        };
+        assert!(capture(reply.clone())
+            .forward(spec.stage().writer())
+            .is_err());
+        let (reply, visible) = capture(reply).into_call_parts().unwrap();
         assert_eq!(reply.meta().finish_reason, "tool_calls");
         assert_eq!(reply.meta().usage.input_tokens, Some(20));
         assert_eq!(reply.meta().usage.output_tokens, Some(13));

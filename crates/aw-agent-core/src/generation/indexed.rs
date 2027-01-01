@@ -13,6 +13,17 @@ pub(super) enum Slot {
     Media(PromptMedia),
 }
 
+impl Slot {
+    pub(super) fn reserved_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Open { expected, .. } => *expected,
+            Self::Text(text) => text.len(),
+            Self::Media(media) => media.bytes().len(),
+        }
+    }
+}
+
 /// One response, with zero-based logical positions and per-part byte offsets.
 /// The decoder owns framing (including partial UTF-8 and base64 units).
 /// Dropping this handle never publishes a prefix or resets the attempt.

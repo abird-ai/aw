@@ -401,6 +401,15 @@ impl<'s> ModelOutput<'s> {
 
     /// Remaining capacity of this attempt, not a new per-response allowance.
     pub fn remaining_bytes(&self) -> usize {
+        // Reservations transfer to ordered writes at settlement, not at seal.
+        #[cfg(feature = "prompt-image")]
+        if let Some(slots) = &self.indexed {
+            return self.remaining
+                - slots
+                    .iter()
+                    .map(indexed::Slot::reserved_bytes)
+                    .sum::<usize>();
+        }
         self.remaining
     }
 

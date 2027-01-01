@@ -202,6 +202,7 @@ mod media {
             Box::pin(async move {
                 let image = pixel();
                 let data = image.bytes();
+                let available = out.remaining_bytes();
                 let mut parts = out.indexed(3)?;
                 // Logical order is image, text, text. Wire and seal order differ.
                 parts.start_text(2, 1)?;
@@ -233,6 +234,7 @@ mod media {
                 parts.text(1, 1, "é")?;
                 parts.seal(1)?;
                 parts.seal(0)?;
+                assert_eq!(out.remaining_bytes(), available - data.len() - 4);
                 Ok(if matches!(self.0, Fragments::Refused) {
                     ModelReply::new(Finish::Refused, usage)
                 } else {

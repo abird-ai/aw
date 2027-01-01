@@ -1884,8 +1884,10 @@ and disclosure budgets at the original owner.
   or `stage.finish(result)` for a decoder's `ModelResponse`.
 - Only `ModelResponse::Reply` has a candidate terminal. Inspect `reply()`
   and `answer()`; consume a selected capture with `forward(out)`. This does
-  not make a failing destination transactional. A refusal explanation is
-  private (`ModelReply::refusal_text()`), never an answer or history.
+  not make a failing destination transactional. If private Tool replay
+  binds assistant text, use `into_call_parts()` to keep both together;
+  `forward` refuses to discard that text or publish it as an answer.
+  `ModelReply::refusal_text()` is private, never an answer or history.
 - Before any physical dispatch becomes possible, mark the **original**
   `ModelOutput` with `note_possible_dispatch()`. A hidden paid send followed
   by an unsent correction cannot justify `BeforeDispatch`. This marker is

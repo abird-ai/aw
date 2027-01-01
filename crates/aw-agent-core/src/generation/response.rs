@@ -72,13 +72,9 @@ impl CallSpec<'_> {
             if !self.offers(&call.name) || self.used(&call.id) {
                 return Err(Error::Protocol("unoffered or repeated call"));
             }
-            if self.limits.max_argument_bytes < MAX_TOOL_ARGUMENT_BYTES
-                && limits::json_size_within(&call.arguments, self.limits.max_argument_bytes)
-                    .map_err(|_| Error::Protocol("invalid call arguments"))?
-                    .is_none()
-            {
-                return Err(Error::Limit("response call arguments"));
-            }
+        }
+        if batch.largest_argument_bytes() > self.limits.max_argument_bytes {
+            return Err(Error::Limit("response call arguments"));
         }
         Ok(())
     }
@@ -137,6 +133,10 @@ impl<'a> ResponseSpec<'a> {
     }
     pub fn output_bytes(&self) -> usize {
         self.bytes
+    }
+    /// An answer-only request can still carry earlier Tool results.
+    pub fn has_call_history(&self) -> bool {
+        !self.calls.used.is_empty()
     }
     pub fn calls(&self) -> Option<&CallSpec<'a>> {
         (!self.calls.names.is_empty()).then_some(&self.calls)
@@ -268,7 +268,7 @@ impl<'s> ResponseStage<'s> {
             return Err(Error::Conflict("response writer replaced"));
         };
         let content = self.writer.content;
-        let answer = match reply.finish() {
+        let capture = match reply.finish() {
             Finish::Answer => {
                 if !content.satisfies(self.spec.output) {
                     return Err(Error::Protocol("missing required response content"));
@@ -277,18 +277,24 @@ impl<'s> ResponseStage<'s> {
                 if let Some(schema) = self.spec.schema {
                     schema.parse_answer(&text)?;
                 }
-                Some((text, content))
+                Capture::Answer(text, content)
             }
             Finish::Calls(batch) => {
                 if content.has_media() {
                     return Err(Error::Protocol("media in a tool round cannot be replayed"));
                 }
                 self.spec.calls.check(batch)?;
-                None
+                // A private continuation may bind the exact original assistant
+                // text. Do not silently break it or publish that text as progress.
+                if reply.provider_context.is_some() && !text.is_empty() {
+                    Capture::Continuation(text)
+                } else {
+                    Capture::None
+                }
             }
-            Finish::Refused | Finish::Incomplete => None,
+            Finish::Refused | Finish::Incomplete => Capture::None,
         };
-        Ok(CapturedReply { reply, answer })
+        Ok(CapturedReply { reply, capture })
     }
 
     pub fn finish(self, terminal: Result<ModelResponse>) -> Result<ModelResponse<CapturedReply>> {
@@ -317,36 +323,67 @@ impl<'s> ResponseStage<'s> {
     }
 }
 
+enum Capture {
+    None,
+    Answer(String, Content),
+    Continuation(String),
+}
+
 pub struct CapturedReply {
     reply: ModelReply,
-    answer: Option<(String, Content)>,
+    capture: Capture,
 }
 impl CapturedReply {
     pub fn reply(&self) -> &ModelReply {
         &self.reply
     }
     pub fn answer(&self) -> Option<Answer<'_>> {
-        self.answer.as_ref().map(|(text, content)| Answer {
-            text,
-            parts: &content.parts,
-        })
+        match &self.capture {
+            Capture::Answer(text, content) => Some(Answer {
+                text,
+                parts: &content.parts,
+            }),
+            _ => None,
+        }
     }
+
+    /// For an owner retaining private Tool history. Keep this assistant text
+    /// with its original continuation, not in the public answer stream.
+    pub fn into_call_parts(self) -> Result<(ModelReply, String)> {
+        if !matches!(self.reply.finish(), Finish::Calls(_)) {
+            return Err(Error::Protocol("expected a tool proposal"));
+        }
+        let text = match self.capture {
+            Capture::Continuation(text) => text,
+            _ => String::new(),
+        };
+        Ok((self.reply, text))
+    }
+
     /// Deliberate publication of the selected answer only. A failed sink is terminal.
+    /// Private calls bound to assistant text require [Self::into_call_parts] instead.
     pub fn forward(self, out: &mut ModelOutput<'_>) -> Result<ModelReply> {
         out.check()?;
-        if let Some((text, content)) = self.answer {
-            if content.parts.is_empty() {
-                out.text(&text)?;
+        let (text, content) = match self.capture {
+            Capture::None => return Ok(self.reply),
+            Capture::Continuation(_) => {
+                return Err(Error::Unavailable(
+                    "cannot discard assistant text from private tool continuation",
+                ))
             }
-            for part in content.parts {
-                match part {
-                    StoredPart::Text(range) => {
-                        out.text_boundary()?;
-                        out.text(&text[range])?;
-                    }
-                    #[cfg(feature = "prompt-image")]
-                    StoredPart::Media(media) => out.media(media)?,
+            Capture::Answer(text, content) => (text, content),
+        };
+        if content.parts.is_empty() {
+            out.text(&text)?;
+        }
+        for part in content.parts {
+            match part {
+                StoredPart::Text(range) => {
+                    out.text_boundary()?;
+                    out.text(&text[range])?;
                 }
+                #[cfg(feature = "prompt-image")]
+                StoredPart::Media(media) => out.media(media)?,
             }
         }
         Ok(self.reply)
