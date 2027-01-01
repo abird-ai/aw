@@ -287,10 +287,12 @@ let response = decoder.finish()?; // only on clean transport EOF
 
 ## Stream without changing the result
 
-The current writer accepts UTF-8 deltas, explicit text boundaries and
-complete validated media in logical order. The HTTP decoder handles arbitrary
-byte fragmentation, not partial media. The following constraints apply before
-qualifying incremental binary codecs, spooling or live sources.
+The ordinary writer accepts UTF-8 deltas, explicit text boundaries and
+complete validated media in logical order. The [indexed writer](../../docs/SDK.md#decode-interleaved-output-in-a-rust-provider)
+stages known-length interleaved parts within the same in-memory answer budget.
+A sealed set is not an answer without the provider terminal. The stock HTTP
+decoder handles byte fragmentation, not partial media. The following constraints
+apply before qualifying binary codecs, spooling or live sources.
 
 - For finite input, borrow validated bytes or read a pinned, authorised
   source in bounded chunks. Encode incrementally where supported, without a

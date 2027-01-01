@@ -107,6 +107,34 @@ through `Command::Prompt`. The same schema must be included in an exact
 `Command::PromptStatus` lookup. A missing field retains the text-only contract;
 a supplied null or unsupported schema is refused. [Native attachment and machine-readable submission](LOCAL-PROTOCOL.md#submit-and-observe-an-exact-prompt)
 
+### Decode interleaved output in a Rust provider
+
+For a finite in-memory response with a known part count, use
+`ModelOutput::indexed` **instead of** ordered writes. Requires a media
+output request and `prompt-image` or `prompt-media`. For example, with
+a PNG received before its caption:
+
+```rust
+let mut parts = out.indexed(2)?;
+parts.start_media(1, "image/png", png.len())?;
+parts.start_text(0, caption.len())?;
+parts.bytes(1, 0, &png[..split])?;
+parts.text(0, 0, caption)?;
+parts.bytes(1, split, &png[split..])?;
+parts.seal(1)?;
+parts.seal(0)?;
+```
+
+- Use zero-based logical indices and exact decoded byte lengths. Supply
+  nonempty, contiguous fragments per part; offsets count bytes even for
+  text. Decode base64 and incomplete UTF-8 units in the codec.
+- The writer reserves the shared answer budget before allocation. Seal each
+  part once. The inspected MIME must match exactly. A rejected write poisons
+  the whole attempt. Dropping the handle does not publish a prefix.
+- Return the real provider terminal and usage. Only an answer candidate
+  releases fully sealed parts in logical order to normal acceptance checks.
+  No new HTTP dialect, durable storage, Tool replay or live stream.
+
 ## Inspect a contract without starting a host
 
 With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control version and JSON Schemas for the parameters and success payload. Check the bound host’s `system.describe` for method availability. On MCP, `tools/list` also describes the target kinds offered by this connection. A finite mutation checks the issuing Agent's current authority at the owner. A valid v2 envelope for an unimplemented method receives `unsupported` / `not_started`.

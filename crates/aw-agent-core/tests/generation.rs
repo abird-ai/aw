@@ -122,6 +122,112 @@ mod media {
         .unwrap()
     }
 
+    #[derive(Clone, Copy)]
+    enum Fragments {
+        Complete,
+        Missing,
+        Refused,
+        Interrupted,
+        FalseRefusal,
+        Cancel,
+    }
+
+    struct Interleaved(Fragments, CancellationToken);
+
+    impl Provider for Interleaved {
+        fn preflight(&self, _: ModelIntent<'_>) -> Result<RequestSupport> {
+            Ok(RequestSupport::text(false).with_output())
+        }
+
+        fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+            Box::pin(async move {
+                let image = pixel();
+                let data = image.bytes();
+                let mut parts = out.indexed(3)?;
+                // Logical order is image, text, text. Wire and seal order differ.
+                parts.start_text(2, 1)?;
+                parts.text(2, 0, "!")?;
+                parts.start_media(0, "image/png", data.len())?;
+                parts.bytes(0, 0, &data[..1])?;
+                parts.seal(2)?;
+                match self.0 {
+                    Fragments::Interrupted => return Err(Error::Cancelled),
+                    Fragments::FalseRefusal => return Err(Error::BeforeDispatch("not sent")),
+                    Fragments::Cancel => {
+                        self.1.cancel();
+                        return pending().await;
+                    }
+                    _ => {}
+                }
+                let usage = Usage {
+                    input_tokens: Some(1),
+                    output_tokens: Some(5),
+                };
+                if matches!(self.0, Fragments::Missing) {
+                    return Ok(ModelReply::answer(usage));
+                }
+                parts.start_text(1, 3)?;
+                parts.text(1, 0, "h")?;
+                for (i, byte) in data[1..].iter().enumerate() {
+                    parts.bytes(0, i + 1, std::slice::from_ref(byte))?;
+                }
+                parts.text(1, 1, "é")?;
+                parts.seal(1)?;
+                parts.seal(0)?;
+                Ok(if matches!(self.0, Fragments::Refused) {
+                    ModelReply::new(Finish::Refused, usage)
+                } else {
+                    ModelReply::answer(usage)
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn interleaved_output_is_private_until_a_complete_answer() -> Result<()> {
+        use Fragments::*;
+        let spec = OutputSpec::allow([Image, Text]).require([Image, Text])?;
+        for case in [
+            Complete,
+            Missing,
+            Refused,
+            Interrupted,
+            FalseRefusal,
+            Cancel,
+        ] {
+            let mut options = AgentOptions::new("p", "m");
+            options.max_output_bytes = pixel().bytes().len() + 4;
+            options.retry.pre_dispatch_retries = 1;
+            let stop = CancellationToken::new();
+            let mut agent =
+                Agent::builder(Arc::new(Interleaved(case, stop.clone())), options).build()?;
+            let result = agent
+                .generate(Generate::text("go").output(spec), stop.cancelled(), |_| {})
+                .await?;
+            let turn = result.turn();
+            assert_eq!(turn.invocations.len(), 1);
+            if matches!(case, Complete) {
+                let parts = result.answer().unwrap().parts().collect::<Vec<_>>();
+                assert!(matches!(parts.as_slice(),
+                    [Part::Media(m), Part::Text("hé"), Part::Text("!")] if m.bytes() == pixel().bytes()));
+                assert_eq!(turn.answer, "hé!");
+                continue;
+            }
+            assert!(turn.answer.is_empty() && result.answer().is_none());
+            let receipt = &turn.invocations[0];
+            match case {
+                Missing | FalseRefusal => assert_eq!(receipt.outcome, "stream_rejected"),
+                Refused => assert_eq!(turn.outcome, Outcome::Incomplete),
+                Interrupted | Cancel => assert_eq!(turn.outcome, Outcome::Cancelled),
+                Complete => unreachable!(),
+            }
+            if matches!(case, Missing | Refused) {
+                assert_eq!(receipt.meta.as_ref().unwrap().usage.output_tokens, Some(5));
+            }
+        }
+        Ok(())
+    }
+
     struct EchoParts;
     impl Provider for EchoParts {
         fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {

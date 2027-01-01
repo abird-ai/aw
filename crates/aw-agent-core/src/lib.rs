@@ -102,9 +102,9 @@ pub use extension::{DecisionKind, DecisionPhase, Hook, HookContext, HookEvent, H
 pub use extension_registry::{
     Extension, ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot, ExtensionUpdate,
 };
-#[cfg(feature = "prompt-image")]
-pub use generation::MediaRef;
 pub use generation::{Answer, ContentType, Generate, Generation, ModelOutput, OutputSpec, Part};
+#[cfg(feature = "prompt-image")]
+pub use generation::{IndexedOutput, MediaRef};
 pub use harness::{FrozenHarnessInstallation, HarnessExecutionPin, HarnessExecutionScope};
 pub use hook_registry::{HookDescriptor, HookKey, HookRegistry, HookRegistryReader};
 pub use instructions::{

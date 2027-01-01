@@ -387,6 +387,8 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 deadline,
             )
             .await;
+            #[cfg(feature = "prompt-image")]
+            output.settle_indexed(&generated);
             let (content, sink_fault) = output.finish();
             let undisbursed = matches!(generated, Err(Error::BeforeDispatch(_)))
                 && content.is_empty()

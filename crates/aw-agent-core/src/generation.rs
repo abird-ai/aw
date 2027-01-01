@@ -3,6 +3,10 @@ use crate::{AgentEvent, DeltaSink, Error, Outcome, ProviderSelection, Result, Tu
 #[cfg(feature = "prompt-image")]
 use crate::{PromptMedia, PromptPart};
 pub use aw_agent_kernel::message::ContentType;
+#[cfg(feature = "prompt-image")]
+mod indexed;
+#[cfg(feature = "prompt-image")]
+pub use indexed::IndexedOutput;
 use std::{borrow::Cow, ops::Range};
 
 /// A borrowed, validated in-memory payload. No implicit fetch or replay.
@@ -14,7 +18,11 @@ pub struct MediaRef<'a>(&'a PromptMedia);
 impl<'a> MediaRef<'a> {
     pub fn kind(self) -> ContentType {
         // PromptMedia already checked the container tracks, not just the signature.
-        match self.0.mime_type().split_once('/') {
+        Self::mime_kind(self.0.mime_type())
+    }
+
+    fn mime_kind(mime: &str) -> ContentType {
+        match mime.split_once('/') {
             Some(("image", _)) => ContentType::Image,
             Some(("audio", _)) => ContentType::Audio,
             Some(("video", _)) => ContentType::Video,
@@ -345,6 +353,8 @@ pub struct ModelOutput<'s> {
     remaining: usize,
     content: Content,
     failure: Option<Error>,
+    #[cfg(feature = "prompt-image")]
+    indexed: Option<Box<[indexed::Slot]>>,
 }
 
 impl<'s> ModelOutput<'s> {
@@ -366,6 +376,8 @@ impl<'s> ModelOutput<'s> {
             remaining,
             content: Content::default(),
             failure: None,
+            #[cfg(feature = "prompt-image")]
+            indexed: None,
         }
     }
 
@@ -377,13 +389,25 @@ impl<'s> ModelOutput<'s> {
         }
     }
 
+    fn ordered(&mut self) -> Result<()> {
+        self.check()?;
+        #[cfg(feature = "prompt-image")]
+        if self.indexed.is_some() {
+            return record(
+                &mut self.failure,
+                Err(Error::Protocol("mixed output writer modes")),
+            );
+        }
+        Ok(())
+    }
+
     fn write(
         &mut self,
         kind: ContentType,
         bytes: usize,
         add: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        self.check()?;
+        self.ordered()?;
         let result = if !self.spec.allows(kind) {
             Err(Error::Protocol("unexpected output kind"))
         } else if bytes > self.remaining {
@@ -396,11 +420,7 @@ impl<'s> ModelOutput<'s> {
             self.remaining -= bytes;
             add(self)
         };
-        if let Err(error) = result {
-            self.failure = Some(error);
-            return Err(Error::Protocol("stream callback rejected"));
-        }
-        Ok(())
+        record(&mut self.failure, result)
     }
 
     /// Consecutive deltas extend the current text part.
@@ -416,7 +436,7 @@ impl<'s> ModelOutput<'s> {
 
     /// Separate adjacent text parts without creating an empty part.
     pub fn text_boundary(&mut self) -> Result<()> {
-        self.check()?;
+        self.ordered()?;
         self.content.split = !self.content.is_empty();
         Ok(())
     }
@@ -442,4 +462,11 @@ impl<'s> ModelOutput<'s> {
     pub(crate) fn finish(self) -> (Content, Option<Error>) {
         (self.content, self.failure)
     }
+}
+
+fn record(failure: &mut Option<Error>, result: Result<()>) -> Result<()> {
+    result.map_err(|error| {
+        failure.get_or_insert(error);
+        Error::Protocol("stream callback rejected")
+    })
 }
