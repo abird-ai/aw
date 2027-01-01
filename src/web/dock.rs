@@ -114,7 +114,9 @@ enum Phase {
         confirmation: Confirmation,
     },
     Declined,
-    Released,
+    Released {
+        receiver_id: String,
+    },
 }
 impl Registry {
     #[cfg(test)]
@@ -625,7 +627,7 @@ pub(super) async fn heartbeat(
             receiver_id,
             confirmation,
         } if receiver_id == &request.window_id => confirmation.heartbeat(received),
-        Phase::Released => "released",
+        Phase::Released { receiver_id } if receiver_id == &request.window_id => "released",
         _ => return Err(ApiError(StatusCode::CONFLICT, "receiver not accepted")),
     };
     Ok(Json(serde_json::json!({"state":state})).into_response())
@@ -655,8 +657,8 @@ pub(super) async fn retire(
         .ok_or(ApiError(StatusCode::NOT_FOUND, "handoff unavailable"))?;
     match &mut held.phase {
         Phase::Prepared => held.phase = Phase::Declined,
-        Phase::Accepted { receiver_id, .. } if receiver_id == &request.window_id => (),
-        Phase::Released => (),
+        Phase::Accepted { receiver_id, .. } | Phase::Released { receiver_id }
+            if receiver_id == &request.window_id => {}
         _ => {
             return Err(ApiError(
                 StatusCode::CONFLICT,
@@ -698,7 +700,7 @@ pub(super) async fn status(
         }
         Phase::Accepted { .. } => "unavailable",
         Phase::Declined => "declined",
-        Phase::Released => "released",
+        Phase::Released { .. } => "released",
     };
     Ok(Json(serde_json::json!({
         "state":state, "document_id":ticket.document_id,
@@ -723,41 +725,35 @@ pub(super) async fn release(
         &ticket.source_id,
         &ticket.owner_epoch,
     )?;
-    let receiver_live = match &registry
-        .tickets
-        .get(&request.ticket)
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "handoff unavailable"))?
-        .phase
-    {
-        Phase::Accepted {
-            receiver_id,
-            confirmation,
-        } => {
-            confirmation.fresh()
-                && registry
-                    .windows
-                    .get(receiver_id)
-                    .is_some_and(|w| w.deadline > Instant::now())
-        }
-        _ => false,
+    let Registry { windows, tickets } = &mut *registry;
+    let held = tickets
+        .get_mut(&request.ticket)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "handoff unavailable"))?;
+    let Phase::Accepted {
+        receiver_id,
+        confirmation,
+    } = &mut held.phase
+    else {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "receiver no longer confirmed",
+        ));
     };
-    if !receiver_live {
+    if !confirmation.fresh()
+        || windows
+            .get(receiver_id)
+            .is_none_or(|w| w.deadline <= Instant::now())
+    {
         return Err(ApiError(
             StatusCode::CONFLICT,
             "receiver no longer confirmed",
         ));
     }
-    let held = registry
-        .tickets
-        .get_mut(&request.ticket)
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "handoff unavailable"))?;
-    match held.phase {
-        Phase::Accepted { .. } => held.phase = Phase::Released,
-        Phase::Released => return Err(ApiError(StatusCode::CONFLICT, "handoff already released")),
-        Phase::Prepared | Phase::Declined => {
-            return Err(ApiError(StatusCode::CONFLICT, "receiver has not accepted"))
-        }
-    }
+    // Late heartbeats and pagehide belong to the same receiver even when
+    // the source lost its Release reply.
+    held.phase = Phase::Released {
+        receiver_id: std::mem::take(receiver_id),
+    };
     Ok(
         Json(serde_json::json!({"state":"released","document_id":ticket.document_id}))
             .into_response(),

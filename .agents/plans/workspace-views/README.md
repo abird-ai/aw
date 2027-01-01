@@ -623,7 +623,10 @@ window's proof and prevents further heartbeat/release; when the browser
 omits the retirement packet, missing fresh confirmation still blocks
 origin release. A receiver reload never restores the in-memory
 window proof or URL fragment and cannot automatically resurrect an old
-ticket. A lost Release response is **unknown**: the sender keeps its
+ticket. After Release only the same receiving window can report a late
+heartbeat or retire against that ticket. Retirement leaves the original
+sender's Release status intact until expiry or loss of the original owner
+or window. A lost Release response is **unknown**: the sender keeps its
 read-only original view rather than claiming success; any independently
 authorized receiving view remains inspectable, never promoted to a
 second Runtime or execution owner.

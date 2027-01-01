@@ -74,8 +74,16 @@ async fn stale_receiver_ack_requires_new_live_response_and_never_replays_effects
         "accepted");
     assert_eq!(request_dock(&router, Some(&cookie), "release", source.clone()).await.0,
         StatusCode::OK);
-    assert_eq!(request_dock(&router, Some(&cookie), "heartbeat", receiving).await.1["state"],
+    let replacement = dock_window(&router, &cookie).await;
+    for op in ["heartbeat", "retire"] {
+        assert_eq!(request_dock(&router, Some(&cookie), op, credentials(&replacement, &ticket)).await.0,
+            StatusCode::CONFLICT, "a new window cannot inherit a released ticket");
+    }
+    assert_eq!(request_dock(&router, Some(&cookie), "heartbeat", receiving.clone()).await.1["state"],
         "released");
+    assert_eq!(request_dock(&router, Some(&cookie), "retire", receiving).await.0, StatusCode::OK);
+    assert_eq!(request_dock(&router, Some(&cookie), "status", source.clone()).await.1["state"],
+        "released", "retirement must not erase the source's reconciliation receipt");
     assert_eq!(request_dock(&router, Some(&cookie), "release", source).await.0,
         StatusCode::CONFLICT);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
