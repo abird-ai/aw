@@ -174,6 +174,10 @@ pub struct AdmittedInvocation<'a> {
     pub(crate) selected: &'a crate::ProviderSelection,
     pub(crate) agent: &'a crate::Agent,
     pub(crate) window: Option<&'a dyn crate::compaction::live::Window>,
+    pub(crate) exchange: Option<(
+        &'a crate::agent::exchange::Cursor<'a>,
+        Option<&'a crate::journal::ExchangeBinding>,
+    )>,
     pub(crate) tool_disclosure: Option<&'a crate::agent::ToolDisclosure<'a>>,
 }
 
@@ -188,6 +192,9 @@ impl<'a> AdmittedInvocation<'a> {
             && (self.context.scope.is_none() || self.agent.journal_scope()? != self.context.scope)
         {
             return Err(Error::Denied("private window journal scope changed"));
+        }
+        if let Some((cursor, binding)) = self.exchange {
+            cursor.validate_dispatch(self.agent, self.context, binding)?;
         }
         if let Some(disclosure) = self.tool_disclosure {
             disclosure.revalidate()?;

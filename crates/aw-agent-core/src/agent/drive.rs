@@ -14,6 +14,12 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
+    pub(super) fn ready(machine: &TurnMachine) -> Self {
+        Self {
+            round: machine.rounds(),
+            ..Self::default()
+        }
+    }
     pub(crate) fn advance(&mut self, agent: &Agent, step: Option<Step>) -> Result<Option<Command>> {
         let command = match step {
             Some(Step::Terminal { .. }) => return Ok(None),

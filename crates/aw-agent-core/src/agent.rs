@@ -12,6 +12,7 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 
 mod authored_read;
 mod drive;
+pub(crate) mod exchange;
 mod services;
 pub(crate) use drive::Driver;
 mod native_write;
@@ -2277,7 +2278,7 @@ impl Agent {
         let selected = self.default_selection()?;
         Box::pin(self.generate_inner(
             &selected,
-            (prompt.into(), Default::default()),
+            (prompt.into(), Default::default(), None),
             cancel,
             (on_event, true),
             None,
@@ -2357,7 +2358,7 @@ impl Agent {
         // Pin the large Turn future once at the host boundary.
         Box::pin(self.generate_inner(
             selected,
-            (prompt, source.unwrap_or_default()),
+            (prompt, source.unwrap_or_default(), None),
             cancel,
             (callback, deliver),
             None,
@@ -2394,7 +2395,7 @@ impl Agent {
         };
         Box::pin(self.generate_inner(
             selected,
-            (input.0.into(), input.1),
+            (input.0.into(), input.1, None),
             cancel,
             (on_event, true),
             Some(gate),
@@ -2660,7 +2661,11 @@ impl Agent {
     async fn generate_inner<C, F>(
         &mut self,
         selected: &ProviderSelection,
-        (prompt, source): (String, crate::input_history::Source),
+        (prompt, source, resume): (
+            String,
+            crate::input_history::Source,
+            Option<Box<journal::ClaimedExchange>>,
+        ),
         cancel: C,
         (mut on_event, deliver): (F, bool),
         step_gate: Option<&dyn crate::control::AgentStepGate>,
@@ -2741,6 +2746,16 @@ impl Agent {
         let selection_reader = active_selection.reader()?;
         let sink_reader = active_selection.reader()?;
         let deadline = Instant::now() + self.options.request_timeout;
+        let deadline = resume
+            .as_ref()
+            .map_or(deadline, |claim| deadline.min(claim.deadline));
+        let exchanges = self.journal.as_ref().and_then(|j| j.exchanges());
+        if exchanges.is_some() || resume.is_some() {
+            self.check_exchange(&active_selection)?;
+            if step_gate.is_some() || !options.is_empty() || exchanges.is_none() {
+                return Err(journal::exchange::INVALID);
+            }
+        }
         // The original causal owner also controls native/embedded execution.
         // Keep the caller's cancellation and the bound owner independent.
         let causal = self
@@ -2756,19 +2771,25 @@ impl Agent {
         tokio::pin!(cancel);
         // The same turn machine is driven by std Agent and no_std+alloc
         // embedding hosts. Native async transport/journals are only host ports.
-        let machine = portable_step(TurnMachine::new(
+        let mut machine = portable_step(TurnMachine::new(
             id,
             portable_step(PortableLimits::new(
                 self.tool_policy.max_model_rounds,
                 self.tool_policy.max_tool_calls,
             ))?,
         ))?;
+        let current = if let Some(claim) = &resume {
+            exchange::fold(&mut machine, &claim.prefix)?;
+            Some((claim.prefix.context_messages.as_slice(), &[][..]))
+        } else {
+            None
+        };
         // Pin once in the Turn future; deadline wrappers move only a reference.
         let prepare = self.prepare_provider_projection(
             &active_selection,
             tool_checks,
             &prompt,
-            None,
+            current,
             &machine,
             step_gate,
         );
@@ -2796,6 +2817,26 @@ impl Agent {
         let guarded = match &self.journal {
             Some(j) => j.requires_output_gate().await?,
             None => false,
+        };
+        let exchange = if let Some(owner) = exchanges {
+            if guarded
+                || !initial_context.is_empty()
+                || context_capture.is_some()
+                || context_projection.is_some()
+            {
+                return Err(journal::exchange::INVALID);
+            }
+            let installation = round_tools.as_ref().map(|r| r.installation(&specs));
+            let grants = self
+                .capture_tool_grants(&identity.actor, installation.as_deref().unwrap_or(&specs))?;
+            Some(Box::new(exchange::Cursor::new(
+                owner,
+                self.journal_scope()?.ok_or(journal::exchange::INVALID)?,
+                grants,
+                resume.as_deref(),
+            )?))
+        } else {
+            None
         };
         // Bind the exact offer before journal admission or a paid request.
         // Move the lease into this future: dropping an unfinished Turn cannot
@@ -2907,7 +2948,9 @@ impl Agent {
             held.push(event.clone());
             Ok(())
         };
-        let (source, project_retry) = if let Some(journal) = &self.journal {
+        let (source, project_retry) = if resume.is_some() {
+            (source, false)
+        } else if let Some(journal) = &self.journal {
             // An empty pending set can still have an admission capture.
             let project_retry = capture && specs.is_empty();
             let retry_projection = if let Some(prior) = prior {
@@ -2944,24 +2987,28 @@ impl Agent {
         } else {
             (source, false)
         };
-        let turn = Turn {
-            id,
-            prompt: prompt.clone(),
-            answer: String::new(),
-            model: identity.model.clone(),
-            profile: identity.account_id.clone(),
-            outcome: Outcome::Failed,
-            meta: None,
-            error: None,
-            actor: Some(identity.actor.clone()),
-            tool_records: Vec::new(),
-            invocations: Vec::new(),
-            context_messages: vec![Message::text(id * 1024, Role::User, &prompt)],
-            needs_reconciliation: false,
+        let turn = if let Some(claim) = resume {
+            claim.prefix
+        } else {
+            Turn {
+                id,
+                prompt: prompt.clone(),
+                answer: String::new(),
+                model: identity.model.clone(),
+                profile: identity.account_id.clone(),
+                outcome: Outcome::Failed,
+                meta: None,
+                error: None,
+                actor: Some(identity.actor.clone()),
+                tool_records: Vec::new(),
+                invocations: Vec::new(),
+                context_messages: vec![Message::text(id * 1024, Role::User, &prompt)],
+                needs_reconciliation: false,
+            }
         };
         let final_content = generation::Content::default();
         let portable_trace = Vec::<PortableEvent>::new();
-        let provider_attempt_ordinal = 0u32;
+        let provider_attempt_ordinal = turn.invocations.len() as u32;
         let journaled_authority_segment: Option<crate::AuthoritySegment> = None;
         let sources = Vec::new();
         let mut ports = services::Services {
@@ -2970,6 +3017,7 @@ impl Agent {
             prompt,
             step_gate,
             options,
+            exchange,
             prior,
             deadline,
             emit_deltas,
@@ -3001,6 +3049,11 @@ impl Agent {
             admitted: None,
         };
         let execution = ports.serve(cancel.as_mut()).await;
+        if ports.exchange.as_ref().is_some_and(|c| c.pending) {
+            // A stale claimant must never settle the original owner's Turn.
+            self.persistence_fault = true;
+            return Err(execution.err().unwrap_or(journal::exchange::INVALID));
+        }
         let services::Services {
             mut turn,
             final_content,

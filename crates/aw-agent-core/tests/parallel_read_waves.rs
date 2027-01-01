@@ -2552,3 +2552,333 @@ async fn sixteen_large_model_selected_outputs_truncate_but_keep_complete_ordered
         );
     }
 }
+
+// Direct journal with a single open Run. Each transaction observes the same
+// owner row; only the tests can stop between seal, claim and admission.
+mod exchange {
+    use super::*;
+    use aw_agent_core::journal::exchange::*;
+    use tokio::{sync::Notify, time::Instant};
+
+    #[derive(Default)]
+    struct Row {
+        entries: Vec<JournalEntry>,
+        seal: Option<(ExchangeBinding, Turn, Instant)>,
+        consumed: Option<ExchangeBinding>,
+        starts: usize,
+        begins: usize,
+        finishes: usize,
+    }
+    #[derive(Default)]
+    struct Owner {
+        row: Mutex<Row>,
+        sealed: Notify,
+        release: Notify,
+        interrupt: bool,
+        lose_admission: bool,
+    }
+    const STALE: Error = Error::Denied("stale exchange");
+    impl ExchangeJournal for Owner {
+        fn head(&self, turn: u64) -> Result<[u8; 32]> {
+            if turn != 1 {
+                return Err(STALE);
+            }
+            Ok([7; 32])
+        }
+        fn inspect(&self, _: u64) -> JournalFuture<'_, ExchangeStatus> {
+            Box::pin(async move {
+                let row = self.row.lock().unwrap();
+                Ok(match &row.seal {
+                    Some((b, _, _)) if b.epoch() == 1 => {
+                        ExchangeStatus::Sealed(b.reference().clone())
+                    }
+                    Some(_) => ExchangeStatus::Claimed,
+                    None if row.consumed.is_some() => ExchangeStatus::Advanced,
+                    None => ExchangeStatus::Unavailable,
+                })
+            })
+        }
+        fn seal<'a>(&'a self, next: Successor<'a>) -> JournalFuture<'a, ExchangeBinding> {
+            Box::pin(async move {
+                let binding =
+                    ExchangeBinding::new(next.reference.clone(), "owner".into(), 1, "live".into())?;
+                {
+                    let mut row = self.row.lock().unwrap();
+                    next.verify(&row.entries)?;
+                    assert_eq!(row.starts, 1);
+                    assert_eq!(next.reference.next_round, 2);
+                    assert_eq!(next.reference.next_ordinal, 2);
+                    assert!(next.verify(&row.entries[..row.entries.len() - 1]).is_err());
+                    row.seal = Some((binding.clone(), next.prefix.clone(), next.deadline));
+                }
+                self.sealed.notify_one();
+                if self.interrupt {
+                    self.release.notified().await;
+                }
+                Ok(binding)
+            })
+        }
+        fn claim<'a>(
+            &'a self,
+            expected: &'a ExchangeRef,
+            operation: &'a str,
+        ) -> JournalFuture<'a, ClaimedExchange> {
+            Box::pin(async move {
+                let mut row = self.row.lock().unwrap();
+                let (current, turn, deadline) = row.seal.as_ref().ok_or(STALE)?;
+                if current.epoch() != 1 || current.reference() != expected {
+                    return Err(STALE);
+                }
+                let binding =
+                    ExchangeBinding::new(expected.clone(), "owner".into(), 2, operation.into())?;
+                let claim = ClaimedExchange::new(
+                    binding.clone(),
+                    turn.clone(),
+                    Default::default(),
+                    *deadline,
+                    &row.entries,
+                )?;
+                row.seal.as_mut().unwrap().0 = binding;
+                Ok(claim)
+            })
+        }
+        fn revalidate(&self, binding: &ExchangeBinding) -> Result<()> {
+            (self.row.lock().unwrap().consumed.as_ref() == Some(binding))
+                .then_some(())
+                .ok_or(STALE)
+        }
+    }
+    impl TurnJournal for Owner {
+        fn exchanges(&self) -> Option<&dyn ExchangeJournal> {
+            Some(self)
+        }
+        fn invocation_scope(&self) -> Result<Option<InvocationScope>> {
+            Ok(Some(InvocationScope {
+                session_id: "session".into(),
+                branch_id: "main".into(),
+            }))
+        }
+        fn owner_incarnation(&self) -> Option<&str> {
+            Some("owner")
+        }
+        fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
+            Box::pin(async move {
+                let (_, source) = input.into_plain()?;
+                let mut row = self.row.lock().unwrap();
+                if row.begins != 0 {
+                    return Err(STALE);
+                }
+                row.begins += 1;
+                Ok(source.into())
+            })
+        }
+        fn start_invocation(
+            &self,
+            id: u64,
+            start: InvocationStart,
+        ) -> JournalFuture<'_, JournalAppend> {
+            Box::pin(async move {
+                let mut row = self.row.lock().unwrap();
+                if row.starts != 0 {
+                    let (binding, _, _) = row.seal.as_ref().ok_or(STALE)?;
+                    if Some(binding) != start.exchange()
+                        || binding.reference().turn != id
+                        || binding.reference().next_ordinal != start.ordinal()
+                    {
+                        return Err(STALE);
+                    }
+                    row.consumed = Some(row.seal.take().unwrap().0);
+                }
+                row.starts += 1;
+                row.entries.push(start.into_entry());
+                if self.lose_admission && row.starts == 2 {
+                    return Err(Error::Storage("lost acknowledgement"));
+                }
+                Ok(JournalAppend::Committed)
+            })
+        }
+        fn append<'a>(&'a self, _: u64, entry: JournalEntry) -> JournalFuture<'a, ()> {
+            Box::pin(async move {
+                self.row.lock().unwrap().entries.push(entry);
+                Ok(())
+            })
+        }
+        fn finish<'a>(&'a self, _: TurnSettlement<'a>) -> JournalFuture<'a, ()> {
+            Box::pin(async move {
+                self.row.lock().unwrap().finishes += 1;
+                Ok(())
+            })
+        }
+        fn acknowledge(&self, _: String) -> JournalFuture<'_, ()> {
+            Box::pin(async { Err(STALE) })
+        }
+    }
+    struct Projected(Script);
+    impl Provider for Projected {
+        fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+            intent.text(true)
+        }
+        fn retry_projection(&self, _: RetryKind, request: &ModelRequest<'_>) -> Option<[u8; 32]> {
+            Message::public_digest(request.messages()).ok()
+        }
+        fn invoke<'a>(
+            &'a self,
+            call: ModelCall<'a>,
+            out: &'a mut ModelOutput<'_>,
+        ) -> ModelFuture<'a> {
+            call.revalidate().unwrap();
+            self.0.invoke(call, out)
+        }
+    }
+    fn open(owner: &Arc<Owner>, proof: &Arc<Proof>, requests: &Requests) -> Result<Agent> {
+        let mut policy = ToolPolicy::default();
+        policy.permit_host(PrincipalId::new("local")?, "lookup", &ToolEffect::Read)?;
+        let mut agent = Agent::builder(
+            Arc::new(Projected(Script {
+                names: vec![("lookup".into(), ToolEffect::Read); 2],
+                requests: requests.clone(),
+                proof: proof.clone(),
+            })),
+            AgentOptions::new("p", "m"),
+        )
+        .tool_policy(policy)
+        .versioned_tool(
+            Arc::new(FixtureTool {
+                name: "lookup".into(),
+                effect: ToolEffect::Read,
+                behavior: Behavior::Immediate,
+                proof: proof.clone(),
+            }),
+            ComponentVersion::new("lookup-v1", 1)?,
+        )
+        .build()?;
+        agent.load_history(HistoryState::default(), Some(owner.clone()))?;
+        Ok(agent)
+    }
+
+    #[tokio::test]
+    async fn sealed_reads_have_one_successor_even_across_owner_loss() -> Result<()> {
+        let mut live = None;
+        for (interrupt, lose_admission) in [(false, false), (true, false), (true, true)] {
+            let owner = Arc::new(Owner {
+                interrupt,
+                lose_admission,
+                ..Default::default()
+            });
+            let proof = Arc::new(Proof::default());
+            let requests = Requests::default();
+            let mut agent = open(&owner, &proof, &requests)?;
+            let original = prompt(&mut agent);
+            tokio::pin!(original);
+            if !interrupt {
+                let turn = original.await?;
+                assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
+                live = Some(turn);
+            } else {
+                tokio::select! {
+                    t=&mut original=>panic!("expected seal: {t:?}"),
+                    _=owner.sealed.notified()=>{}
+                }
+                let ExchangeStatus::Sealed(reference) = owner.inspect(1).await? else {
+                    panic!()
+                };
+                let mut fresh = open(&owner, &proof, &requests)?;
+                let selected = fresh.default_selection()?;
+                let cancel = CancellationToken::new();
+                cancel.cancel();
+                assert!(fresh
+                    .continue_exchange(&reference, "restart", &selected, cancel, |_| Ok(()))
+                    .await
+                    .is_err());
+                let result = fresh
+                    .continue_exchange(
+                        &reference,
+                        "restart",
+                        &selected,
+                        CancellationToken::new(),
+                        |e| {
+                            assert!(!matches!(
+                                e,
+                                AgentEvent::Started { .. }
+                                    | AgentEvent::ToolStarted { .. }
+                                    | AgentEvent::ToolFinished { .. }
+                            ));
+                            Ok(())
+                        },
+                    )
+                    .await;
+                if lose_admission {
+                    assert!(result.is_err())
+                } else {
+                    assert_eq!(result?, *live.as_ref().unwrap())
+                }
+                assert_eq!(owner.inspect(1).await?, ExchangeStatus::Advanced);
+                let mut other = open(&owner, &proof, &requests)?;
+                let selected = other.default_selection()?;
+                assert!(other
+                    .continue_exchange(
+                        &reference,
+                        "restart",
+                        &selected,
+                        CancellationToken::new(),
+                        |_| Ok(())
+                    )
+                    .await
+                    .is_err());
+                owner.release.notify_one();
+                assert!(original.await.is_err());
+            }
+            let row = owner.row.lock().unwrap();
+            assert_eq!(
+                (row.begins, row.starts, row.finishes),
+                (1, 2, usize::from(!lose_admission))
+            );
+            assert_eq!(proof.effects.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                proof.provider_calls.load(Ordering::SeqCst),
+                if lose_admission { 1 } else { 2 }
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoked_read_cannot_disclose_or_rearm_the_group() -> Result<()> {
+        let owner = Arc::new(Owner {
+            interrupt: true,
+            ..Default::default()
+        });
+        let proof = Arc::new(Proof::default());
+        let requests = Requests::default();
+        let mut agent = open(&owner, &proof, &requests)?;
+        tokio::select! {
+            t=prompt(&mut agent)=>panic!("expected seal: {t:?}"),
+            _=owner.sealed.notified()=>{}
+        }
+        let ExchangeStatus::Sealed(reference) = owner.inspect(1).await? else {
+            panic!()
+        };
+        let mut fresh = open(&owner, &proof, &requests)?;
+        let selected = fresh.default_selection()?;
+        fresh.revoke_registered_source_tool(
+            &PrincipalId::new("local")?,
+            "lookup",
+            &ToolSource::trusted_host(),
+        )?;
+        assert!(fresh
+            .continue_exchange(
+                &reference,
+                "restart",
+                &selected,
+                CancellationToken::new(),
+                |_| Ok(())
+            )
+            .await
+            .is_err());
+        assert_eq!(owner.inspect(1).await?, ExchangeStatus::Claimed);
+        assert!(owner.claim(&reference, "restart").await.is_err());
+        assert_eq!(proof.effects.load(Ordering::SeqCst), 2);
+        assert_eq!(proof.provider_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+}

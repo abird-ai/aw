@@ -14,6 +14,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{future::Future, pin::Pin};
 
+pub mod exchange;
+pub use exchange::{
+    ClaimedExchange, ExchangeBinding, ExchangeJournal, ExchangeRef, ExchangeStatus, Successor,
+};
+
 pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 fn is_zero(value: &u64) -> bool {
@@ -1054,6 +1059,7 @@ impl<'a> ContextCheck<'a> {
 /// following a settled opening refusal; this does not grant dispatch authority.
 #[derive(Clone, Debug)]
 pub struct InvocationStart {
+    pub(crate) exchange: Option<Box<ExchangeBinding>>,
     ordinal: u32,
     identity: InvocationIdentity,
     tool_declarations: Option<ToolDeclarationEvidence>,
@@ -1062,6 +1068,9 @@ pub struct InvocationStart {
 }
 
 impl InvocationStart {
+    pub fn exchange(&self) -> Option<&ExchangeBinding> {
+        self.exchange.as_deref()
+    }
     pub fn new(
         ordinal: u32,
         identity: InvocationIdentity,
@@ -1079,6 +1088,7 @@ impl InvocationStart {
             tool_declarations,
             retry_projection: None,
             opening_retry: false,
+            exchange: None,
         })
     }
 
@@ -1176,6 +1186,12 @@ impl JournalAppend {
 /// records. Dropped futures/panics leave started records for explicit recovery;
 /// replaying journal data must NEVER invoke providers or tools.
 pub trait TurnJournal: Send + Sync {
+    /// Opt in only if start_invocation atomically consumes every exchange
+    /// binding and settlement invalidates open seals. Never infer support.
+    fn exchanges(&self) -> Option<&dyn ExchangeJournal> {
+        None
+    }
+
     /// Load the options pinned to the original Input under current Session authority.
     /// Defer the authorized read to the returned future. Represent any media as
     /// ordered parts whose text projects to `prompt`. Text-only journals skip the lookup.

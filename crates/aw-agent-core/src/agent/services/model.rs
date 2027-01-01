@@ -21,7 +21,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
             return Err(UNEXPECTED);
         }
         let round = number - 1;
-        let mut refresh_offer = round > 0;
+        let mut refresh_offer = round > 0 && !self.exchange.as_ref().is_some_and(|c| c.pending);
         if let Some(gate) = step_gate {
             // Prior effects have already been factually receipted.
             // Cancelled here means a settled interrupted Turn, never
@@ -173,6 +173,11 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
             // Even a denied proposal adds a call and result to history.
             self.tool_checks.check_input(&self.messages, &self.specs)?;
         }
+        let binding = if self.exchange.is_some() {
+            controlled(Box::pin(self.successor()), cancel.as_mut(), deadline).await?
+        } else {
+            None
+        };
         let current_round = agent.round_policy.as_deref().map(|policy| {
             (
                 policy,
@@ -322,6 +327,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     Some(self.tool_declarations),
                 )?
                 .with_retry_projection(projection);
+                start.exchange = binding.clone();
                 let refusal = opening_refusal.take();
                 if refusal.is_some() {
                     let prior = self
@@ -341,6 +347,9 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     self.turn.error = Some(format!("{refusal}; {block}"));
                     return Err(refusal);
                 }
+            }
+            if let Some(cursor) = &mut self.exchange {
+                cursor.pending = false;
             }
             let remaining = self.answer_limit.saturating_sub(self.turn.answer.len());
             let mut sink = |text: &str| -> Result<()> {
@@ -366,12 +375,19 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     if let Some(disclosure) = &tool_disclosure {
                         disclosure.revalidate()?;
                     }
+                    if let Some(cursor) = &self.exchange {
+                        cursor.validate_dispatch(agent, &invocation_context, binding.as_deref())?;
+                    }
                     let call = crate::ModelCall::admitted(
                         crate::provider::AdmittedInvocation {
                             context: &invocation_context,
                             selected: &self.active_selection,
                             agent,
                             window,
+                            exchange: self
+                                .exchange
+                                .as_deref()
+                                .map(|cursor| (cursor, binding.as_deref())),
                             tool_disclosure: tool_disclosure.as_ref(),
                         },
                         &self.messages,

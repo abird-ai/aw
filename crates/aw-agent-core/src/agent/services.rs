@@ -38,6 +38,7 @@ pub(super) struct Services<'a, F> {
     pub(super) prompt: String,
     pub(super) step_gate: Option<&'a dyn crate::control::AgentStepGate>,
     pub(super) options: &'a crate::TurnOptions,
+    pub(super) exchange: Option<Box<exchange::Cursor<'a>>>,
     pub(super) prior: Option<&'a Turn>,
     pub(super) deadline: Instant,
     pub(super) emit_deltas: bool,
@@ -74,16 +75,21 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
         &mut self,
         mut cancel: Pin<&mut C>,
     ) -> Result<()> {
-        notify(
-            &self.agent.events,
-            &mut self.on_event,
-            AgentEvent::Started {
-                turn_id: self.id,
-                profile: self.identity.account_id.clone(),
-                model: self.identity.model.clone(),
-            },
-        )?;
-        let mut local = self.residence.is_none().then(Driver::default);
+        if self.machine.rounds() == 0 {
+            notify(
+                &self.agent.events,
+                &mut self.on_event,
+                AgentEvent::Started {
+                    turn_id: self.id,
+                    profile: self.identity.account_id.clone(),
+                    model: self.identity.model.clone(),
+                },
+            )?;
+        }
+        let mut local = self
+            .residence
+            .is_none()
+            .then(|| Driver::ready(&self.machine));
         let mut reply = None;
         loop {
             let next = match (&mut self.residence, &mut local) {
