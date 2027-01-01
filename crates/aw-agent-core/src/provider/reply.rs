@@ -43,6 +43,10 @@ pub enum Finish {
 }
 
 impl Finish {
+    pub(crate) fn allows_calls(meta: &CompletionMeta) -> bool {
+        matches!(meta.finish_reason.as_str(), "tool_calls" | "stop")
+    }
+
     /// Decode the historical answer projection without inventing a call batch.
     pub(crate) fn answer_from(meta: &CompletionMeta) -> Option<Self> {
         match meta.finish_reason.as_str() {
@@ -60,6 +64,7 @@ pub struct ModelReply {
     finish: Finish,
     meta: CompletionMeta,
     pub provider_context: Option<String>,
+    refusal: Option<Box<str>>,
 }
 
 impl ModelReply {
@@ -85,6 +90,7 @@ impl ModelReply {
                 usage,
             },
             provider_context: None,
+            refusal: None,
         }
     }
 
@@ -98,7 +104,7 @@ impl ModelReply {
         let finish = if calls.is_empty() {
             Finish::answer_from(&meta)
                 .ok_or(Error::Protocol("invalid or contradictory provider finish"))?
-        } else if matches!(meta.finish_reason.as_str(), "tool_calls" | "stop") {
+        } else if Finish::allows_calls(&meta) {
             Finish::Calls(calls.try_into()?)
         } else {
             return Err(Error::Protocol("invalid or contradictory provider finish"));
@@ -107,7 +113,24 @@ impl ModelReply {
             finish,
             meta,
             provider_context,
+            refusal: None,
         })
+    }
+
+    /// Ephemeral explanation, deliberately absent from public receipts and replay.
+    pub fn with_refusal_text(mut self, text: String) -> Result<Self> {
+        if !matches!(self.finish, Finish::Refused)
+            || self.refusal.is_some()
+            || text.len() > crate::limits::MAX_OUTPUT_BYTES
+            || text.trim().is_empty()
+        {
+            return Err(Error::Protocol("invalid refusal explanation"));
+        }
+        self.refusal = Some(text.into_boxed_str());
+        Ok(self)
+    }
+    pub fn refusal_text(&self) -> Option<&str> {
+        self.refusal.as_deref()
     }
 
     pub fn finish(&self) -> &Finish {

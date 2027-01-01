@@ -199,7 +199,7 @@ pub struct TurnMachine {
     wave_receipts: usize,
     unsafe_intent_seen: bool,
 }
-fn valid_call_token(text: &str, max_bytes: usize) -> bool {
+pub fn valid_call_token(text: &str, max_bytes: usize) -> bool {
     !text.is_empty()
         && text.len() <= max_bytes
         && text

@@ -22,6 +22,7 @@ pub mod event_type;
 pub mod extension;
 pub mod extension_registry;
 mod generation;
+pub use generation::response;
 pub mod harness;
 pub mod hook_registry;
 /// One typed nonblocking Next/Defer hook service; no alternate Agent engine.

@@ -5,6 +5,7 @@ use crate::{PromptMedia, PromptPart};
 pub use aw_agent_kernel::message::ContentType;
 #[cfg(feature = "prompt-image")]
 mod indexed;
+pub mod response;
 #[cfg(feature = "prompt-image")]
 pub use indexed::IndexedOutput;
 use std::{borrow::Cow, ops::Range};
@@ -345,10 +346,16 @@ impl Content {
     }
 }
 
+enum Sink<'a> {
+    Direct(&'a mut DeltaSink<'a>),
+    Private(String),
+}
+
 /// Synchronous bounded writer for exactly one provider attempt. A failed write
 /// poisons the attempt even if the provider ignores the returned error.
 pub struct ModelOutput<'s> {
-    sink: &'s mut DeltaSink<'s>,
+    sink: Sink<'s>,
+    possible_dispatch: bool,
     spec: OutputSpec,
     remaining: usize,
     content: Content,
@@ -370,8 +377,13 @@ impl<'s> ModelOutput<'s> {
         spec: OutputSpec,
         remaining: usize,
     ) -> Self {
+        Self::writer(Sink::Direct(sink), spec, remaining)
+    }
+
+    fn writer(sink: Sink<'s>, spec: OutputSpec, remaining: usize) -> Self {
         Self {
             sink,
+            possible_dispatch: false,
             spec,
             remaining,
             content: Content::default(),
@@ -379,6 +391,21 @@ impl<'s> ModelOutput<'s> {
             #[cfg(feature = "prompt-image")]
             indexed: None,
         }
+    }
+
+    /// A managed adapter may make several sends. Once any handoff could
+    /// have happened, a later refusal cannot attest logical non-dispatch.
+    pub fn note_possible_dispatch(&mut self) {
+        self.possible_dispatch = true;
+    }
+
+    /// Remaining capacity of this attempt, not a new per-response allowance.
+    pub fn remaining_bytes(&self) -> usize {
+        self.remaining
+    }
+
+    pub fn output_spec(&self) -> OutputSpec {
+        self.spec
     }
 
     pub fn check(&self) -> Result<()> {
@@ -430,7 +457,13 @@ impl<'s> ModelOutput<'s> {
         }
         self.write(ContentType::Text, s.len(), |out| {
             out.content.text(s.len())?;
-            (out.sink)(s)
+            match &mut out.sink {
+                Sink::Direct(sink) => sink(s),
+                Sink::Private(text) => {
+                    text.push_str(s);
+                    Ok(())
+                }
+            }
         })
     }
 
@@ -468,7 +501,12 @@ impl<'s> ModelOutput<'s> {
 
     /// Settle the terminal and writer together, before classifying retries.
     pub(crate) fn finish(mut self, reply: &Result<crate::ModelReply>) -> (Content, Option<Error>) {
-        let started = !self.content.is_empty();
+        self.finalize(reply);
+        (self.content, self.failure)
+    }
+
+    fn finalize(&mut self, reply: &Result<crate::ModelReply>) {
+        let started = self.possible_dispatch || !self.content.is_empty();
         #[cfg(feature = "prompt-image")]
         let started = started || self.indexed.is_some();
         if started && matches!(reply, Err(Error::BeforeDispatch(_))) {
@@ -478,7 +516,6 @@ impl<'s> ModelOutput<'s> {
         }
         #[cfg(feature = "prompt-image")]
         self.settle_indexed(reply);
-        (self.content, self.failure)
     }
 }
 

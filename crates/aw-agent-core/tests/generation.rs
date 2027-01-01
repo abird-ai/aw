@@ -84,6 +84,37 @@ async fn invalid_requests_never_enter_the_turn() -> Result<()> {
 }
 
 #[test]
+fn capture_is_private_and_dispatch_is_monotonic() -> Result<()> {
+    use response::*;
+    let spec = ResponseSpec::new("m", OutputSpec::default())?.with_calls(["read"], ["old"])?;
+    let mut stage = spec.stage();
+    stage.writer().text("discard")?;
+    assert!(matches!(
+        stage.finish(Ok(ModelResponse::Rejected(RejectedProposal::new(
+            2,
+            CallFault::InvalidId
+        )?)))?,
+        ModelResponse::Rejected(_)
+    ));
+    let mut next = spec.stage();
+    next.writer().note_possible_dispatch();
+    assert!(matches!(
+        next.settle(Err(Error::BeforeDispatch("correction refused"))),
+        Err(Error::Protocol(_))
+    ));
+    let bad = ModelReply::calls(
+        vec![ToolCall {
+            id: "old".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+        }],
+        Usage::default(),
+    );
+    assert!(spec.stage().settle(bad).is_err());
+    Ok(())
+}
+
+#[test]
 fn rejected_writes_are_sticky() {
     let mut delivered = 0;
     let mut sink = |_: &str| {
@@ -123,6 +154,22 @@ fn rejected_writes_are_sticky() {
 mod media {
     use super::*;
     use ContentType::{Image, Text};
+
+    #[test]
+    fn capture_and_forward_without_a_caption() -> Result<()> {
+        let spec = response::ResponseSpec::new("m", OutputSpec::allow([Image]).require([Image])?)?;
+        let mut capture = spec.stage();
+        capture.writer().media(PromptMedia::from(pixel()))?;
+        let reply = capture.settle(Ok(ModelReply::answer(Usage::default())))?;
+        let mut next = spec.stage();
+        let reply = reply.forward(next.writer());
+        let result = next.settle(reply)?;
+        assert!(matches!(
+            result.answer().unwrap().parts().next(),
+            Some(Part::Media(_))
+        ));
+        Ok(())
+    }
 
     // The static, 1x1 PNG used by the HTTP prompt fixtures.
     fn pixel() -> PromptImage {
