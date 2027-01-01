@@ -1,7 +1,8 @@
 # Embedding AW without duplicating its contracts
 
-**Proposal, not the shipped SDK.** [Plan](README.md) · [Work](TODO.md#consumer-apis) ·
-[Current Rust API](../../docs/SDK.md#port-a-rust-host)
+**AW implementation; downstream adoption separate.** [Plan](README.md) ·
+[Work](TODO.md#consumer-apis) · [SDK](../../docs/SDK.md#preflight-exact-results-and-requests) ·
+[Finite Jobs](../../docs/SDK.md#embed-finite-jobs-without-an-agent)
 
 Two different boundaries drive the design. A mandatory receipt must fit
 **before** approval. A pageable read earns credit **after** its final
@@ -27,8 +28,7 @@ never grant authority.
 | Capture a command or attach a Job writer | `aw_process` | Agent, Tools adapter |
 | Inspect admitted text or check a mutation | `aw_tools` | Agent, ambient paths |
 
-Signatures show the proposed surface; examples combine it with current APIs
-and host-local functions. Fields are private unless shown. `Result<T>` uses
+Signatures summarize the public API; examples include host-local functions. Fields are private unless shown. `Result<T>` uses
 the owning crate's error. No new driver, wire version, persisted token,
 implicit feature upgrade or application framework.
 
@@ -37,8 +37,8 @@ implicit feature upgrade or application framework.
 ### Core approval
 
 [Dispatch](../../../crates/aw-agent-core/src/agent/services/dispatch.rs)
-already knows the per-call allowance before approval. Give the same registered
-object a pure sizing check, not a second approval delegate.
+supplies the per-call allowance to the same registered approval object.
+The pure sizing check is not a second approval delegate.
 
 ```rust
 // aw_agent_core
@@ -52,7 +52,7 @@ impl<'a> ApprovalRequest<'a> {
     pub fn extended_result_budget(&self, ceiling: usize) -> Result<usize>;
 }
 
-// Add to NativeToolApproval; approve and execute_approved stay required.
+// Default on NativeToolApproval; approve and execute_approved stay required.
 fn check_receipt(&self, request: ApprovalRequest<'_>) -> Result<()> { Ok(()) }
 
 impl ToolOutput {
@@ -70,7 +70,7 @@ impl ToolOutput {
   payment or earlier effects. The default check cannot approve anything.
 - Keep approval, revalidation, acknowledged intent, consumed `NativeToolCall`
   and effect entry in their original order, also for resident dispatch.
-- Expose today's `fits_budget`: factual **and** model projection fit.
+- `fits_budget`: factual **and** model projection fit.
   `require_exact` runs `validate_with_limit`, refuses `truncated` and requires
   that same fit. Config for an invalid allowance, Limit for incomplete or
   oversized output. A complete error can fit. Neither method mutates.
@@ -142,10 +142,9 @@ rendering the richer result fails; a rendering error never retries stdin.
 
 ### One grammar, two surfaces
 
-Extend [the control owner](../../../crates/aw-control/src/job_contracts.rs)
-under `wire`. Reuse `aw_control::ValidationError`. Keep `JobMethod::parse`
-and `params_schema` for the mixed Agent/Turn/Job surface. Don't parse
-broadly then discard unwanted fields.
+[Control](../../../crates/aw-control/src/job_contracts.rs) exposes `FiniteJobs`
+under `wire`. Use `JobMethod::parse` and `params_schema` for the mixed
+Agent/Turn/Job surface. The finite parser rejects unrelated fields.
 
 ```rust
 // aw_control::job_contracts
@@ -156,7 +155,7 @@ pub struct FiniteJobs { /* validated limits and input targets */ }
 impl FiniteJobs {
     pub fn new(limits: JobLimits) -> Result<Self, ValidationError>;
     pub fn with_node_input(self) -> Self;
-    pub fn schema(&self, method: JobMethod) -> Result<Value, ValidationError>;
+    pub fn schema(self, method: JobMethod) -> Result<Value, ValidationError>;
     pub fn parse<'a>(&self, method: JobMethod, args: &'a Value)
         -> Result<JobParams<'a>, ValidationError>;
 }
@@ -199,11 +198,10 @@ encoding rules at ingress. Never treat null as permission to Finish.
 
 ### Resolve once, wait on facts
 
-Move the existing [FiniteJobRead](../../../crates/aw-tools-adapter/src/finite_job_read.rs)
-value and constructor unchanged to the JobManager layer. Re-export from the
-adapter. Add `TryFrom<JobParams<'a>> for FiniteJobRead<'a>` under `job-wire`:
-return `ToolsetError::Invalid` for non-Read, history controls or unsupported
-views. Direct construction still requires the same range checks. Preserve full `u64`
+[FiniteJobRead](../../../crates/aw-tools/src/filesystem/job_manager/finite_read.rs)
+lives with JobManager (`batch,durable`); the adapter re-exports it.
+`TryFrom<JobParams<'a>> for FiniteJobRead<'a>` under `job-wire` returns
+`ToolsetError::Invalid` for non-Read, history controls or unsupported views. Direct construction still requires the same range checks. Preserve full `u64`
 absolute offsets and use `unsigned_abs` for negative tails, including `i64::MIN`.
 Apply `JobProfile::resolve_read_page` to the optional raw limit. Reject a
 nonzero tail wait **before** narrowing to transport time remaining.
@@ -220,6 +218,8 @@ impl JobManager {
 }
 
 impl GraphResult<'_> {
+    #[cfg(feature = "async")]
+    pub async fn wait(&self) -> Result<(), Error>;
     pub fn render(&self, max_bytes: usize) -> Result<Option<String>, Error>;
 }
 
@@ -253,7 +253,7 @@ impl<'a> RetainedStream<'a> {
   Job. An unattached live stream waits. Never mistake unrelated revisions for
   bytes, or absence, timeout or journal uncertainty for EOF. When otherwise
   waiting, a fenced journal returns `ReplayUnknown`.
-- `wait_for` subscribes via `subscribe_changes` **before** checking, then
+- `wait_for` subscribes to the original Job **before** checking, then
   rechecks on invalidation. No clock, busy polling or background task.
   The caller races its deadline, cancellation and grant loss; on timeout
   inspect the original state once. Revalidate before staging and disclosure.
@@ -365,12 +365,11 @@ Under the original host replay and admission fence:
 
 ## C. Admit the same request the provider will see
 
-[Core](../../../crates/aw-agent-core/src/agent/services/model.rs) currently
-commits `InvocationStart` before constructing `ModelCall`. Platform would have
-to predict the ordered AW suffix and compare it again in `invoke`. Instead,
-construct one immutable `ModelRequest` from the final offer, messages and
-options. Lend it to an explicitly enrolled journal, then move it into the
-admitted call. The request is data; only the call carries dispatch authority.
+[Core](../../../crates/aw-agent-core/src/agent/services/model.rs) builds one
+immutable `ModelRequest` from the final offer, messages and options. It lends
+that request to the enrolled journal, then moves it into the admitted call.
+The host no longer needs to predict the ordered AW suffix. Only the call
+carries dispatch authority.
 
 ```rust
 // aw_agent_core
@@ -418,8 +417,9 @@ No fallback after refusal or loss of the planned path.
    current disclosure grants, writer, Stop and deadline. Reject unsupported
    inputs before revealing the request. The initial scope is trusted, scoped,
    local journal admission for public text history, including controller-bound
-   Turns. Refuse private provider continuations, compaction windows, opaque
-   generation settings and media here. Never strip them to make a match.
+   Turns. This mode refuses resident or delegated execution, exchange
+   admission, private provider continuations, compaction windows, opaque
+   generation settings and media. Never strip them to make a match.
    Ordinary use of those features is unchanged.
 2. Preserve authority-segment evidence, retry kind, declaration order (including
    empty), original scope and ordinal. Call exactly one start method per attempt.
@@ -447,7 +447,9 @@ No fallback after refusal or loss of the planned path.
 5. Corrections and proven capacity retries retain separate physical identities,
    budgets and receipts; never reuse a consumed reservation. Unsent preparations
    close only with owner proof. Lost admission ACK, uncertain dispatch or lost
-   settlement → reconcile, never replay. Keep paid outcomes on later failure.
+   settlement → reconcile, never replay. Report an uncertain start as
+   `Error::Storage` or `StorageDetail`, not an ordinary veto. Keep paid
+   outcomes on later failure.
 
 Platform's two host callbacks, with host-local storage and sender operations:
 
@@ -615,8 +617,10 @@ impl Request {
   for create-or-replace, reauthorize the resolved target. Patch adds and
   namespace operations do not follow the final entry. Submit the complete
   access/extent set to `SecuredFilesystem::preflight_mutation`.
-- Exact nonrecursive copy, subtree recursive copy/move, removal by recursive
-  flag. `IncludeCopySubtrees` only strengthens nonrecursive copy, preserving
+- The operation owner checks exact paths for nonrecursive copy, subtrees
+  for recursive copy/move and the requested extent for removal. Canonical
+  `cp` already admits directories, so both scopes require subtrees today.
+  `IncludeCopySubtrees` only strengthens file-only copy, preserving
   [Dotlink's replay restriction](https://github.com/abird-ai/dotlink/blob/6df23fac/src/mcp/tools/shared_native.rs#L617).
   Preserve read/write asymmetry, protected descendants and exclusion holes.
 - No payload read, mutation lock, staging, approval or transferable grant.
@@ -682,7 +686,7 @@ repairs, nested envelopes or provider settings.
 
 ### Upgrade in place
 
-1. **At existing pins:** Dotlink checks `proves_no_start` and distinguishes
+1. **At existing pins:** Dotlink should check `proves_no_start` and distinguish
    missing/null/zero ACK offset before optional-field deserialization. Use
    `json_len`, `Tool::from_name`, `Tool::ALL`, `Toolset::tools` and
    `OperationId::provider_graph_eligible` rather than local copies.

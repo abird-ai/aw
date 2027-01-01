@@ -596,6 +596,56 @@ publication, writer and grants at handoff.
   the original operation separately by key under current disclosure.
   Never send more bytes or another stop request to resolve `unknown`.
 
+## Embed finite Jobs without an Agent
+
+For a local Process/Graph service use `aw_control::job_contracts::FiniteJobs`
+(`wire`). With `aw-tools` `job-wire`, `profile.finite()?` checks both the
+Toolset and wire ceilings. Use the same profile for the advertised schema
+and handler. Keep `with_node_input()` opt-in. Decode duplicate-safe frames
+before `parse`. Authenticate the original arguments; parsing is not a grant.
+
+```rust
+use aw_control::job_contracts::JobMethod;
+use aw_tools::{execution_ref::JobRef, filesystem::job_manager::{
+    FiniteJobRead, ReadTarget, ShellNodeDefault,
+}};
+
+let jobs = profile.finite()?;
+let read = FiniteJobRead::try_from(jobs.parse(JobMethod::Read, arguments)?)?;
+let reference = JobRef::parse(read.reference)?;
+let grant = host.authorize(&reference)?;
+let stream = match manager.resolve_read(&reference, read.view, ShellNodeDefault::Stdout)? {
+    ReadTarget::Stream(stream) => stream,
+    ReadTarget::Graph(graph) => return host.page_graph(graph, read, grant),
+};
+// If requested, race wait_for(absolute_offset) with cancellation and the host deadline.
+grant.check_current()?;
+let page = stream.stage(owner, read.position, profile.resolve_read_page(read.limit)?)?;
+let delivery = page.fit(read.encoding, |facts, chunk| {
+    projection.try_exact(host.render(facts, chunk)?)
+})?.ok_or(NoRoom)?;
+grant.with_current_access(|| delivery.commit())
+```
+
+- `batch,durable` provide the manager. Set the actual `FiniteJobKind` at
+  admission, even for one-node Graphs. `async` adds cancellable waits.
+  The original Job lease, separately enrolled consumer and Agent grants are
+  distinct. Never substitute the producer's lease for an authenticated peer.
+- `aw_mcp_protocol::ResultProjection` fixes policy, operation, host timestamp
+  and serialized ceiling. `try_exact` returns `None` on size only. The pure
+  renderer must preserve each chunk; use its raw continuation, not text
+  length. Return the committed value unchanged. `fit` on the MCP projection
+  permits clipping and must not be used here.
+- Dropped projections give no credit. Commit records contiguous delivery,
+  not peer receipt, ACK or release. ACK offset zero needs delivery proof.
+  Omission means terminal Finish (including unread bytes); null is invalid.
+  `OutputAckCommitted` means cleanup failed **after** the logical ACK.
+- `aw_process::job_sink` (`job-output`) forwards into an existing Job writer.
+  For commands without a spool, `launch.capture(CaptureLimits::per_stream(n))`
+  takes `SpawnControl` at `spawn`. Record the returned PID before `wait` or
+  `stop`. Check **each** byte result as well as terminal and cleanup facts.
+  Only `Error::proves_no_start()` establishes a refused launch.
+
 ## Read retained Job output
 
 On a host advertising `jobs.read`, pass a Process ref directly or select a Graph node by its one-based coordinate. For a Process, choose `stdout`, `stderr` or `result`. A native file operation exposes `result`. The original Agent must hold the `jobs_read` grant and the original producer grants must still authorize the output. A different Agent can have permission to see the Job’s status while its output stays private.
@@ -1808,6 +1858,32 @@ let restored = session.with_session_policy(None)?;
   require validation. A corrected tool claim is never a ToolPolicy grant.
   Use `profile.selected_compaction()` for the selected model's defaults
   before installing a live menu.
+
+### Preflight exact results and requests
+
+- Implement `NativeToolApproval::check_receipt` to bound all mandatory results
+  **before** prompting. `ApprovalRequest::result_budget` uses the current
+  call's actual allowance. Recheck with the approved `ToolContext` before
+  mutation. `ToolOutput::require_exact` refuses incomplete output and accounts
+  for the model-visible error envelope. A complete error is not a success.
+- `Agent::load_history_with_requests(history, journal)` explicitly enrolls
+  a trusted `RequestJournal` with a stable scope and owner incarnation.
+  `start_planned_invocation` replaces, never supplements, the ordinary start.
+  Use `plan.request()`, `plan.context()` and `plan.remaining_bytes()` for the
+  exact text attempt. Move `plan.into_start()` into the same owner transaction
+  as the reservation. No network I/O or second transcript. Ordinary history
+  binding clears enrollment. Request-dependent journals must refuse plain
+  starts. No private continuations, media, resident/delegated execution,
+  compaction windows or exchange claims on this path.
+- In `Provider::invoke` require `call.require_admission()?`, match the
+  original selection, journal and owner, consume only that preparation,
+  then `call.revalidate()?` at physical dispatch. An identity alone is not
+  admission. Keep the original writer's possible-send marker and separate
+  physical receipts. Reconcile unknown outcomes rather than replaying.
+- `aw_agent_core::runtime` re-exports the kernel types used by the controller,
+  including `ActorMessage`, `MessageKind` and `ControlScope`.
+  `aw_control::json` (`json` feature) provides `size`, `size_within` and
+  bounded `to_vec` independently of the control wire protocol.
 
 ### Port a Rust host
 

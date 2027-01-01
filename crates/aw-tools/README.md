@@ -204,12 +204,28 @@ smaller tail or read defaults in the supplied schema. It uses those values
 in both built-in help and custom text variables. The host must enforce the
 same limits at execution; describing an operation grants no access.
 
+For standalone Jobs, `job-wire` adds `JobProfile::{limits, finite}`;
+`batch,durable` provide pinned `JobManager::resolve_read` and staged delivery.
+See [embedding finite Jobs](../../.agents/docs/SDK.md#embed-finite-jobs-without-an-agent).
+Read waits need `async`, not a transport or an Agent.
+
 ## Shared engine boundary
 
 The shared filesystem operations module owns canonical write, snapshot
 edit, copy, move and remove. Each operation acquires the original
 SecuredFilesystem lock and delegates publication to the one pinned
 Unix/Windows backend; AW no longer duplicates lifecycle orchestration.
+
+On admitted UTF-8, `read::select` returns a `TextWindow`. Its `line_spans`
+iterator borrows each raw line (including terminator) and logical payload.
+Byte offsets are window-relative. File admission and accounting stay upstream.
+
+For disclosure checks on a parsed mutation, call `Request::check_mutation`
+with the prepared backend and `request::MutationScope::AsRequested`. This
+shares execution's resolved access and extent checks but acquires no mutation
+lock, reads no payload and grants no authority. Canonical copy already
+includes subtrees. A reviewed preimage may need additional read authority;
+always keep the execution checks.
 
 Host policy may further narrow the shared engine without changing its semantics.
 AW does this through `LocalToolOptions::{limits,concurrency}`: schema/input ceilings,

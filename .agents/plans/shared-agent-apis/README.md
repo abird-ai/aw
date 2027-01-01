@@ -14,12 +14,12 @@ authoritative TurnJournal. Applications choose policy and own their effects.
 Use [aw-tools](../../../crates/aw-tools/README.md) as the model: small direct
 operations, typed facts, borrowed data and thin adapters.
 
-## Consumer API proposal
+## Consumer APIs
 
 [Embedding AW](CONSUMERS.md) covers exact pre-effect checks, finite Jobs
 and delivery, request-aware journals, command capture and authorized text
-and mutation helpers. Additive design; not a change to the current SDK or
-the [lifecycle holds](CONTINUITY.md).
+and mutation helpers. See the [SDK entry points](../../docs/SDK.md#preflight-exact-results-and-requests).
+Consumer migrations and [production lifecycle holds](CONTINUITY.md) are separate.
 
 ## Execution placement
 

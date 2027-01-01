@@ -49,11 +49,11 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 
 ### Consumer APIs
 
-- [x] [Proposed Rust shapes and migration paths](CONSUMERS.md) for Platform
-  and Dotlink. Design only; no dependency, source or consumer changes.
-- [ ] Pending design approval: exact receipt checks and finite Job projection
-  first; request-aware admission, Process, filesystem and API ergonomics next.
-  Keep consumer adoption and production lifecycle qualification independent.
+- [x] [Consumer contracts and migration paths](CONSUMERS.md) for Platform
+  and Dotlink. No downstream source or pin changes.
+- [x] AW exact receipt checks, finite Job parsing, pinned reads and staged
+  credit, request-aware journal, Process capture and sinks, filesystem
+  preflight, line spans, runtime exports and shared bounded JSON.
 
 ### Execution resources
 
@@ -141,12 +141,23 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 
 ### Consumer API checks
 
-- [ ] At implementation, reuse approval and provider fixtures for refusal
-  before intent, original writer and lost admission ACK; exercise finite
-  MCP delivery with a tight envelope, skipped node and unread gap. Cover
-  Process overflow, uncertain launch and scoped mutation with existing suites.
-- [ ] Verify reduced dependency graphs and real consumer builds at their
-  selected pins before claiming adoption. No live rollout implied.
+- [x] A1 locked/offline workspace: 3,659 passed, 26 ignored, no failures;
+  both worker programs, formatting, strict workspace Clippy, release checks
+  (8) and web tests (206) passed. Covered pre-approval refusal, lost start
+  ACK, tight timestamped MCP pages, skipped/replaced Jobs, delivery gaps,
+  Process overflow and resolved mutation checks.
+- [x] Reduced builds: Control without dependencies and with JSON only;
+  Tools Job wire and async manager separately; Process without Agent;
+  text Core and HTTP-free provider codecs. Control wire (35), finite
+  Tools (280) and Job-output Process (19, one ignored) suites overlap.
+- [x] After review: validated resident Job profiles, preserved Tools JSON
+  overflow errors and checked controller writer loss and uncertain launch.
+  Strict workspace and reduced Process Clippy, formatting, six library
+  suites (954 passed, 4 ignored) and Session residency passed. Not a second
+  full workspace run.
+- [ ] Verify real consumer builds and feature graphs at their selected pins
+  before claiming [adoption](CONSUMERS.md#what-would-qualify-adoption).
+  No live rollout implied.
 
 ### Local SDK mechanisms
 
