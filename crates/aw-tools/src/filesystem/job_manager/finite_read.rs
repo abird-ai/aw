@@ -228,6 +228,7 @@ impl<'a> RetainedStream<'a> {
                 let summary = output.spool.summary();
                 if output.released
                     || output.writer_finished
+                    || output.spool.output_failed()
                     || summary.truncated
                     || summary.retained_bytes > offset
                 {

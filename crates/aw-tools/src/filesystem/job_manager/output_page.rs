@@ -28,17 +28,46 @@ impl OutputPage {
             && self.offset.checked_add(represented as u64) == Some(self.retained_bytes)
     }
 
+    // A raw page or a live writer can end partway through a scalar. Inspect
+    // only the possible incomplete suffix, even after malformed interior bytes.
+    fn projectable(&self, encoding: JobReadEncoding) -> Result<&[u8], &'static str> {
+        let bytes = self.bytes.as_slice();
+        let end = self
+            .offset
+            .checked_add(bytes.len() as u64)
+            .ok_or("Job output continuation offset overflow")?;
+        if encoding == JobReadEncoding::Base64
+            || (end == self.retained_bytes && (self.writer_finished || self.truncated))
+        {
+            return Ok(bytes);
+        }
+        let tail = bytes.len().saturating_sub(3);
+        let Some(i) = bytes[tail..].iter().rposition(|&b| b >= 0xc0) else {
+            return Ok(bytes);
+        };
+        let start = tail + i;
+        if std::str::from_utf8(&bytes[start..]).is_err_and(|e| e.error_len().is_none()) {
+            if start == 0 {
+                return Err(
+                    "incomplete UTF-8 scalar; retry with a larger Job output page or base64",
+                );
+            }
+            return Ok(&bytes[..start]);
+        }
+        Ok(bytes)
+    }
+
     /// Try the entire page first: a final page may omit continuation metadata.
+    /// No fit if a nonempty text page contains only a partial scalar.
     /// Probes must be pure. Credit only the returned raw byte count.
     pub fn fit<T, E>(
         &self,
         encoding: JobReadEncoding,
         mut project: impl FnMut(OutputChunk<'_>) -> Result<Option<T>, E>,
     ) -> Result<Option<(T, usize)>, E> {
-        let bytes = &self.bytes;
-        if self.offset.checked_add(bytes.len() as u64).is_none() {
+        let Ok(bytes) = self.projectable(encoding) else {
             return Ok(None);
-        }
+        };
         let mut try_prefix = |len: usize| {
             let data = match encoding {
                 JobReadEncoding::Base64 => std::borrow::Cow::Owned(STANDARD.encode(&bytes[..len])),
@@ -59,22 +88,20 @@ impl OutputPage {
             let mid = low + (high - low) / 2;
             let mut n = mid;
             if encoding == JobReadEncoding::Text {
-                // Advance past one whole scalar (or one lossy replacement).
-                // A valid UTF-8 prefix can end at most three bytes later.
-                if let Err(error) = std::str::from_utf8(&bytes[..mid]) {
-                    let mut start = error.valid_up_to();
-                    for chunk in bytes[start..].utf8_chunks() {
-                        if start + chunk.valid().len() >= mid {
-                            while !chunk.valid().is_char_boundary(n - start) {
-                                n += 1;
-                            }
-                            break;
+                // At most three bytes on either side can belong to the
+                // scalar (or lossy replacement) straddling this probe.
+                let mut start = mid.saturating_sub(3);
+                for chunk in bytes[start..bytes.len().min(mid + 3)].utf8_chunks() {
+                    if start + chunk.valid().len() >= mid {
+                        while !chunk.valid().is_char_boundary(n - start) {
+                            n += 1;
                         }
-                        start += chunk.valid().len() + chunk.invalid().len();
-                        if start >= mid {
-                            n = start;
-                            break;
-                        }
+                        break;
+                    }
+                    start += chunk.valid().len() + chunk.invalid().len();
+                    if start >= mid {
+                        n = start;
+                        break;
                     }
                 }
             }
@@ -99,10 +126,7 @@ impl OutputPage {
     ) -> Result<(String, usize), &'static str> {
         const MORE: &str = "more offset=";
         let budget = budget.get();
-        let bytes = &self.bytes;
-        self.offset
-            .checked_add(bytes.len() as u64)
-            .ok_or("Job output continuation offset overflow")?;
+        let bytes = self.projectable(encoding)?;
         let truncated = if self
             .capture()
             .is_some_and(|capture| capture.exact_total().is_none())
@@ -233,6 +257,26 @@ mod tests {
                 .unwrap(),
             ("eA==".into(), 1)
         );
+    }
+
+    #[test]
+    fn raw_pages_defer_split_scalars_but_preserve_lossy_eof() {
+        let mut raw = page(b"\xffa\xf0\x9f");
+        raw.retained_bytes += 2;
+        let fit = |page: &OutputPage, encoding| {
+            page.fit(encoding, |chunk| Ok::<_, ()>(Some(chunk.data.to_owned())))
+                .unwrap()
+        };
+        assert_eq!(fit(&raw, JobReadEncoding::Text), Some(("�a".into(), 2)));
+        let budget = SerializedResultBytes::new(64).unwrap();
+        assert_eq!(raw.render(JobReadEncoding::Text, budget).unwrap().1, 2);
+        assert_eq!(fit(&raw, JobReadEncoding::Base64).unwrap().1, 4);
+
+        let mut live = page(b"\xf0\x9f");
+        live.writer_finished = false;
+        assert_eq!(fit(&live, JobReadEncoding::Text), None);
+        live.writer_finished = true;
+        assert_eq!(fit(&live, JobReadEncoding::Text), Some(("�".into(), 2)));
     }
 
     #[test]

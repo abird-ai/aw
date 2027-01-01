@@ -564,6 +564,12 @@ impl OutputStore {
         }
         .map_err(|_| Error::OutputFailure)
     }
+    fn output_failed(&self) -> bool {
+        match self {
+            Self::File(spool) => spool.output_failed(),
+            Self::Memory(spool) => spool.output_failed(),
+        }
+    }
     fn mark_writer_failed(&mut self) {
         match self {
             Self::File(spool) => spool.mark_writer_failed(),
@@ -3556,11 +3562,11 @@ impl JobManager {
         let output = self.output_handle(id, coordinate, stream)?;
         let mut output = output.lock().map_err(|_| Error::Poisoned)?;
         output.spool.mark_writer_failed();
+        #[cfg(feature = "async")]
+        output.signal();
         if observed_after_failure != 0 {
             output.spool.observe_after_failure(observed_after_failure)?;
         }
-        #[cfg(feature = "async")]
-        output.signal();
         Ok(())
     }
 
@@ -4103,14 +4109,10 @@ impl JobManager {
         through: u64,
     ) -> Result<OutputAck, Error> {
         self.with_known_output_mutation(id, coordinate, stream, |managed, output| {
-            let consumer = matches!(owner, AckOwner::Consumer(_, _));
             let owner = owner.resolve(managed)?;
             let current = output.owners.get(&owner).ok_or(Error::InvalidOutput)?;
-            // An explicit Finish can release unread bytes. Even after physical
-            // compaction a new consumer Through still needs its own delivery.
-            if (consumer || !output.released)
-                && (!current.delivered_once || through > current.delivered_through)
-            {
+            // Finish can discard unread bytes. Release never extends delivery.
+            if !current.delivered_once || through > current.delivered_through {
                 return Err(Error::InvalidOutput);
             }
             if let Some(ack) = output.released_ack(owner, through)? {
@@ -7874,15 +7876,19 @@ mod tests {
             .finish_output_for_owner("known-mixed", None, None, owner)
             .unwrap();
         assert!(!again.changed && again.released);
-        assert_eq!(
-            manager.acknowledge_delivered_output("known-mixed", 1, OutputStream::Result, owner, 4),
-            Ok(OutputAck {
-                outstanding: Default::default(),
-                changed: false,
-                released: true
-            }),
-            "a terminal Finish must preserve the legitimate owner's replay history"
-        );
+        for offset in [0, 4] {
+            assert_eq!(
+                manager.acknowledge_delivered_output(
+                    "known-mixed",
+                    1,
+                    OutputStream::Result,
+                    owner,
+                    offset
+                ),
+                Err(Error::InvalidOutput),
+                "Finish did not deliver the discarded result"
+            );
+        }
         assert_eq!(
             manager.acknowledge_delivered_output(
                 "known-mixed",
@@ -8003,18 +8009,45 @@ mod tests {
     fn failed_writer_drain_accounts_bytes_without_repeated_change_wakes() {
         let (manager, owner) = claimed_output_job("writer-failure-watch", 64);
         manager
-            .attach_output_memory("writer-failure-watch", 1, OutputStream::Stdout, [owner])
+            .attach_output_memory("writer-failure-watch", 1, OutputStream::Result, [owner])
             .unwrap();
         let writer = manager
-            .output_writer("writer-failure-watch", 1, OutputStream::Stdout)
+            .output_writer("writer-failure-watch", 1, OutputStream::Result)
             .unwrap();
+        manager
+            .set_finite_kind("writer-failure-watch", FiniteJobKind::Graph)
+            .unwrap();
+        let ReadTarget::Stream(stream) = manager
+            .resolve_read_parts(
+                "writer-failure-watch",
+                Some(1),
+                None,
+                ShellNodeDefault::Result,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
         let mut watch = manager.subscribe_changes("writer-failure-watch").unwrap();
         watch.borrow_and_update();
         assert_eq!(writer.append(b"abc").unwrap(), 3);
         assert!(watch.has_changed().unwrap());
         watch.borrow_and_update();
 
+        assert!(!stream.ready(3).unwrap());
         writer.mark_failed().unwrap();
+        assert!(
+            stream.ready(3).unwrap(),
+            "failed output cannot grow while draining"
+        );
+        assert!(matches!(
+            stream.stage(
+                owner,
+                OutputPosition::Absolute(3),
+                crate::budget::RawPageBytes::new(1).unwrap()
+            ),
+            Err(Error::OutputFailure)
+        ));
         assert!(
             watch.has_changed().unwrap(),
             "first output failure must notify readers"
@@ -8030,7 +8063,7 @@ mod tests {
             writer.observe_after_failure(5).unwrap();
         }
         let (summary, finished) = manager
-            .output_summary("writer-failure-watch", 1, OutputStream::Stdout)
+            .output_summary("writer-failure-watch", 1, OutputStream::Result)
             .unwrap();
         assert_eq!((summary.retained_bytes, summary.total_bytes), (3, 83));
         assert!(!finished, "the writer is still draining");
@@ -8044,7 +8077,7 @@ mod tests {
             manager.acknowledge_delivered_output(
                 "writer-failure-watch",
                 1,
-                OutputStream::Stdout,
+                OutputStream::Result,
                 owner,
                 3
             ),

@@ -382,6 +382,11 @@ impl BoundedMemorySpool {
         self.failed = true;
     }
 
+    #[cfg(feature = "batch")]
+    pub(crate) fn output_failed(&self) -> bool {
+        self.failed
+    }
+
     pub fn finish_writer(&mut self) -> Result<(), SpoolError> {
         if self.closed {
             return Err(SpoolError::AlreadyClosed);
