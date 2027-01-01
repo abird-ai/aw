@@ -339,11 +339,11 @@ impl LineMatcher {
         Ok(Self(regex))
     }
     /// One primary per matching logical line. Cancellation is terminal, not EOF.
-    pub fn matches<'a>(
+    pub fn matches<'a, 'text: 'a>(
         &'a self,
-        text: &'a str,
-        stop: &'a dyn Fn() -> bool,
-    ) -> impl Iterator<Item = Result<GrepLine<'a>, crate::read::ReadError>> + 'a {
+        text: &'text str,
+        stop: &'a (impl Fn() -> bool + ?Sized),
+    ) -> impl Iterator<Item = Result<GrepLine<'text>, crate::read::ReadError>> + 'a {
         let mut rows = text.lines().enumerate();
         let mut done = false;
         std::iter::from_fn(move || {

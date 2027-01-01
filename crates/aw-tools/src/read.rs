@@ -157,10 +157,7 @@ fn check_window(first: usize, lines: usize, cap: usize) -> Result<(), ReadError>
     }
     Ok(())
 }
-fn check_prefix(bytes: usize, more: bool, stop: &dyn Fn() -> bool) -> Result<(), ReadError> {
-    if more && stop() {
-        return Err(ReadError::Cancelled);
-    }
+fn check_prefix(bytes: usize, more: bool) -> Result<(), ReadError> {
     if more && bytes == 0 {
         return Err(ReadError::Limit("one line exceeds tool byte limit"));
     }
@@ -183,7 +180,7 @@ pub fn select<'a>(
     first: usize,
     lines: usize,
     max_bytes: usize,
-    stop: &dyn Fn() -> bool,
+    stop: &(impl Fn() -> bool + ?Sized),
 ) -> Result<TextWindow<'a>, ReadError> {
     check_window(first, lines, max_bytes)?;
     let mut start = 0;
@@ -200,10 +197,8 @@ pub fn select<'a>(
             max_bytes - (end - start)
         };
         let tail = &text.as_bytes()[end..];
-        let take = tail[..cap.min(tail.len())]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(tail.len(), |i| i + 1);
+        let take =
+            memchr::memchr(b'\n', &tail[..cap.min(tail.len())]).map_or(tail.len(), |i| i + 1);
         if take > cap {
             if skip != 0 {
                 return Err(ReadError::Limit(
@@ -223,11 +218,11 @@ pub fn select<'a>(
     if stop() {
         return Err(ReadError::Cancelled);
     }
-    if first != 1 && start == text.len() || skip != 0 {
+    if first != 1 && start == text.len() {
         return Err(ReadError::Denied("read offset is past the end of file"));
     }
     let has_more = end < text.len();
-    check_prefix(end - start, has_more, stop)?;
+    check_prefix(end - start, has_more)?;
     Ok(TextWindow {
         raw: &text[start..end],
         first,
@@ -295,7 +290,10 @@ pub fn window(
         output.extend_from_slice(prefix.as_bytes());
         output.extend_from_slice(&line);
     }
-    check_prefix(output.len(), has_more, stop)?;
+    if has_more && stop() {
+        return Err(ReadError::Cancelled);
+    }
+    check_prefix(output.len(), has_more)?;
     let text =
         String::from_utf8(output).map_err(|_| ReadError::Denied("file is not UTF-8 text"))?;
     Ok((text, has_more))

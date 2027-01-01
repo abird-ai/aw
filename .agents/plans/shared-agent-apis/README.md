@@ -164,16 +164,16 @@ pub struct TextWindow<'a> {
 }
 pub fn select<'a>(
     text: &'a str, first: usize, lines: usize, max_bytes: usize,
-    stop: &dyn Fn() -> bool,
+    stop: &(impl Fn() -> bool + ?Sized),
 ) -> Result<TextWindow<'a>, ReadError>;
 
 // aw_tools::search
 impl LineMatcher {
     pub fn literal(pattern: &str) -> Result<Self, QueryError>;
     pub fn regex(pattern: &str, ignore_case: bool) -> Result<Self, QueryError>;
-    pub fn matches<'a>(
-        &'a self, text: &'a str, stop: &'a dyn Fn() -> bool,
-    ) -> impl Iterator<Item = Result<GrepLine<'a>, ReadError>> + 'a;
+    pub fn matches<'a, 'text: 'a>(
+        &'a self, text: &'text str, stop: &'a (impl Fn() -> bool + ?Sized),
+    ) -> impl Iterator<Item = Result<GrepLine<'text>, ReadError>> + 'a;
 }
 ```
 
