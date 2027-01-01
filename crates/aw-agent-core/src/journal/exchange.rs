@@ -203,7 +203,8 @@ fn receipts(turn: &Turn, entries: &[JournalEntry]) -> Result<()> {
             return Err(INVALID);
         };
         declarations.validate()?;
-        if *ordinal as usize != i + 1
+        if declarations.count == 0
+            || *ordinal as usize != i + 1
             || invocation.ordinal != *ordinal
             || invocation.identity != *identity
             || invocation.tool_declarations != Some(*declarations)

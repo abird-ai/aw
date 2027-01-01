@@ -16,7 +16,6 @@ impl Agent {
             || self.turn_context_program().is_some()
             || !self.context_blocks().is_empty()
             || self.needs_reconciliation()
-            || self.persistence_fault
             || self.options.retry.pre_dispatch_retries != 0
             || journal.retry_tool_turn().is_some()
             || journal.wants_retry_projection()
@@ -69,10 +68,21 @@ impl Agent {
         if owner.head(expected.turn)? != expected.head {
             return Err(INVALID);
         }
-        let claim = tokio::select! {biased;
-            _=cancel.cancelled()=>return Err(Error::Cancelled),
-            result=owner.claim(expected,operation)=>result?,
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let claim = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            result = owner.claim(expected, operation) => result,
         };
+        let claim = claim.inspect_err(|error| {
+            // An interrupted handoff may already have fenced the old writer.
+            self.persistence_fault |= matches!(
+                error,
+                Error::Cancelled | Error::Timeout | Error::Storage(_) | Error::StorageDetail(_)
+            );
+        })?;
         if claim.binding.reference() != expected
             || claim.binding.operation() != operation
             || self.journal_owner_incarnation() != Some(claim.binding.incarnation())
@@ -82,6 +92,7 @@ impl Agent {
                 .iter()
                 .any(|i| &i.identity != selected.identity())
         {
+            self.persistence_fault = true;
             return Err(INVALID);
         }
         let input = (
@@ -89,7 +100,7 @@ impl Agent {
             claim.source.clone(),
             Some(Box::new(claim)),
         );
-        Box::pin(self.generate_inner(
+        let result = Box::pin(self.generate_inner(
             selected,
             input,
             cancel.cancelled(),
@@ -97,8 +108,10 @@ impl Agent {
             None,
             &TurnOptions::default(),
         ))
-        .await
-        .map(Generation::into_turn)
+        .await;
+        // A claimed Turn can also fail before the driver reaches admission.
+        self.persistence_fault |= result.is_err();
+        result.map(Generation::into_turn)
     }
 }
 
@@ -134,6 +147,7 @@ pub(super) fn fold(machine: &mut TurnMachine, prefix: &Turn) -> Result<()> {
 pub(crate) struct Cursor<'a> {
     pub(super) owner: &'a dyn ExchangeJournal,
     scope: InvocationScope,
+    deadline: Instant,
     grants: Vec<tool::CapturedToolGrant>,
     claimed: Option<ExchangeBinding>,
     pub(super) pending: bool,
@@ -142,6 +156,7 @@ impl<'a> Cursor<'a> {
     pub(super) fn new(
         owner: &'a dyn ExchangeJournal,
         scope: InvocationScope,
+        deadline: Instant,
         grants: Vec<tool::CapturedToolGrant>,
         claim: Option<&ClaimedExchange>,
     ) -> Result<Self> {
@@ -157,6 +172,7 @@ impl<'a> Cursor<'a> {
         Ok(Self {
             owner,
             scope,
+            deadline,
             grants,
             claimed: claim.map(|c| c.binding.clone()),
             pending: claim.is_some(),
@@ -183,6 +199,10 @@ impl<'a> Cursor<'a> {
             self.owner.revalidate(binding)?;
         } else if context.ordinal != 1 {
             return Err(INVALID);
+        }
+        // A ready future can win a timeout after slow admission or transport setup.
+        if Instant::now() >= self.deadline {
+            return Err(Error::Timeout);
         }
         Ok(())
     }
@@ -225,7 +245,6 @@ impl<F> services::Services<'_, F> {
         if round == 0 {
             return Ok(None);
         }
-        cursor.pending = true;
         let policy = &agent.tool_policy;
         let prefix = &self.turn;
         if self.provider_attempt_ordinal != round
@@ -304,6 +323,9 @@ impl<F> services::Services<'_, F> {
         let binding = match cursor.claimed.take() {
             Some(binding) => binding,
             None => {
+                // A local veto still settles the live Turn. Only crossing the
+                // durable seal boundary can leave a second claimant in play.
+                cursor.pending = true;
                 cursor
                     .owner
                     .seal(Successor {

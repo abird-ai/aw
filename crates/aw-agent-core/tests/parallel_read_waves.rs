@@ -2730,7 +2730,12 @@ mod exchange {
             self.0.invoke(call, out)
         }
     }
-    fn open(owner: &Arc<Owner>, proof: &Arc<Proof>, requests: &Requests) -> Result<Agent> {
+    fn open(
+        owner: &Arc<Owner>,
+        proof: &Arc<Proof>,
+        requests: &Requests,
+        behavior: Behavior,
+    ) -> Result<Agent> {
         let mut policy = ToolPolicy::default();
         policy.permit_host(PrincipalId::new("local")?, "lookup", &ToolEffect::Read)?;
         let mut agent = Agent::builder(
@@ -2746,7 +2751,7 @@ mod exchange {
             Arc::new(FixtureTool {
                 name: "lookup".into(),
                 effect: ToolEffect::Read,
-                behavior: Behavior::Immediate,
+                behavior,
                 proof: proof.clone(),
             }),
             ComponentVersion::new("lookup-v1", 1)?,
@@ -2767,7 +2772,7 @@ mod exchange {
             });
             let proof = Arc::new(Proof::default());
             let requests = Requests::default();
-            let mut agent = open(&owner, &proof, &requests)?;
+            let mut agent = open(&owner, &proof, &requests, Behavior::Immediate)?;
             let original = prompt(&mut agent);
             tokio::pin!(original);
             if !interrupt {
@@ -2782,7 +2787,7 @@ mod exchange {
                 let ExchangeStatus::Sealed(reference) = owner.inspect(1).await? else {
                     panic!()
                 };
-                let mut fresh = open(&owner, &proof, &requests)?;
+                let mut fresh = open(&owner, &proof, &requests, Behavior::Immediate)?;
                 let selected = fresh.default_selection()?;
                 let cancel = CancellationToken::new();
                 cancel.cancel();
@@ -2813,7 +2818,7 @@ mod exchange {
                     assert_eq!(result?, *live.as_ref().unwrap())
                 }
                 assert_eq!(owner.inspect(1).await?, ExchangeStatus::Advanced);
-                let mut other = open(&owner, &proof, &requests)?;
+                let mut other = open(&owner, &proof, &requests, Behavior::Immediate)?;
                 let selected = other.default_selection()?;
                 assert!(other
                     .continue_exchange(
@@ -2843,6 +2848,24 @@ mod exchange {
     }
 
     #[tokio::test]
+    async fn unsuccessful_reads_settle_without_opening_a_claim() -> Result<()> {
+        let owner = Arc::new(Owner::default());
+        let mut agent = open(
+            &owner,
+            &Arc::default(),
+            &Requests::default(),
+            Behavior::ErrorOutput,
+        )?;
+        let turn = prompt(&mut agent).await?;
+        assert_eq!(turn.outcome, Outcome::Failed);
+        assert!(!agent.needs_reconciliation());
+        let row = owner.row.lock().unwrap();
+        assert_eq!((row.starts, row.finishes), (1, 1));
+        assert!(row.seal.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn revoked_read_cannot_disclose_or_rearm_the_group() -> Result<()> {
         let owner = Arc::new(Owner {
             interrupt: true,
@@ -2850,7 +2873,7 @@ mod exchange {
         });
         let proof = Arc::new(Proof::default());
         let requests = Requests::default();
-        let mut agent = open(&owner, &proof, &requests)?;
+        let mut agent = open(&owner, &proof, &requests, Behavior::Immediate)?;
         tokio::select! {
             t=prompt(&mut agent)=>panic!("expected seal: {t:?}"),
             _=owner.sealed.notified()=>{}
@@ -2858,7 +2881,7 @@ mod exchange {
         let ExchangeStatus::Sealed(reference) = owner.inspect(1).await? else {
             panic!()
         };
-        let mut fresh = open(&owner, &proof, &requests)?;
+        let mut fresh = open(&owner, &proof, &requests, Behavior::Immediate)?;
         let selected = fresh.default_selection()?;
         fresh.revoke_registered_source_tool(
             &PrincipalId::new("local")?,
@@ -2875,6 +2898,7 @@ mod exchange {
             )
             .await
             .is_err());
+        assert!(fresh.needs_reconciliation());
         assert_eq!(owner.inspect(1).await?, ExchangeStatus::Claimed);
         assert!(owner.claim(&reference, "restart").await.is_err());
         assert_eq!(proof.effects.load(Ordering::SeqCst), 2);

@@ -2832,6 +2832,7 @@ impl Agent {
             Some(Box::new(exchange::Cursor::new(
                 owner,
                 self.journal_scope()?.ok_or(journal::exchange::INVALID)?,
+                deadline,
                 grants,
                 resume.as_deref(),
             )?))
