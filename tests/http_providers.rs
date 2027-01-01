@@ -430,6 +430,11 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
     )?
     .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
     let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "fixture")).build()?;
+    #[cfg(feature = "web")]
+    agent.set_session_executor(Some(Arc::new(aw::session_process::SessionProcess::new(
+        env!("CARGO_BIN_EXE_aw").into(),
+        false,
+    )?)));
     let video = include_bytes!("../examples/sdk-client/fixtures/pixel.webm");
     let options = TurnOptions {
         parts: vec![PromptPart::Media(
@@ -1165,7 +1170,7 @@ async fn agent_reuses_session_worker_and_survives_its_death_without_replay() {
         .env("TMPDIR", &root)
         .current_dir(&root)
         .stdin(Stdio::null())
-        .args(["agent", "--session-execution", "process", "--server-socket"])
+        .args(["agent", "--server-socket"])
         .arg(&socket)
         .arg("--state-dir")
         .arg(root.join("state"))
@@ -1701,6 +1706,11 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
 
     let http = HttpProvider::new(profile, Duration::from_secs(3))?;
     let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
+    #[cfg(feature = "web")]
+    agent.set_session_executor(Some(Arc::new(aw::session_process::SessionProcess::new(
+        env!("CARGO_BIN_EXE_aw").into(),
+        false,
+    )?)));
     for generation in [current, reset] {
         options = options.with_generation(generation);
         let turn = agent

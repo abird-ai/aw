@@ -741,7 +741,7 @@ mod tests {
             ..
         } = a.command
         {
-            assert_eq!(session_execution, crate::SessionExecution::SERVER_DEFAULT);
+            assert_eq!(session_execution, crate::SessionExecution::Process);
             assert!(!listen.ip().is_loopback());
         } else {
             panic!("wrong command")

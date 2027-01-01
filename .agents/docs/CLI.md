@@ -14,16 +14,15 @@ This is a breaking source change; release/version decisions and unfinished quali
 `aw agent` (alias `aw serve`), `aw web` and `aw team serve` accept
 `--session-execution` at launch. The owner keeps the listener, credentials and Store.
 
-- `in-process` (default): run directly. Use this for writes, shell, Jobs,
-  policy hooks, media and other unsupported worker contracts.
-- `process`: start a private worker on first use and reuse it across successful
-  Turns. Separates crashes, **not** OS permissions.
+- `process` (default): start a private worker per Session on first use.
+  Reuse it across successful Turns. Isolates crashes, not OS permissions.
+- `in-process`: run directly, as ordinary CLI, RPC and SDK calls still do.
 - `sandboxed-process`: require the Linux Compute profile. No fallback.
 
-For example, add `--session-execution process --tools-mode off` to an
-otherwise configured `aw agent` invocation. Start with text prompts. Check
+For example, use `aw agent --session-execution in-process` to opt out. Check
 [worker support](../plans/shared-agent-apis/EXECUTION.md#current-support)
-before enabling Tools: an unsupported offer rejects the Turn before inference.
+before installing extra Tools. Unsupported offers and exhausted worker
+capacity reject the Turn before inference.
 After worker loss, inspect the original receipt and effects. The listener can
 stay up even though the affected Session needs reactivation. Do not replay
 an interrupted request just because the worker stopped.

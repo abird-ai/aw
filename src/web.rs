@@ -1005,18 +1005,28 @@ where
     app.0.shutdown.cancel();
     watchdog.abort();
     shutdown_browser_resources(&app).await;
-    // Give cancellation a bounded chance to settle its journal. A subsequent
-    // owner recovers anything still marked running; never replay it here.
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        let busy = lock(&app.0.session.state).running.is_some();
-        if !busy || Instant::now() >= until {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let retired = retire_session(&app).await;
     served?;
-    Ok(())
+    retired
+}
+
+// Wait for journal settlement before closing a quiescent lease, including
+// a shared read-only draft. Never turn a timeout into apparent clean shutdown.
+async fn retire_session(app: &AppState) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let session = &app.0.session;
+        while lock(&session.state).running.is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let draft = lock(&session.state).draft_agent.clone();
+        let retired = session.agent.lock().await.retire_session_worker().await;
+        if let Some(draft) = draft {
+            draft.lock().await.retire_session_worker().await?;
+        }
+        retired
+    })
+    .await
+    .map_err(|_| Error::Timeout)?
 }
 
 /// Single-user owner UI without pairing. Every client that can reach the
@@ -1630,16 +1640,7 @@ where
     // Joined ownership includes Control work whose client disconnected during dispatch.
     let retired = retire_local_control(app.0.local_control.clone().write_owned().await).await;
     shutdown_browser_resources(&app).await;
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        if lock(&app.0.session.state).running.is_none() || Instant::now() >= until {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    // Dropping listeners/connections does not replay pending external effects.
-    // The next owner recovers an unfinished journal using the existing rules.
-    outcome.and(retired)
+    outcome.and(retired).and(retire_session(&app).await)
 }
 
 #[cfg(target_os = "linux")]

@@ -18,8 +18,9 @@ operations, typed facts, borrowed data and thin adapters.
 
 [Runtime scope and target design](EXECUTION.md) · [Rollout](TODO.md#execution-placement)
 
-The direct path is still the default. Opt into private workers with
-`--session-execution process` or `sandboxed-process` on the server commands.
+The CLI server commands default to one private process per active Session.
+Ordinary CLI, SDK and RPC calls remain direct. Use `--session-execution`
+to override server placement explicitly.
 See [current support](EXECUTION.md#current-support) before selecting a Toolset.
 Unsupported bindings fail closed; a process by itself is not a sandbox.
 Signal cancellation and let the driver settle. On loss, inspect the original

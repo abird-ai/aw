@@ -4159,19 +4159,29 @@ let launcher = Arc::new(SessionProcess::new(executable, false)?); // process onl
 agent.set_session_executor(Some(launcher.clone()));
 ```
 
-The stock `aw` image supports a [limited Tool set](../plans/shared-agent-apis/EXECUTION.md#current-support).
+The CLI server commands use private processes by default. The stock
+`aw` image supports [native and selected external Tools](../plans/shared-agent-apis/EXECUTION.md#current-support).
 For linked Tools, dispatch `run_worker_with` before normal startup in your
 executable. Install the same validated contract at both ends. A Tool closure,
 live grant or journal cannot be sent to a worker. Keep provider credentials,
 approval and authoritative settlement with the host.
 
 Use [the Session example](../../tests/session_residency.rs) for private
-workers and independently placed stateless Reads on a direct Agent. Use
+workers, reviewed native effects, typed State and independently placed
+stateless Reads on either a direct or a resident Agent. Bind prepared
+independent routes with `bind_route` before activation. Use
 [the group example](../../crates/aw-host/tests/component_workers.rs) for
 explicit sharing. A shared process also shares its failure boundary.
 A Tool bound with `Placement::per_agent` owns a private team: use a new
 builder and binding for each Agent. `fresh_execution_identity()` rejects
 those registrations instead of silently sharing them.
+
+One lazy broker runtime per host process reserves up to 32 worker processes
+and 128 lanes across private Sessions, Agent groups and compute teams.
+`with_capacity` can impose a tighter Session budget. Share a launcher across
+controllers. Call `agent.retire_session_worker().await?` when retiring a
+quiescent Session; private retirement waits for reap, group retirement for
+the member close acknowledgement. Drop initiates retirement without waiting.
 
 Let an admitted Turn settle after signalling cancellation. Dropping its
 driver instead leaves the Session fenced. If `agent.residence_lost()` is

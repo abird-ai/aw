@@ -771,7 +771,7 @@ pub(crate) enum SessionExecution {
 
 #[cfg(feature = "web")]
 impl SessionExecution {
-    pub(crate) const SERVER_DEFAULT: Self = Self::InProcess;
+    pub(crate) const SERVER_DEFAULT: Self = Self::Process;
 
     fn child(self) -> aw_host::execution::Child {
         use aw_host::execution::{Child, SandboxProfile, Worker};
@@ -10872,7 +10872,10 @@ fn main() -> ExitCode {
             _ => None,
         };
         if let Some(sandboxed) = sandboxed {
-            return match aw::session_process::run_worker(sandboxed) {
+            return match aw::session_process::run_worker_with(
+                sandboxed,
+                &aw_mcp::WithMcpTools(aw_tools_adapter::resident::NativeImage),
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::FAILURE,
             };
@@ -13515,7 +13518,11 @@ mod phase54_cli_tests {
                 Some(TopCommand::Web { args }) => args.into_run().session_execution,
                 _ => panic!("expected server launch"),
             };
-            assert_eq!(mode(&["aw", role]), SessionExecution::SERVER_DEFAULT);
+            assert_eq!(mode(&["aw", role]), SessionExecution::Process);
+            assert_eq!(
+                mode(&["aw", role, "--session-execution", "in-process"]),
+                SessionExecution::InProcess,
+            );
             assert_eq!(
                 mode(&["aw", role, "--session-execution", "sandboxed-process"]),
                 SessionExecution::SandboxedProcess,

@@ -165,20 +165,15 @@ where
         .await;
     shutdown(&team);
     watchdog.abort();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let busy = team
-            .0
+    let retired = futures_util::future::join_all(
+        team.0
             .entries
             .iter()
-            .any(|e| lock(&e.app.0.session.state).running.is_some());
-        if !busy || Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+            .map(|entry| super::retire_session(&entry.app)),
+    )
+    .await;
     result?;
-    Ok(())
+    retired.into_iter().collect()
 }
 fn revoke_member_delegations(team: &TeamState, entry: &Entry) {
     revoke_delegations(&entry.app);

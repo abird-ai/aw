@@ -481,16 +481,18 @@ impl BoundAgentDriver {
                 if ready_tx.send(Ok(())).is_err() {
                     return withdrawal.clear();
                 }
+                let mut agent = agent;
                 let driven = drive(
-                    agent,
+                    &mut agent,
                     selection,
                     worker_close,
                     worker_wake,
                     receiver,
-                    runtime,
+                    &runtime,
                 );
+                let retired = runtime.block_on(agent.retire_session_worker());
                 let withdrawn = withdrawal.clear();
-                driven.and(withdrawn)
+                driven.and(retired).and(withdrawn)
             });
         let worker = match spawned {
             Ok(worker) => worker,
@@ -1101,12 +1103,12 @@ impl LiveAgentSignals {
 }
 
 fn drive(
-    mut agent: Agent,
+    agent: &mut Agent,
     selection: ProviderSelection,
     close: Arc<RootAgentClose>,
     wake: Arc<DriverWake>,
     receiver: mpsc::Receiver<DriverCommand>,
-    runtime: tokio::runtime::Runtime,
+    runtime: &tokio::runtime::Runtime,
 ) -> Result<()> {
     struct RejectOnExit<'a> {
         receiver: &'a mpsc::Receiver<DriverCommand>,
@@ -1183,7 +1185,9 @@ fn drive(
     let mut queue_work = None;
     let mut source_at = Instant::now();
     loop {
-        if wake.stopping.load(Ordering::Acquire) && !wake.control.is_closing() {
+        if (wake.stopping.load(Ordering::Acquire) || agent.residence_lost())
+            && !wake.control.is_closing()
+        {
             return Ok(());
         }
         if wake.source_clock_dirty.swap(false, Ordering::AcqRel) || source_at <= Instant::now() {
@@ -1231,6 +1235,11 @@ fn drive(
                     return closed.map(|_| ());
                 }
                 break;
+            }
+            // A lost generation withdraws its exact live owner. Only a
+            // new, authorized activation may resume Pending work.
+            if agent.residence_lost() {
+                return Ok(());
             }
             // Drop retired and candidate handles outside admission (including on errors).
             // Ordinary wakes and claims allocate nothing here.
@@ -1312,15 +1321,13 @@ fn drive(
                     match command.operation {
                         HarnessOperation::Install(selected, reply) => {
                             let _ = reply.send(context.and_then(|context| {
-                                harnesses.restore_with_preparation(
-                                    &context, &selected, prepared, &mut agent,
-                                )
+                                harnesses
+                                    .restore_with_preparation(&context, &selected, prepared, agent)
                             }));
                         }
                         HarnessOperation::Activate { activation, reply } => {
                             let _ = reply.send(context.and_then(|context| {
-                                harnesses
-                                    .resume_activation(&context, activation, prepared, &mut agent)
+                                harnesses.resume_activation(&context, activation, prepared, agent)
                             }));
                         }
                     }
@@ -1359,7 +1366,7 @@ fn drive(
                     selected.revalidate()?;
                     close
                         .owner
-                        .verify_queue_driver(&agent, selected.identity())?;
+                        .verify_queue_driver(agent, selected.identity())?;
                     if scoped && !selected.same_selection(&selection) {
                         return Err(Error::Denied("child driver provider selection changed"));
                     }
@@ -1373,7 +1380,7 @@ fn drive(
                         let selected = installed.as_ref().unwrap_or(&selection);
                         close
                             .owner
-                            .admit_for_driver(&agent, selected.identity(), input)
+                            .admit_for_driver(agent, selected.identity(), input)
                             .and_then(|claim| claim.try_map(|permit| Ok((installed, permit))))
                     }
                     Err(error) => aw_store::QueueAdmission::preclaim_error(error),
@@ -1445,7 +1452,7 @@ fn drive(
             drop(native_custody);
             let ran = runtime.block_on(async {
                 let turn = close.owner.run_once_selected_with_cancel(
-                    &mut agent,
+                    agent,
                     turn_selection.as_ref().unwrap_or(&selection),
                     token,
                     |_| Ok(()),

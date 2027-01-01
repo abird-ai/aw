@@ -1,10 +1,10 @@
 # Where Agents, Tools and extensions run
 
-**Opt-in implementation; default cutover on hold.** [Rollout](TODO.md#execution-placement) · [Cutover criteria](#cutover-criteria).
+**Server CLI default: one private process per active Session.** [Rollout](TODO.md#execution-placement) · [Cutover criteria](#cutover-criteria).
 
 ## Current support
 
-- Existing defaults: in-process everywhere. `aw agent` / `aw serve`, `aw web`
+- Ordinary CLI, SDK and RPC calls stay direct. `aw agent` / `aw serve`, `aw web`
   and `aw team serve` accept `--session-execution in-process|process|sandboxed-process`.
   The server still owns listeners, pairing, credentials, claims and Store.
   Do not use this switch to run an untrusted executable.
@@ -16,13 +16,17 @@
   Private activation takes `prepared.activate(agent, executable)?`; shared
   children bind through the same `agents::Group`. A custom executable must
   dispatch the matching private entry with the same installed image before
-  starting host services. See [Session](../../../tests/session_residency.rs)
+  starting host services. The v1 launch arguments identify the entry points;
+  a v2 readiness handshake checks the private protocol and sandbox selection
+  before any Session data or component request. See [Session](../../../tests/session_residency.rs)
   and [group](../../../crates/aw-host/tests/component_workers.rs) examples.
 - The [resident protocol](../../../crates/aw-agent-core/src/resident.rs)
-  keeps a real Agent, history and installed Tools in the worker. The owner
-  also runs Agent control flow to verify requests and retain its original
-  projection, gates, provider, journal and settlement. This is **not** yet
-  a single worker-owned generation loop. No transparent callback transfer.
+  keeps a real Agent, history and installed Tools in the worker. One
+  [driver](../../../crates/aw-agent-core/src/agent/drive.rs) runs locally
+  **or** there. The owner serves [scoped operations](../../../crates/aw-agent-core/src/agent/services.rs)
+  under the original TurnMachine. It retains provider selection, private
+  continuation, prompt attachments, context and policy hooks, claims, approvals
+  and the journal. A worker cannot introduce calls or authorize an effect.
   The owner checks the installed registrations and grant generations before
   provider disclosure and Tool entry. A changed checkpoint retires the lease
   even if the next Turn ID is unchanged. A lost or abandoned generation
@@ -30,23 +34,29 @@
   Store recovery uses the original Run ticket under its writer fence. If
   normal failure settlement already scheduled a retry, recovery disarms
   that attempt without consulting the listener's current participant.
-- Text Turns, one active Tool capability at a time. Stock image: ambient
-  `read`, `bread`, `ls`, `find`, `grep`, questions and Events, subject to
-  original grants. Worker parses and projects; owner supplies bounded pages
-  and scoped services. Unavailable registrations reject the whole offer.
-  Stay in-process for reviewed writes, shell, Graph/Jobs, routed or authored
-  Tools, custom hooks, context/round/revision policies, mid-batch steering
-  and non-text options.
-- Linux Compute restricts a trusted bootstrap and fixed lanes with seccomp,
-  descriptor isolation and resource limits. Other profiles need an explicit
-  adapter. Process-only placement separates crashes, not OS authority.
-  A private launcher defaults to 32 slots shared by its clones; this is
-  not yet a fleet-wide limit or proof of quiescent retirement.
-- Standalone stateless Read callbacks support direct, bounded threads,
-  per-Agent, explicitly shared and per-call workers. Separate component
-  routes inside a resident Session are not yet supported. ABI 3 executable
-  peers use [ProcessPlugin](../../../crates/aw-host/src/execution/plugins.rs)
-  (`process-handlers`) per installation, not another wrapper. No Wasm engine.
+- Stock image: filesystem reads and mutations, reviewed Writes and shell,
+  Graph and Jobs, questions, Events and explicitly granted managed child MCP
+  Tools. The guest parses proposals and projects results; bounded filesystem
+  access, routing, process execution, State CAS and authenticated MCP
+  transport stay with their capability owners. Approved revisions are checked
+  again. Ordered Read and shell waves can yield the guest lane while owner
+  operations overlap. No second generation loop or serialization of Rust closures.
+- Linked images can install authored parents with scoped child Reads and
+  typed State writers. Normal journal, hook and authority restrictions still
+  apply. The original provider handles media and structured options. A
+  replacement offer cannot widen the installed registration or grant pins.
+- [Shared broker](../../../crates/aw-host/src/execution/broker.rs): at most
+  32 worker processes and 128 lanes per host process. Reserve before launch,
+  bound frames to 16 MiB and charge through reap, including abandoned launches.
+  Private shutdown waits for reap; an unconfirmed reap consumes capacity.
+  Linux Compute additionally limits descriptors, syscalls, address space
+  (1 GiB) and lifetime CPU (one hour). No implicit sandbox on plain processes.
+- Independent stateless Reads support bounded threads, per-Agent, explicitly
+  shared and per-call workers. Resident calls retain the selected team from
+  validation through revision and effect. ABI 3 executable peers keep their
+  [per-installation process](../../../crates/aw-host/src/execution/plugins.rs);
+  loss during a parked UI port retires the connection. No generic callback
+  transfer, arbitrary plugin cohosting, MCP resource worker or Wasm engine.
 - Native CLI `--subagent-execution` is an explicit grant: first mode is the
   default; repeat to offer choices. No flag means no model placement field.
   CLI delegation does not enable server delegation. Unsupported child Toolsets

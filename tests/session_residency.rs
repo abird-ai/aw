@@ -29,6 +29,7 @@ fn main() -> Result<()> {
         Some("__aw-session-worker-v1-sandboxed") => run_worker_with(true, &Image),
         Some("__aw-component-worker-v1") => compute_image()?.serve(false),
         Some("__aw-test-paired") => paired_owner(),
+        Some("__aw-test-mcp") => session_worker::mcp(),
         _ => owner(),
     }
 }
@@ -41,7 +42,8 @@ async fn owner() -> Result<()> {
         scenario(true).await?;
         lifecycle().await?;
         placed_tool().await?;
-        native_read().await?;
+        authored().await?;
+        native_tools().await?;
         paired().await
     })
     .await
@@ -93,6 +95,12 @@ impl Provider for Loopback {
                     None,
                 );
             }
+            if last.content == "wave" {
+                return ModelReply::calls([1,3].map(|line| ToolCall {
+                    id:format!("line-{line}"),name:"read".into(),
+                    arguments:json!({"parallel":true,"path":"page","line":line,"lines":1,"numbered":false}),
+                }).to_vec(),PROPOSAL_USAGE);
+            }
             if last.content == "mixed" {
                 return ModelReply::calls(
                     [json!({"abort":false}), json!({"abort":1})]
@@ -107,15 +115,25 @@ impl Provider for Loopback {
                     PROPOSAL_USAGE,
                 );
             }
+            let (name, arguments) = match last.content.as_str() {
+                "read" => (
+                    "read",
+                    json!({"path":"page","line":2,"lines":1,"numbered":false}),
+                ),
+                "write" => ("write", json!({"path":"published","content":"once"})),
+                "batch" => ("batch", json!({"ops":[["read",{"path":"page"}]]})),
+                "bash" => ("bash", json!({"command":"printf session-process"})),
+                "jobs" => ("jobs_list", json!({})),
+                "mcp" => ("mcp__fixture__echo", json!({"text":"source-bound"})),
+                "state" => (session_worker::STATE, json!({})),
+                "parent" => (session_worker::PARENT, json!({"abort":false})),
+                _ => (NAME, json!({"abort": last.content == "abort"})),
+            };
             ModelReply::calls(
                 vec![ToolCall {
                     id: format!("pid-{send}"),
-                    name: if last.content == "read" { "read" } else { NAME }.into(),
-                    arguments: if last.content == "read" {
-                        json!({"path":"page","line":2,"lines":1,"numbered":false})
-                    } else {
-                        json!({"abort": last.content == "abort"})
-                    },
+                    name: name.into(),
+                    arguments,
                 }],
                 PROPOSAL_USAGE,
             )
@@ -287,6 +305,23 @@ impl SessionExecutor for Observed {
 
 async fn lifecycle() -> Result<()> {
     let process = SessionProcess::new(std::env::current_exe()?, false)?;
+    let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+    let limited = Arc::new(process.clone().with_capacity(capacity.clone()));
+    let (mut first, _, _) = session(Some(limited.clone()))?;
+    let (mut second, sends, _) = session(Some(limited))?;
+    let pid = tool_pid(&mut first).await?;
+    assert!(matches!(
+        second.prompt("pid", pending(), |_| Ok(())).await,
+        Err(aw_agent_core::Error::Unavailable(_))
+    ));
+    assert_eq!(sends.sends.load(Ordering::Relaxed), 0);
+    first.retire_session_worker().await?;
+    assert_eq!(capacity.available_permits(), 1);
+    #[cfg(target_os = "linux")]
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    assert_ne!(tool_pid(&mut second).await?, pid);
+    second.retire_session_worker().await?;
+
     let observed = Arc::new(Observed {
         process: process.clone(),
         death: Default::default(),
@@ -488,29 +523,117 @@ async fn placed_tool() -> Result<()> {
     );
     assert_ne!(tool_pid(&mut c).await?, first);
 
-    // A separate placement cannot silently collapse into a Session image.
+    // The resident Agent keeps the separate per-call placement.
     c.set_session_executor(Some(Arc::new(SessionProcess::new(
         std::env::current_exe()?,
         false,
     )?)));
-    assert!(matches!(
-        c.prompt("pid", pending(), |_| Ok(())).await,
-        Err(aw_agent_core::Error::Config(_))
-    ));
-    assert_eq!(provider_c.sends.load(Ordering::Relaxed), 4);
+    let separate = tool_pid(&mut c).await?;
+    assert_ne!(separate, std::process::id());
+    assert_ne!(tool_pid(&mut c).await?, separate);
+    assert_eq!(provider_c.sends.load(Ordering::Relaxed), 8);
+
+    // The same selection must also hold under a journaled authored parent.
+    let (mut nested, _) = bind(Placement::per_call(Worker::process())).await?;
+    nested.set_session_executor(c.session_executor());
+    session_worker::Parent::install(&mut nested, true)?;
+    journal(&mut nested, &std::env::temp_dir())?;
+    let turn = nested.prompt("parent", pending(), |_| Ok(())).await?;
+    assert_eq!(turn.outcome, Outcome::Completed, "{turn:?}");
+    assert_eq!(turn.tool_records.len(), 2);
+    assert!(turn.tool_records[1].authored.is_some());
     Ok(())
+}
+
+fn journal(agent: &mut Agent, root: &std::path::Path) -> Result<()> {
+    let store = aw_store::SessionStore::in_memory()?;
+    let (session, branch) = store.create(
+        agent.actor(),
+        "resident",
+        aw_store::SessionBinding {
+            working_directory: root.to_owned(),
+            tool_root: root.to_owned(),
+            system_prompt: String::new(),
+            profile_hint: "fixture".into(),
+            model_hint: "pid".into(),
+            destination_fingerprint: "0".repeat(64),
+        },
+    )?;
+    let (view, journal) = store.activate(agent.actor(), &session.id, &branch.id)?;
+    agent.bind_execution_owner(aw_agent_core::AgentExecutionBinding::from_trusted_host(
+        "/d:0/i:0/p:0/a:0",
+        &session.id,
+        &branch.id,
+    )?)?;
+    agent.load_history(view.history, Some(Arc::new(journal)))
+}
+
+async fn authored() -> Result<()> {
+    let (mut agent, provider, _) = session(Some(Arc::new(SessionProcess::new(
+        std::env::current_exe()?,
+        false,
+    )?)))?;
+    let counter = Arc::new(session_worker::Counter::default());
+    agent.register_host_tool(counter.clone())?;
+    session_worker::Parent::install(&mut agent, false)?;
+    journal(&mut agent, &std::env::temp_dir())?;
+    let state = Arc::new(aw_agent_core::publication::channel(0u64).0);
+    let writer = agent.bind_state_writer(agent.actor(), session_worker::STATE, state.clone())?;
+    assert!(counter.writer.set(writer).is_ok());
+    let turn = agent.prompt("parent", pending(), |_| Ok(())).await?;
+    assert_eq!(turn.outcome, Outcome::Completed, "{turn:?}");
+    assert_eq!(turn.tool_records.len(), 2);
+    assert!(turn.tool_records[1].authored.is_some());
+    assert_eq!(turn.tool_records[0].output, turn.tool_records[1].output);
+    assert_eq!(provider.sends.load(Ordering::Relaxed), 2);
+    assert_eq!(turn.answer, format!("pid:{}", tool_pid(&mut agent).await?));
+    // Authored Reads deliberately exclude Tool hooks. Enable the result
+    // observer only after both Read receipts have settled.
+    agent.register_host_hook(counter.clone())?;
+    for value in 1..=2 {
+        let turn = agent.prompt("state", pending(), |_| Ok(())).await?;
+        assert_eq!(turn.answer, format!("pid:published {value}"), "{turn:?}");
+        assert_eq!(state.current()?.value, value);
+        assert_eq!(counter.observed.load(Ordering::Relaxed), value as usize);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Review(AtomicUsize);
+impl aw_tools_adapter::approval::ToolApprovalResponder for Review {
+    fn approve_tool<'a>(
+        &'a self,
+        _: &'a std::path::Path,
+        _: &'a aw_agent_core::InvocationContext,
+        _: &'a aw_agent_core::AgentExecutionBinding,
+        call: &'a ToolCall,
+        binding: &'a aw_agent_core::tool::ToolBindingSnapshot,
+        _: Option<aw_tools_adapter::approval::ShellApprovalContext>,
+    ) -> aw_agent_core::JournalFuture<'a, ()> {
+        assert_eq!(call.name, binding.name);
+        assert!(matches!(call.name.as_str(), "write" | "bash"));
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 // The stock binary, not the test image. Both projections exercise the
 // original routed registration; the confined image cannot open the file.
-async fn native_read() -> Result<()> {
+async fn native_tools() -> Result<()> {
     use aw_tools_adapter::{configure, LocalToolOptions, ToolMode};
     use std::fs;
     let root = test_support::temp_dir("resident-read");
     let file = root.join("page");
     fs::write(&file, "one\ntwo\nthree\n")?;
-    let mut options = LocalToolOptions::new(&root, ToolMode::ReadOnly);
-    options.selected_tools = vec!["read".into()];
+    let mut options = LocalToolOptions::new(&root, ToolMode::Workspace);
+    options.require_write_approval = true;
+    #[cfg(unix)]
+    if let Some(shell) = std::env::var_os("AW_BASH") {
+        options.mode = ToolMode::Trusted;
+        options.bash = Some(shell.into());
+        options.require_bash_approval = true;
+    }
     let build = || {
         let builder = Agent::builder(
             Arc::new(Loopback::default()),
@@ -521,6 +644,14 @@ async fn native_read() -> Result<()> {
     let mut direct = build()?;
     let expected = direct.prompt("read", pending(), |_| Ok(())).await?;
     let mut isolated = build()?;
+    let options_mcp = aw_mcp::Options {
+        stdio: vec![format!("fixture={}", std::env::current_exe()?.display())],
+        args: vec!["fixture=__aw-test-mcp".into()],
+        allow: vec!["fixture:echo".into()],
+        ..Default::default()
+    };
+    assert_eq!(aw_mcp::attach(&mut isolated, &options_mcp).await?, 1);
+    journal(&mut isolated, &root)?;
     isolated.set_session_executor(Some(Arc::new(SessionProcess::new(
         env!("CARGO_BIN_EXE_aw").into(),
         cfg!(target_os = "linux"),
@@ -530,6 +661,40 @@ async fn native_read() -> Result<()> {
     assert_eq!(observed.tool_records, expected.tool_records);
     assert_eq!(observed.tool_records[0].status, ToolStatus::Succeeded);
     assert!(observed.answer.contains("two"));
+    let wave = isolated.prompt("wave", pending(), |_| Ok(())).await?;
+    let local = direct.prompt("wave", pending(), |_| Ok(())).await?;
+    assert_eq!(wave.outcome, Outcome::Completed, "{wave:?}");
+    assert_eq!(wave.tool_records, local.tool_records);
+    assert_eq!(wave.tool_records.len(), 2);
+    assert!(wave.answer.contains("three"), "{wave:?}");
+    let mcp = isolated.prompt("mcp", pending(), |_| Ok(())).await?;
+    assert_eq!(mcp.answer, "pid:source-bound", "{mcp:?}");
+    let reviewer = Arc::new(Review::default());
+    for prompt in ["write", "batch", "jobs", "bash"] {
+        if prompt == "bash" && options.bash.is_none() {
+            continue;
+        }
+        let turn = aw_tools_adapter::approval::with_responder(
+            reviewer.clone(),
+            isolated.prompt(prompt, pending(), |_| Ok(())),
+        )
+        .await?;
+        assert_eq!(turn.outcome, Outcome::Completed, "{prompt}: {turn:?}");
+        assert_eq!(
+            turn.tool_records[0].status,
+            ToolStatus::Succeeded,
+            "{prompt}: {turn:?}"
+        );
+        if prompt == "bash" {
+            assert!(turn.answer.contains("session-process"));
+        }
+    }
+    assert_eq!(
+        reviewer.0.load(Ordering::Relaxed),
+        1 + usize::from(options.bash.is_some())
+    );
+    assert_eq!(fs::read_to_string(root.join("published"))?, "once");
+    fs::remove_file(root.join("published"))?;
     drop((direct, isolated));
     fs::remove_file(file)?;
     fs::remove_dir(root)?;

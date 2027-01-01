@@ -376,6 +376,10 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
         router.clone(),
     )
     .unwrap();
+    #[cfg(feature = "web")]
+    let activation = activation.with_session_executor(Arc::new(
+        aw::session_process::SessionProcess::new(env!("CARGO_BIN_EXE_aw").into(), false).unwrap(),
+    ));
     let creator = HostAgentCreator::new(
         store.clone(),
         caller.clone(),
