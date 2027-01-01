@@ -141,7 +141,11 @@ It stages and fences a new generation before publication.
   unfinished Tools, admissions and retry schedules. `recorded_effect_requests`
   counts local review requests for that generation, not settled effects.
   Counts can overlap. Neither zero counts nor a request on every copy proves
-  safety. Unknown outcomes still require inspection at the original source.
+  safety. Tool receipts must match the original Run, call, arguments, effect,
+  site and authored origin. An authored Read has its own call ID and
+  must have a single open parent in the same Run and site. Its private
+  review binds both records; the child is not a model proposal. Unknown
+  outcomes still require inspection at the original source.
 - No activation, credential recovery, automatic Queue delivery or new grant.
   See [restored-State authority](../plans/restored-state-authority/TODO.md)
   for independent human, fencing and reconciliation requirements.

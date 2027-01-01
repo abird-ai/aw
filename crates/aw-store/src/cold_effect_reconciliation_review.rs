@@ -401,14 +401,33 @@ fn fingerprint_source_rows(
                 "SELECT * FROM llm_operations WHERE id IN (SELECT operation_id FROM llm_attempts WHERE run_id=?1) ORDER BY id",
                 &[run_id], sha)
         }
-        ColdEffectSubject::Tool { run_id, call_id, .. } => source_rows(c,
+        ColdEffectSubject::Tool { run_id, call_id, .. } => {
+            use rusqlite::OptionalExtension;
+            // The pinned snapshot already checked child/parent identities.
+            // An authored Read has its own rows but no Assistant proposal.
+            let parent: Option<String> = crate::db(c.query_row(
+                "SELECT json_extract(payload,'$.record.authored_call_v1.origin.parent_call_id')
+                 FROM run_events WHERE run_id=?1 AND kind IN ('tool_started','tool_finished')
+                 AND json_extract(payload,'$.record.authored_call_v1.call.id')=?2 ORDER BY seq LIMIT 1",
+                params![run_id, call_id], |row| row.get(0),
+            ).optional())?;
+            if parent.is_some() {
+                source_rows(c,
+                    "SELECT * FROM run_events WHERE run_id=?1 AND kind IN ('tool_started','tool_finished')
+                     AND json_extract(payload,'$.record.authored_call_v1.call.id')=?2 ORDER BY seq",
+                    &[run_id, call_id], sha)?;
+            }
+            // SQL text is part of the original receipt. Preserve it exactly for
+            // ordinary Tools; for children bind the same evidence for the parent.
+            source_rows(c,
             "SELECT * FROM run_events WHERE run_id=?1 AND (
              (kind IN ('tool_started','tool_finished') AND json_extract(payload,'$.record.call.id')=?2)
              OR (kind='tool_revised' AND (json_extract(payload,'$.original.id')=?2 OR json_extract(payload,'$.revised.id')=?2))
              OR (kind='assistant' AND EXISTS (
                SELECT 1 FROM json_each(payload,'$.message.tool_calls')
                WHERE json_extract(value,'$.id')=?2))) ORDER BY seq",
-            &[run_id, call_id], sha),
+            &[run_id, parent.as_ref().unwrap_or(call_id)], sha)
+        }
         ColdEffectSubject::Actor { kind, session_id, request_id } => {
             // Include all original immutable revisions, not merely the latest
             // summarized Queue claim or Actor Input/Control admission.
@@ -899,6 +918,70 @@ mod tests {
             first.original_snapshot_sha256,
             second.original_snapshot_sha256
         );
+    }
+
+    #[test]
+    fn authored_review_binds_the_child_and_its_own_parent() {
+        use aw_agent_core::{
+            JournalEntry, ToolCall, ToolEffect, ToolRecord, ToolSourceEvidence, ToolStatus,
+        };
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE run_events(seq INTEGER,run_id TEXT,kind TEXT,payload TEXT);")
+            .unwrap();
+        let source = ToolSourceEvidence::trusted_host();
+        for (seq, id) in ["parent", "child"].into_iter().enumerate() {
+            let entry = JournalEntry::ToolStarted {
+                record: ToolRecord {
+                    authored: (id == "child").then(|| {
+                        Box::new(aw_agent_core::tool::AuthoredToolOrigin {
+                            parent_call_id: "parent".into(),
+                            source: source.clone(),
+                        })
+                    }),
+                    call: ToolCall {
+                        id: id.into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({"path":id}),
+                    },
+                    effect: ToolEffect::Read,
+                    execution_site: "site".into(),
+                    status: ToolStatus::Running,
+                    output: None,
+                },
+                source: Some(source.clone()),
+            };
+            c.execute(
+                "INSERT INTO run_events VALUES(?1,'a','tool_started',?2)",
+                params![seq, serde_json::to_string(&entry).unwrap()],
+            )
+            .unwrap();
+        }
+        let key = ColdEffectSubject::Tool {
+            kind: EvidenceClass::ToolIntent,
+            run_id: "a".into(),
+            call_id: "child".into(),
+        };
+        let review = || {
+            let mut snapshot = empty_snapshot();
+            snapshot.tools = crate::cold_quarantine_review::original_tools(&c)
+                .unwrap()
+                .effects;
+            let plan = plan_from_snapshot(&c, &snapshot, "store-a", 2, &key).unwrap();
+            assert!(!plan.runnable && !plan.permits_original_effect_replay);
+            plan.original_evidence_sha256
+        };
+        let first = review();
+        c.execute(
+            "INSERT INTO run_events SELECT seq,'b',kind,payload FROM run_events WHERE seq=0",
+            [],
+        )
+        .unwrap();
+        assert_eq!(first, review(), "a different Run is not this parent");
+        c.execute("UPDATE run_events SET payload=json_set(payload,'$.record.call.arguments.path','other') WHERE seq=0 AND run_id='a'", []).unwrap();
+        let second = review();
+        assert_ne!(first, second);
+        c.execute("UPDATE run_events SET payload=json_set(payload,'$.record.authored_call_v1.call.arguments.path','other') WHERE seq=1", []).unwrap();
+        assert_ne!(second, review());
     }
 
     #[test]

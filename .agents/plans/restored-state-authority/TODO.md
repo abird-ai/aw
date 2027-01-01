@@ -32,10 +32,20 @@ Accepted/provenance checkpoint: `47ee8a03abecbb3aee84a49c0a590096d76ed1a7`.
   Return aggregate risks and review-request counts only. Missing paths
   are refused without initializing an ordinary State directory.
 
+- [x] Use one bounded, ordered pass over original Tool events for counts
+  and exact evidence in the pinned snapshot. Check the entire intent
+  including authored origin and the single open parent in the same Run
+  and site. Check journal kind against payload. Drop arguments at the
+  Run boundary and keep only unresolved identities. Never infer a start
+  from a receipt. The private review binds the original child rows and
+  parent proposal, revision and Tool facts without changing ordinary
+  Tool review identities.
+
 The [W9 design](AW-P6-10W9-FRESH-HUMAN-AND-CROSS-CLONE-AUTHORITY-PREREQUISITES-2026-10-15.md)
 details the still-blocked prerequisites. Its version references describe
-the original checkpoint. AW 0.16.0 supports internal composite v1 / SQLite
-33 and v2 / current SQLite 80. No schema, archive or JSONL changes.
+the original checkpoint. Current composite verification requires
+[SQLite v81](../../docs/STATE.md). A backup is not an upgrade from v80.
+No schema, archive or JSONL changes.
 
 **Decision before activation work:** designate the independent human
 authorization origin, the service that can fence the old owner and all
@@ -56,6 +66,12 @@ any successful election distinct from authorization for new effects.
 - [ ] Keep sensitive v1 composite/SQLite Tool outputs/prompts, ciphertext and master-key custody private. Generic ToolOutput encryption/erasure/rotation, credential-neutral publication and cloud/retention-law certification remain unimplemented; do not infer them from internal Linux backup tests.
 
 ## Tests and verification
+
+- [x] A1, Linux: `cargo test -p aw-store --lib` (403 passed in the combined
+  run). Covered missing or overlapping parents, out-of-order child receipts,
+  concealed starts, changed same-ID terminals and independent cold clones.
+  Private review binds child and parent rows, not another Run's events.
+  No activation, external settlement or authority transfer.
 
 - [x] Linux x86_64, isolated private State:
   `cargo test --locked --offline -j 2 -p aw-store --lib --tests --no-fail-fast`

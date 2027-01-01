@@ -6,7 +6,7 @@
 
 use crate::cold_quarantine_review::ColdQuarantineInspection;
 use crate::{actor_admission, actor_control, actor_queue, QueueState};
-use aw_agent_core::{Error, JournalEntry, Result, ToolSourceEvidence};
+use aw_agent_core::{Error, Result, ToolSourceEvidence};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeMap;
 use std::{
@@ -434,122 +434,18 @@ pub(crate) struct OriginalToolEffectIdentity {
     pub(crate) original_site: String,
 }
 
-#[derive(Default)]
-struct OriginalToolObservation {
-    starts: usize,
-    finishes: usize,
-    unresolved_receipt: bool,
-    source: Option<ToolSourceEvidence>,
-    site: String,
-}
-
 fn exact_tool_evidence(
-    conn: &Connection,
+    counts: crate::cold_quarantine_review::OriginalTools,
     report: &ColdQuarantineInspection,
 ) -> Result<Vec<OriginalToolEffectIdentity>> {
-    let mut query = crate::db(conn.prepare(
-        "SELECT run_id,kind,payload FROM run_events WHERE kind IN ('tool_started','tool_finished') ORDER BY seq LIMIT 32769",
-    ))?;
-    let rows = crate::db(query.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    }))?;
-    let facts = crate::db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-    if facts.len() > MAX_EXACT_EFFECTS {
-        return Err(Error::Limit(
-            "original Tool receipts exceed cold review budget",
-        ));
-    }
-    let mut counts: BTreeMap<(String, String), OriginalToolObservation> = BTreeMap::new();
-    for (run_id, kind, payload) in facts {
-        let event: JournalEntry = crate::decode(&payload)?;
-        let (call_id, site, started, source, unresolved_receipt) = match (kind.as_str(), event) {
-            ("tool_started", JournalEntry::ToolStarted { record, source }) => {
-                (record.call.id, record.execution_site, true, source, false)
-            }
-            ("tool_finished", JournalEntry::ToolFinished { record }) => {
-                let unresolved =
-                    crate::cold_quarantine_review::original_tool_receipt_needs_inspection(&record);
-                (
-                    record.call.id,
-                    record.execution_site,
-                    false,
-                    None,
-                    unresolved,
-                )
-            }
-            _ => return Err(Error::Denied("original Tool receipt kind/payload mismatch")),
-        };
-        if run_id.is_empty() || call_id.is_empty() || site.is_empty() {
-            return Err(Error::Denied(
-                "original Tool receipt lacks exact source/site identity",
-            ));
-        }
-        let observation = counts.entry((run_id, call_id)).or_default();
-        if !observation.site.is_empty() && observation.site != site {
-            return Err(Error::Denied("original Tool call execution site changed"));
-        }
-        observation.site = site;
-        if started {
-            if let Some(ref evidence) = source {
-                evidence.validate()?;
-            }
-            if observation.starts > 0 && observation.source != source {
-                return Err(Error::Denied(
-                    "original Tool call source attribution changed",
-                ));
-            }
-            observation.starts += 1;
-            observation.source = source;
-        } else {
-            // A finished-without-start journal fact is itself a mismatch
-            // requiring source review, NOT grounds to fabricate a start.
-            observation.finishes += 1;
-            observation.unresolved_receipt |= unresolved_receipt;
-        }
-    }
-    let mut result = Vec::new();
-    let mut incomplete = 0;
-    let mut mismatched = 0;
-    for ((run_id, call_id), observation) in counts {
-        let starts = observation.starts;
-        let finishes = observation.finishes;
-        let (unresolved, mismatch) = crate::cold_quarantine_review::original_tool_obligations(
-            starts,
-            finishes,
-            observation.unresolved_receipt,
-        );
-        incomplete += unresolved;
-        mismatched += mismatch;
-        let kind = if unresolved > 0 {
-            Some(EvidenceClass::ToolIntent)
-        } else if mismatch > 0 {
-            Some(EvidenceClass::ToolReceiptMismatch)
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
-            result.push(OriginalToolEffectIdentity {
-                kind,
-                run_id,
-                call_id,
-                starts,
-                finishes,
-                original_source: observation.source,
-                original_site: observation.site,
-            });
-        }
-    }
-    if incomplete != report.incomplete_tool_intents || mismatched != report.mismatched_tool_receipts
+    if counts.incomplete != report.incomplete_tool_intents
+        || counts.mismatched != report.mismatched_tool_receipts
     {
         return Err(Error::Denied(
             "original Tool journal differs from quarantine inspection",
         ));
     }
-    Ok(result)
+    Ok(counts.effects)
 }
 
 /// W4 original coordination/recovery evidence. No copied Process incarnation,
@@ -970,14 +866,16 @@ pub(crate) fn original_facts_on_connection<F: FnOnce() -> Result<()>>(
     }
     // T's full risk counts and W2–W4 exact identities share the SAME pinned
     // SQLite read snapshot; there is no stale earlier count report to trust.
+    let tools = crate::cold_quarantine_review::original_tools(conn)?;
     let report = crate::cold_quarantine_review::inspect_original_cold_risks_on_connection(
         conn,
         expected_generation,
+        &tools,
     )?;
+    let tools = exact_tool_evidence(tools, &report)?;
     after_risk_counts()?;
     let provider_and_runs = exact_provider_and_run_evidence(conn, &report)?;
     let actor = exact_actor_evidence(conn, &report)?;
-    let tools = exact_tool_evidence(conn, &report)?;
     let recovery = exact_recovery_evidence(conn, &report)?;
     Ok((
         ColdEffectSnapshot {
@@ -1241,7 +1139,15 @@ mod tests {
         original_tool_evidence_cases(&["contradictory"]);
     }
 
+    fn exact_tool_evidence(
+        c: &Connection,
+        report: &ColdQuarantineInspection,
+    ) -> Result<Vec<OriginalToolEffectIdentity>> {
+        super::exact_tool_evidence(crate::cold_quarantine_review::original_tools(c)?, report)
+    }
+
     fn original_tool_evidence_cases(cases: &[&str]) {
+        use aw_agent_core::JournalEntry;
         use aw_agent_core::{ToolCall, ToolEffect, ToolOutput, ToolRecord, ToolStatus};
         for status in [ToolStatus::Succeeded, ToolStatus::Failed] {
             for &case in cases {

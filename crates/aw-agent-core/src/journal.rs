@@ -395,7 +395,9 @@ fn recorded(prior: &[JournalEntry], id: &str) -> bool {
     })
 }
 
-fn validate_running(record: &ToolRecord, source: Option<&ToolSourceEvidence>) -> Result<()> {
+/// Structural check of a recorded Tool start, including attributed source.
+/// Not proof of an admitted proposal, original parent, grant or live authority.
+pub fn validate_running(record: &ToolRecord, source: Option<&ToolSourceEvidence>) -> Result<()> {
     if let Some(origin) = record.authored.as_deref() {
         if source != Some(&origin.source) {
             return Err(Error::Denied(

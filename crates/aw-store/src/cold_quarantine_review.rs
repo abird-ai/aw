@@ -6,7 +6,10 @@
 #![allow(dead_code)] // request writers are private; only owner inspection is public
 
 use crate::{actor_admission, actor_control, actor_queue, db, QueueState};
-use aw_agent_core::{Error, JournalEntry, Result, ToolRecord, ToolStatus};
+use aw_agent_core::{
+    journal::same_tool_intent, Error, JournalEntry, Result, ToolRecord, ToolSourceEvidence,
+    ToolStatus,
+};
 use rusqlite::{Connection, OpenFlags};
 use std::{collections::BTreeMap, path::Path};
 
@@ -122,12 +125,211 @@ fn inspect_quarantined_cold_restore_impl<F: FnOnce() -> Result<()>>(
     )
 }
 
+// Only unresolved identities survive a Run. In particular, a large archive
+// cannot make us retain every Tool's arguments until the end of inspection.
+#[derive(Default)]
+pub(crate) struct OriginalTools {
+    pub(crate) incomplete: usize,
+    pub(crate) mismatched: usize,
+    pub(crate) effects: Vec<crate::cold_effect_reconciliation::OriginalToolEffectIdentity>,
+}
+
+struct Call {
+    starts: usize,
+    finishes: usize,
+    source: Option<ToolSourceEvidence>,
+    record: ToolRecord,
+    unresolved: bool,
+    interrupted_child: bool,
+}
+
+impl OriginalTools {
+    fn finish_run(&mut self, run_id: &str, calls: BTreeMap<String, Call>) {
+        use crate::cold_effect_reconciliation::{EvidenceClass, OriginalToolEffectIdentity};
+        for (call_id, call) in calls {
+            let (missing, mismatch) =
+                original_tool_obligations(call.starts, call.finishes, call.unresolved);
+            let kind = if missing != 0 {
+                EvidenceClass::ToolIntent
+            } else if mismatch != 0 {
+                EvidenceClass::ToolReceiptMismatch
+            } else {
+                continue;
+            };
+            self.incomplete += missing;
+            self.mismatched += mismatch;
+            self.effects.push(OriginalToolEffectIdentity {
+                kind,
+                run_id: run_id.to_owned(),
+                call_id,
+                starts: call.starts,
+                finishes: call.finishes,
+                original_source: call.source,
+                original_site: call.record.execution_site,
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct RunTools {
+    calls: BTreeMap<String, Call>,
+    child: Option<String>,
+}
+
+impl RunTools {
+    fn observe(&mut self, event: JournalEntry) -> Result<()> {
+        let (mut record, started, source) = match event {
+            JournalEntry::ToolStarted { record, source } => {
+                aw_agent_core::journal::validate_running(&record, source.as_ref())?;
+                (record, true, source)
+            }
+            JournalEntry::ToolFinished { record } => {
+                if matches!(record.status, ToolStatus::Running | ToolStatus::Denied) {
+                    return Err(Error::Denied(
+                        "cold ToolFinished does not terminally settle its effect",
+                    ));
+                }
+                record.call.validate_envelope()?;
+                if let Some(output) = &record.output {
+                    output.validate()?;
+                }
+                (record, false, None)
+            }
+            _ => return Err(Error::Denied("original Tool receipt kind/payload mismatch")),
+        };
+        if record.execution_site.is_empty() {
+            return Err(Error::Denied("cold Tool journal lacks original site"));
+        }
+        // An unclosed child at EOF remains an inspection obligation. Another
+        // Tool event cannot overtake its receipt in the same Run.
+        if self
+            .child
+            .take()
+            .is_some_and(|id| started || record.call.id != id)
+        {
+            return Err(Error::Denied("cold authored Read receipt out of order"));
+        }
+        if let Some(origin) = &record.authored {
+            let parent = self
+                .calls
+                .get_mut(&origin.parent_call_id)
+                .filter(|p| {
+                    p.starts == 1
+                        && p.finishes == 0
+                        && p.record.authored.is_none()
+                        && p.record.execution_site == record.execution_site
+                        && p.source.as_ref().is_some_and(|s| s.claim_route.is_none())
+                })
+                .ok_or(Error::Denied(
+                    "cold authored Read lacks its open original parent",
+                ))?;
+            if record.status == ToolStatus::Interrupted {
+                parent.interrupted_child = true;
+            }
+            if started {
+                if parent.interrupted_child
+                    || self
+                        .calls
+                        .values()
+                        .filter(|p| p.starts > p.finishes)
+                        .count()
+                        != 1
+                {
+                    return Err(Error::Denied(
+                        "cold authored Read requires one uninterrupted parent",
+                    ));
+                }
+                self.child = Some(record.call.id.clone());
+            }
+        }
+        let unresolved = original_tool_receipt_needs_inspection(&record);
+        record.output = None;
+        use std::collections::btree_map::Entry;
+        let count = self.calls.len();
+        match self.calls.entry(record.call.id.clone()) {
+            Entry::Vacant(slot) => {
+                if count >= aw_agent_kernel::turn::MAX_CALLS as usize {
+                    return Err(Error::Limit("cold Run exceeds Tool call capacity"));
+                }
+                // An orphan receipt remains a mismatch, never an invented start.
+                slot.insert(Call {
+                    starts: usize::from(started),
+                    finishes: usize::from(!started),
+                    source,
+                    record,
+                    unresolved,
+                    interrupted_child: false,
+                });
+            }
+            Entry::Occupied(mut slot) => {
+                let fact = slot.get_mut();
+                if !same_tool_intent(&fact.record, &record) {
+                    return Err(Error::Denied(
+                        "cold Tool journal changed original effect identity",
+                    ));
+                }
+                if started {
+                    if fact.finishes != 0 || fact.source != source {
+                        return Err(Error::Denied(
+                            "cold Tool intent reordered or changed source",
+                        ));
+                    }
+                    fact.starts += 1;
+                } else {
+                    fact.finishes += 1;
+                    fact.unresolved |= unresolved;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn original_tools(c: &Connection) -> Result<OriginalTools> {
+    // events_by_run yields the original prefix per Run and stable (Run, call)
+    // review order. A false kind index must not hide a start or a receipt.
+    let mut query = db(c.prepare(
+        "SELECT payload,seq,kind,run_id FROM run_events
+         WHERE kind IN ('tool_started','tool_finished')
+            OR json_extract(payload,'$.type') IN ('tool_started','tool_finished')
+         ORDER BY run_id,seq LIMIT ?1",
+    ))?;
+    let mut rows = db(query.query([MAX_REVIEW_EVENTS + 1]))?;
+    let mut tools = OriginalTools::default();
+    let mut current = String::new();
+    let mut run = RunTools::default();
+    let mut seen = 0;
+    while let Some(row) = db(rows.next())? {
+        seen += 1;
+        if seen > MAX_REVIEW_EVENTS {
+            return Err(Error::Limit(
+                "original Tool evidence exceeds bounded quarantine review",
+            ));
+        }
+        let id = db(row.get_ref(3))?
+            .as_str()
+            .map_err(|_| Error::Denied("invalid cold Tool Run"))?;
+        if id.is_empty() {
+            return Err(Error::Denied("cold Tool journal lacks original Run"));
+        }
+        if current != id {
+            tools.finish_run(&current, std::mem::take(&mut run).calls);
+            id.clone_into(&mut current);
+        }
+        run.observe(crate::journal::sequenced_journal_row(row)?.1)?;
+    }
+    tools.finish_run(&current, run.calls);
+    Ok(tools)
+}
+
 /// W6: the very same original T risk rules, reusable inside ONE pinned
 /// original SQLite read transaction with its per-effect identity inventory.
 /// Caller must independently verify original P/Q/R/S and BOTH quarantines.
 pub(crate) fn inspect_original_cold_risks_on_connection(
     c: &Connection,
     generation: u64,
+    tools: &OriginalTools,
 ) -> Result<ColdQuarantineInspection> {
     let mut result = ColdQuarantineInspection {
         generation,
@@ -150,8 +352,8 @@ pub(crate) fn inspect_original_cold_risks_on_connection(
             "SELECT count(*) FROM local_coordination_leases
              WHERE scope_kind='execution' AND state='hazard'",
         )?,
-        incomplete_tool_intents: 0,
-        mismatched_tool_receipts: 0,
+        incomplete_tool_intents: tools.incomplete,
+        mismatched_tool_receipts: tools.mismatched,
         queued_pending: 0,
         queued_claimed: 0,
         queued_accepted: 0,
@@ -220,111 +422,6 @@ pub(crate) fn inspect_original_cold_risks_on_connection(
         }
     }
 
-    // Journal remains the original immutable factual tool source. Compare
-    // exact (run,call.id) pairs, not only global start/finish event totals,
-    // so two unrelated calls cannot cancel each other's missing receipt.
-    // Retain the original started effect identity, not only the textual call
-    // ID: a different Tool/site/effect with the same ID must NEVER forge a
-    // terminal receipt and clear a possibly effectful original intent.
-    let mut tool_calls: BTreeMap<(String, String), (usize, usize, Option<ToolRecord>, bool)> =
-        BTreeMap::new();
-    {
-        let mut query = db(c.prepare(
-            "SELECT run_id,kind,payload FROM run_events
-             WHERE kind IN ('tool_started','tool_finished') ORDER BY seq LIMIT 32769",
-        ))?;
-        let rows = db(query.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        }))?;
-        let events = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-        if events.len() > MAX_REVIEW_EVENTS {
-            return Err(Error::Limit(
-                "original Tool evidence exceeds bounded quarantine review",
-            ));
-        }
-        for (run, kind, payload) in events {
-            let event: JournalEntry = crate::decode(&payload)?;
-            let (record, started) = match (kind.as_str(), &event) {
-                ("tool_started", JournalEntry::ToolStarted { record, source }) => {
-                    if let Some(source) = source {
-                        source.validate()?;
-                    }
-                    if record.status != ToolStatus::Running || record.output.is_some() {
-                        return Err(Error::Denied(
-                            "cold original ToolStarted is not a running intent",
-                        ));
-                    }
-                    (record, true)
-                }
-                ("tool_finished", JournalEntry::ToolFinished { record }) => {
-                    if matches!(record.status, ToolStatus::Running | ToolStatus::Denied) {
-                        return Err(Error::Denied(
-                            "cold ToolFinished does not terminally settle its effect",
-                        ));
-                    }
-                    if let Some(output) = &record.output {
-                        output.validate()?;
-                    }
-                    (record, false)
-                }
-                _ => return Err(Error::Denied("original Tool receipt kind/payload mismatch")),
-            };
-            record.call.validate_envelope()?;
-            if run.is_empty() || record.execution_site.is_empty() {
-                return Err(Error::Denied(
-                    "cold Tool journal lacks original Run or site",
-                ));
-            }
-            let counts = tool_calls.entry((run, record.call.id.clone())).or_default();
-            if started {
-                // Preserve the historical incomplete/duplicate categories,
-                // but never accept a later-started call after an earlier finish.
-                if counts.1 != 0 {
-                    return Err(Error::Denied(
-                        "cold Tool journal starts after an earlier terminal receipt",
-                    ));
-                }
-                if counts.2.as_ref().is_some_and(|original| {
-                    original.call != record.call
-                        || original.effect != record.effect
-                        || original.execution_site != record.execution_site
-                }) {
-                    return Err(Error::Denied(
-                        "cold Tool journal duplicate start changed identity",
-                    ));
-                }
-                counts.0 += 1;
-                if counts.2.is_none() {
-                    counts.2 = Some(record.clone());
-                }
-            } else {
-                if let Some(original) = &counts.2 {
-                    if original.call != record.call
-                        || original.effect != record.effect
-                        || original.execution_site != record.execution_site
-                    {
-                        return Err(Error::Denied(
-                            "cold Tool terminal does not match original effect intent",
-                        ));
-                    }
-                }
-                // No original start is still a mismatch requiring inspection;
-                // never invent a missing intent. A later start is prohibited.
-                counts.1 += 1;
-                counts.3 |= original_tool_receipt_needs_inspection(record);
-            }
-        }
-    }
-    for (started, finished, _, unresolved_receipt) in tool_calls.into_values() {
-        let (incomplete, mismatched) =
-            original_tool_obligations(started, finished, unresolved_receipt);
-        result.incomplete_tool_intents += incomplete;
-        result.mismatched_tool_receipts += mismatched;
-    }
     let risky = [
         result.unfinished_runs,
         result.uncertain_provider_receipts,
@@ -599,6 +696,13 @@ mod recent_correctness_review_tests {
     use super::*;
     use aw_agent_core::{ToolCall, ToolEffect, ToolRecord, ToolSourceEvidence, ToolStatus};
 
+    fn inspect_original_cold_risks_on_connection(
+        c: &Connection,
+        generation: u64,
+    ) -> Result<ColdQuarantineInspection> {
+        super::inspect_original_cold_risks_on_connection(c, generation, &original_tools(c)?)
+    }
+
     fn original_risk_fixture() -> Connection {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
@@ -827,6 +931,86 @@ mod recent_correctness_review_tests {
     }
 
     #[test]
+    fn authored_receipt_requires_the_same_open_parent_in_the_same_run() {
+        let c = original_risk_fixture();
+        let parent = sample_running_record();
+        let source = ToolSourceEvidence::trusted_host();
+        let start = |record| JournalEntry::ToolStarted {
+            record,
+            source: Some(source.clone()),
+        };
+        let mut child = parent.clone();
+        child.call.id = "nested".into();
+        child.call.name = "read".into();
+        child.effect = ToolEffect::Read;
+        child.authored = Some(Box::new(aw_agent_core::tool::AuthoredToolOrigin {
+            parent_call_id: parent.call.id.clone(),
+            source: source.clone(),
+        }));
+        let mut done = child.clone();
+        done.status = ToolStatus::Succeeded;
+        done.output = Some(aw_agent_core::ToolOutput::text("done"));
+        write_facts(
+            &c,
+            start(child),
+            JournalEntry::ToolFinished {
+                record: done.clone(),
+            },
+            false,
+        );
+        assert!(original_tools(&c).is_err());
+        c.execute("UPDATE run_events SET seq=seq+2", []).unwrap();
+        c.execute(
+            "INSERT INTO run_events VALUES('run-original','tool_started',?1,0)",
+            [serde_json::to_string(&start(parent.clone())).unwrap()],
+        )
+        .unwrap();
+        // The child settled. Only the original parent still needs inspection.
+        assert_eq!(
+            inspect_original_cold_risks_on_connection(&c, 2)
+                .unwrap()
+                .incomplete_tool_intents,
+            1
+        );
+        let mut sibling = parent;
+        sibling.call.id = "other".into();
+        c.execute(
+            "INSERT INTO run_events VALUES('run-other','tool_started',?1,1)",
+            [serde_json::to_string(&start(sibling)).unwrap()],
+        )
+        .unwrap();
+        let facts = original_tools(&c).unwrap();
+        assert_eq!(facts.incomplete, 2);
+        assert_eq!(facts.effects[0].run_id, "run-original");
+        assert_eq!(facts.effects[1].run_id, "run-other");
+        c.execute(
+            "UPDATE run_events SET run_id='run-original' WHERE seq=1",
+            [],
+        )
+        .unwrap();
+        assert!(original_tools(&c).is_err(), "two open parents");
+        c.execute("UPDATE run_events SET seq=3 WHERE seq=1", [])
+            .unwrap();
+        c.execute("UPDATE run_events SET seq=4 WHERE kind='tool_finished'", [])
+            .unwrap();
+        assert!(original_tools(&c).is_err(), "overtaken child");
+        c.execute("DELETE FROM run_events WHERE seq=3", []).unwrap();
+        c.execute("UPDATE run_events SET kind='assistant' WHERE seq=2", [])
+            .unwrap();
+        assert!(original_tools(&c).is_err(), "concealed child intent");
+        c.execute("UPDATE run_events SET kind='tool_started' WHERE seq=2", [])
+            .unwrap();
+        // An ordinary receipt with the same call, effect and site is not its receipt.
+        done.authored = None;
+        c.execute(
+            "UPDATE run_events SET payload=?1 WHERE kind='tool_finished'",
+            [serde_json::to_string(&JournalEntry::ToolFinished { record: done }).unwrap()],
+        )
+        .unwrap();
+        assert!(original_tools(&c).is_err());
+    }
+
+    #[test]
     fn review_cannot_clear_original_tool_risk_with_mismatched_same_id_terminal() {
         for case in [
             "wrong_effect",
@@ -839,6 +1023,7 @@ mod recent_correctness_review_tests {
             let started = sample_running_record();
             let mut finished = started.clone();
             finished.status = ToolStatus::Succeeded;
+            finished.output = Some(aw_agent_core::ToolOutput::text("done"));
             match case {
                 "wrong_effect" => finished.effect = ToolEffect::Read,
                 "wrong_arguments" => {
