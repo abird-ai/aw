@@ -32,6 +32,15 @@ pub(super) enum Bootstrap {
     Team(usize, Vec<u8>),
 }
 
+// An uncertain launch or reap cannot fund a replacement generation.
+fn forfeit(process: OwnedSemaphorePermit, lanes: OwnedSemaphorePermit, bootstrap: Bootstrap) {
+    process.forget();
+    lanes.forget();
+    if let Bootstrap::Session(permit, _) = bootstrap {
+        permit.forget();
+    }
+}
+
 type Drive<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 pub(super) async fn start(
@@ -61,9 +70,15 @@ pub(super) async fn start(
         .map_err(|_| Error::Unavailable("worker IO unavailable"))?;
     let (started, ready) = oneshot::channel();
     let task = runtime.spawn(async move {
-        let mut worker = match Worker::spawn_in(command, domain.as_ref()).await {
+        let mut worker = match Worker::launch(command, domain.as_ref()).await {
             Ok(worker) => worker,
             Err(error) => {
+                if error.proves_no_start() {
+                    drop((process, lanes, bootstrap));
+                } else {
+                    forfeit(process, lanes, bootstrap);
+                }
+                let error = aw_process::worker::process_error(error);
                 let _ = started.send(Err(Error::Io(error)));
                 return Ok(());
             }
@@ -89,12 +104,7 @@ pub(super) async fn start(
             drive(&mut worker).await;
         }
         if let Err(error) = worker.stop().await {
-            // An unconfirmed reap cannot fund another generation.
-            process.forget();
-            lanes.forget();
-            if let Bootstrap::Session(permit, _) = bootstrap {
-                permit.forget();
-            }
+            forfeit(process, lanes, bootstrap);
             return Err(error.into());
         }
         Ok(())

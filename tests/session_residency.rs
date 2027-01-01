@@ -395,12 +395,14 @@ async fn lifecycle() -> Result<()> {
     let process = SessionProcess::new(std::env::current_exe()?, false)?;
     // A required domain that cannot be realized is not a local fallback.
     let domain = aw_agent_core::ResourceDomain::new(Default::default());
-    let (mut refused, provider, _) = session(Some(Arc::new(process.clone().in_domain(domain))))?;
+    let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+    let limited = process.clone().with_capacity(capacity.clone());
+    let (mut refused, provider, _) = session(Some(Arc::new(limited.clone().in_domain(domain))))?;
     assert!(refused.prompt("pid", pending(), |_| Ok(())).await.is_err());
     assert_eq!(provider.sends.load(Ordering::Relaxed), 0);
 
-    let capacity = Arc::new(tokio::sync::Semaphore::new(1));
-    let limited = Arc::new(process.clone().with_capacity(capacity.clone()));
+    assert_eq!(capacity.available_permits(), 1, "proven no-start");
+    let limited = Arc::new(limited);
     let (mut first, _, _) = session(Some(limited.clone()))?;
     let (mut second, sends, _) = session(Some(limited))?;
     let pid = tool_pid(&mut first).await?;
@@ -415,6 +417,15 @@ async fn lifecycle() -> Result<()> {
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     assert_ne!(tool_pid(&mut second).await?, pid);
     second.retire_session_worker().await?;
+
+    // Raw spawn I/O alone does not prove no-start at the Process boundary.
+    let invalid = SessionProcess::new(std::env::current_exe()?.join("missing"), false)?
+        .with_capacity(capacity.clone());
+    assert!(matches!(
+        invalid.open().start().await,
+        Err(aw_agent_core::Error::Io(_))
+    ));
+    assert_eq!(capacity.available_permits(), 0, "uncertain launch");
 
     let observed = Arc::new(Observed {
         process: process.clone(),

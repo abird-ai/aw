@@ -51,7 +51,9 @@
 - [Shared broker](../../../crates/aw-host/src/execution/broker.rs): at most
   32 worker processes and 128 lanes per host process. Reserve before launch,
   bound frames to 16 MiB and charge through reap, including abandoned launches.
-  Private shutdown waits for reap; an unconfirmed reap consumes capacity.
+  Private shutdown waits for reap. Release a failed launch reservation
+  only on proven no-start. Raw spawn I/O can include post-launch setup.
+  Uncertain launch or reap consumes capacity until host restart.
   Linux Compute additionally limits descriptors, syscalls, address space
   (1 GiB) and lifetime CPU (one hour). No implicit sandbox on plain processes.
 - Independent stateless Reads support bounded threads, per-Agent, explicitly

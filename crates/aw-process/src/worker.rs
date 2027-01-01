@@ -49,7 +49,8 @@ pub fn write_frame(output: &mut impl Write, frame: &[u8]) -> io::Result<()> {
     output.flush()
 }
 
-fn process_error(error: crate::Error) -> io::Error {
+/// Worker transport mapping. Check launch evidence before converting.
+pub fn process_error(error: crate::Error) -> io::Error {
     match error {
         crate::Error::Io(error) => error,
         crate::Error::Timeout => io::ErrorKind::TimedOut.into(),
@@ -114,11 +115,19 @@ impl Worker {
         command: Command,
         domain: Option<&aw_resources::ResourceDomain>,
     ) -> io::Result<Self> {
-        let changes = ChildChanges::subscribe()?;
+        Self::launch(command, domain).await.map_err(process_error)
+    }
+
+    /// Preserve Process errors for supervisors that must distinguish a
+    /// proven rejection before spawn from an uncertain launch.
+    pub async fn launch(
+        command: Command,
+        domain: Option<&aw_resources::ResourceDomain>,
+    ) -> crate::Result<Self> {
+        let changes = ChildChanges::subscribe().map_err(crate::Error::ResourceSetup)?;
         let (process, output) =
             Process::spawn_protocol_in(command, ContainmentRequirement::BestAvailable, domain)
-                .await
-                .map_err(process_error)?;
+                .await?;
         Ok(Self {
             pid: process.pid(),
             process: Mutex::new(Some(process)),
