@@ -248,9 +248,10 @@ impl<'a> RetainedStream<'a> {
   each contributing spool. `Busy` before terminal, `ReplayUnknown` if fenced,
   `None` when not representable in full. Keep host paging of that result.
   No raw credit or Through-ACK for aggregates.
-- `ready` means re-read now: bytes past the offset, truncation, writer finish,
-  release, terminal node (including skipped without a stream) or terminal
-  Job. An unattached live stream waits. Never mistake unrelated revisions for
+- `ready` means re-read now: bytes past the offset, truncation, spool failure,
+  writer finish, release, terminal node (including skipped without a stream)
+  or terminal Job. A failed spool refuses staging even while its pipe drains.
+  An unattached live stream waits. Never mistake unrelated revisions for
   bytes, or absence, timeout or journal uncertainty for EOF. When otherwise
   waiting, a fenced journal returns `ReplayUnknown`.
 - `wait_for` subscribes to the original Job **before** checking, then
@@ -358,7 +359,8 @@ Under the original host replay and admission fence:
   past a gap may be returned successfully but cannot advance the prefix.
 - Finish → `finish_output_for_owner` for **known terminal** owned output.
   An omitted view means all streams in scope, not the default read view.
-  Graph root Finish forbids a view. This intentionally discards unread bytes.
+  Graph root Finish forbids a view. This intentionally discards unread bytes
+  without extending the delivered prefix, even after physical release.
 - Preserve `OutputAckCommitted(ack)`: logical ACK succeeded, physical cleanup
   failed. Report that receipt, never repeat the operation as uncommitted.
   Other owners retain their independent leases.
@@ -694,7 +696,8 @@ repairs, nested envelopes or provider settings.
    policy. An added AW Tool is not automatically exposed. Do not infer
    replay sensitivity from effect alone.
 2. **At a qualified AW revision:** replace `direct::graph_status` with
-   the `output.status` field; keep `graph_text` and `graph_error_status`.
+   the `output.status` field. Consume `output.body.into_text()` or borrow
+   via `graph_text`; use `graph_error_status` for errors.
    Map per-stream `StreamCapture`, not removed flat counters or unconditional
    `Some(total_bytes)`. Preserve unknown and failed drains. Use exact
    projection on shared output first; keep a legacy delivery fence while

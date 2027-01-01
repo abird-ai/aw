@@ -629,16 +629,21 @@ grant.with_current_access(|| delivery.commit())
 
 - `batch,durable` provide the manager. Set the actual `FiniteJobKind` at
   admission, even for one-node Graphs. `async` adds cancellable waits.
+  Readiness means retry staging, not success: a failed spool wakes the reader
+  before the producer finishes draining.
   The original Job lease, separately enrolled consumer and Agent grants are
   distinct. Never substitute the producer's lease for an authenticated peer.
 - `aw_mcp_protocol::ResultProjection` fixes policy, operation, host timestamp
   and serialized ceiling. `try_exact` returns `None` on size only. The pure
   renderer must preserve each chunk; use its raw continuation, not text
   length. Return the committed value unchanged. `fit` on the MCP projection
-  permits clipping and must not be used here.
+  permits clipping and must not be used here. Text pages defer incomplete
+  trailing UTF-8 while more bytes can follow. If no scalar fits, retry the
+  same offset with a larger raw limit or use base64.
 - Dropped projections give no credit. Commit records contiguous delivery,
   not peer receipt, ACK or release. ACK offset zero needs delivery proof.
-  Omission means terminal Finish (including unread bytes); null is invalid.
+  Omission means terminal Finish; null is invalid. Discarding unread bytes
+  never makes them eligible for a later offset ACK.
   `OutputAckCommitted` means cleanup failed **after** the logical ACK.
 - `aw_process::job_sink` (`job-output`) forwards into an existing Job writer.
   For commands without a spool, `launch.capture(CaptureLimits::per_stream(n))`

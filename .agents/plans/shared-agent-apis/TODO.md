@@ -50,7 +50,8 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 ### Consumer APIs
 
 - [x] [Consumer contracts and migration paths](CONSUMERS.md) for Platform
-  and Dotlink. No downstream source or pin changes.
+  and Dotlink. Published through `02ad6798`; Dotlink adopted that revision
+  separately in `7ff01c4`.
 - [x] AW exact receipt checks, finite Job parsing, pinned reads and staged
   credit, request-aware journal, Process capture and sinks, filesystem
   preflight, line spans, runtime exports and shared bounded JSON.
@@ -155,9 +156,17 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   Strict workspace and reduced Process Clippy, formatting, six library
   suites (954 passed, 4 ignored) and Session residency passed. Not a second
   full workspace run.
-- [ ] Verify real consumer builds and feature graphs at their selected pins
-  before claiming [adoption](CONSUMERS.md#what-would-qualify-adoption).
-  No live rollout implied.
+- [x] Local review: keep text continuations on scalar boundaries at raw
+  page cuts and live writer tails. Finish never grants delivery credit.
+  Spool failure wakes readers before drain completion. Durable tasks can
+  use Process facts without the batch compiler (111 durable-only tests).
+  A1 Rust 1.95: formatting, strict all-target Clippy and locked/offline
+  library tests for Tools, Tools adapter and MCP passed (753 passed,
+  2 ignored). Both stdio tests passed separately on Linux. Offline Nix
+  shell realization hit a fixed-output hash mismatch before Cargo.
+- [ ] Verify the corrected Job APIs in final
+  [consumer builds](CONSUMERS.md#what-would-qualify-adoption) at their
+  selected pins. Platform integration and live rollout remain separate.
 
 ### Local SDK mechanisms
 
