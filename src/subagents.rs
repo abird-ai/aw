@@ -78,13 +78,16 @@ pub(crate) struct ChildExecution {
 
 #[cfg(feature = "web")]
 struct ChildPlacement {
-    executor: Option<Arc<dyn aw_agent_core::resident::SessionExecutor>>,
+    executor: Option<Arc<aw::session_process::SessionProcess>>,
     descendants: Execution,
 }
 
 #[cfg(feature = "web")]
 impl ChildExecution {
-    pub(crate) fn new(children: Children) -> Result<Self> {
+    pub(crate) fn new(
+        children: Children,
+        limits: Option<&aw_agent_core::Resources>,
+    ) -> Result<Self> {
         let executable = std::env::current_exe()?;
         let mut supervisor = Supervisor::new();
         let mut workers = Vec::new();
@@ -101,6 +104,10 @@ impl ChildExecution {
             }
             let process =
                 aw::session_process::SessionProcess::for_worker(executable.clone(), worker)?;
+            let process = match limits {
+                Some(limits) => process.resources(limits.clone())?,
+                None => process,
+            };
             supervisor = supervisor.support(worker.clone());
             workers.push((worker.clone(), Arc::new(process)));
         }
@@ -2427,6 +2434,15 @@ impl Service {
                 _ => return Err(Error::Denied("missing child execution plan")),
             }
         };
+        #[cfg(feature = "web")]
+        if ctx.resource_domain.is_some() && placement.as_ref().is_none_or(|p| p.executor.is_none())
+        {
+            return Err(Error::Denied("child cannot leave parent resource domain"));
+        }
+        #[cfg(not(feature = "web"))]
+        if ctx.resource_domain.is_some() {
+            return Err(Error::Denied("child resource domains unavailable"));
+        }
         if let Some(candidate) = candidate {
             aw::agent_lifecycle::validate_creation_harness(
                 candidate.definition,
@@ -2743,7 +2759,13 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
             let mut agent = builder.build()?;
             #[cfg(feature = "web")]
             if let Some(selected) = &placement {
-                agent.set_session_executor(selected.executor.clone());
+                if let Some(process) = &selected.executor {
+                    let executor = match &ctx.resource_domain {
+                        Some(parent) => Arc::new(process.as_ref().clone().in_domain(parent.clone())),
+                        None => process.clone(),
+                    };
+                    agent.set_session_executor(Some(executor));
+                }
             }
             if let Some(scope) = execution_scope.as_ref() {
                 agent.bind_execution_scope(scope.clone())?;

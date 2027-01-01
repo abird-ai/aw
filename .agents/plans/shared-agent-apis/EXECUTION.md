@@ -45,6 +45,9 @@
   typed State writers. Normal journal, hook and authority restrictions still
   apply. The original provider handles media and structured options. A
   replacement offer cannot widen the installed registration or grant pins.
+- [Optional resource domains](RESOURCES.md) separate the aggregate
+  Session tree from smaller worker limits. Linux enforces them before exec;
+  owner services and explicitly shared peers remain distinct.
 - [Shared broker](../../../crates/aw-host/src/execution/broker.rs): at most
   32 worker processes and 128 lanes per host process. Reserve before launch,
   bound frames to 16 MiB and charge through reap, including abandoned launches.

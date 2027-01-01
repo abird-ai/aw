@@ -42,6 +42,39 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 - [ ] **Held: open exchanges and scoped erasure.** Require approved owner,
   claim, retirement and restore guarantees. No new replay or transfer.
 
+### Execution resources
+
+[Enforcement and boundaries](RESOURCES.md) · [CLI](../../docs/CLI.md#resource-limits) · [SDK](../../docs/SDK.md#hosted-session-workers)
+
+- [x] Optional trusted limits; Linux delegated cgroup v2 and pre-exec
+  placement. Separate workload, Session and worker envelopes; shared
+  processes are collective, owner work stays outside.
+- [x] Carry private domains through Tool and Job launches, local MCP and
+  child placement. Retain ABI 3 installation identity through replacement.
+  Inspect live kernel counters and final Process leaf samples.
+- [x] A1 disposable units: native task admission including migration at
+  capacity, CPU throttling, bounded 32 MiB OOM, per-device bandwidth and
+  IOPS control readback, controller write denial and group retirement.
+- [x] Locked offline tests across eight affected crates: 1,827 passed,
+  33 ignored, no failures, plus both process suites. Separately ran
+  the delegated Session/Tool/MCP/Job suite and three ignored tests
+  (ABI 3 installation, controller tree and Process OOM).
+- [x] Fixed the public parser's command-specific profile prefix. Confirmed
+  `--resource-profile` on agent, serve, web and team serve. A1 debug
+  loopback: two Turns, one worker, 384 MiB / 125% CPU / 33 tasks read
+  back from the kernel. Verified shutdown and refusal without delegation
+  or with direct execution before opening a listener or sending a request.
+- [x] Follow-up: new Session identities get fresh budgets; explicitly
+  bound children share their parent. Standalone per-call placement needs
+  no Agent. Rechecked core, managed creation, worker loss, default stack,
+  placement, both process suites, delegated execution and named launch.
+- [x] Formatting, strict workspace all-target Clippy, kernel, embedded
+  `alloc`, worker-only host, stateless, minimal, durable and web CLI,
+  generation without defaults, scoped diff and documentation links passed.
+  Durable/web cuts retain dead-code warnings.
+  No disk throughput, hostile same-UID isolation, remote enforcement,
+  production load or deployment qualification.
+
 ### Execution placement
 
 [Host API and failure boundaries](EXECUTION.md) · [CLI](../../docs/CLI.md#session-execution) · [SDK](../../docs/SDK.md#hosted-session-workers)

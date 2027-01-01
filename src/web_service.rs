@@ -67,6 +67,11 @@ pub(super) fn dispatch(mut args: WebCommandCliArgs) -> Result<u8> {
     let Some(Command::Service { action }) = args.command.take() else {
         return run_agent(args.into_run());
     };
+    if args.resources.session_resources.is_some() && !matches!(action, Action::Run(_)) {
+        return Err(Error::Denied(
+            "Session limits belong on the service launch, not service management",
+        ));
+    }
     match action {
         Action::Run(paths) => {
             let mut run = args.into_run();

@@ -110,6 +110,7 @@ const PREFIXES: &[(&str, &str)] = &[
     ("context", "Context & compaction"),
     ("state", "Session & state"),
     ("session", "Session & state"),
+    ("resource-profile", "Session & state"),
     ("agent", "Agent & instructions"),
     ("skill", "Agent & instructions"),
     ("workspace", "Workspace & target"),

@@ -526,6 +526,10 @@ pub(crate) struct ToolCliArgs {
     #[cfg(feature = "web")]
     #[arg(long, value_enum, requires = "subagents")]
     subagent_execution: Vec<SessionExecution>,
+    /// Aggregate budget per child tree. Requires process-only placements.
+    #[cfg(feature = "web")]
+    #[arg(long, requires = "subagent_execution", value_name = "LIMITS")]
+    subagent_resources: Option<aw_agent_core::Resources>,
     /// File tools for isolated child worktrees: off, read-only or rw. No shell.
     #[arg(long, default_value = "off")]
     subagent_tools: aw::ToolMode,
@@ -770,6 +774,52 @@ pub(crate) enum SessionExecution {
 }
 
 #[cfg(feature = "web")]
+#[derive(Clone, Debug, Default, clap::Args)]
+pub(crate) struct SessionResources {
+    /// Aggregate budget for each Session (Linux delegation required).
+    #[arg(long, value_name = "LIMITS|NAME")]
+    session_resources: Option<String>,
+    /// Trusted named profile, e.g. small=memory-max=1GiB,cpu-quota=100%.
+    #[arg(long, value_name = "NAME=LIMITS", requires = "session_resources")]
+    resource_profile: Vec<String>,
+}
+
+#[cfg(feature = "web")]
+impl SessionResources {
+    fn resolve(&self) -> Result<Option<aw_agent_core::Resources>> {
+        let Some(selected) = self.session_resources.as_deref() else {
+            return Ok(None);
+        };
+        if self.resource_profile.len() > 64 {
+            return Err(Error::Limit("too many resource profiles"));
+        }
+        let mut profiles = std::collections::BTreeMap::new();
+        for entry in &self.resource_profile {
+            let (name, limits) = entry
+                .split_once('=')
+                .ok_or(Error::Denied("expected NAME=LIMITS"))?;
+            if name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                || profiles.insert(name, limits.parse()?).is_some()
+            {
+                return Err(Error::Denied("invalid or duplicate resource profile"));
+            }
+        }
+        if selected.contains('=') {
+            Ok(Some(selected.parse()?))
+        } else {
+            profiles
+                .remove(selected)
+                .map(Some)
+                .ok_or(Error::Denied("unknown Session resource profile"))
+        }
+    }
+}
+
+#[cfg(feature = "web")]
 impl SessionExecution {
     pub(crate) const SERVER_DEFAULT: Self = Self::Process;
 
@@ -782,7 +832,21 @@ impl SessionExecution {
         }
     }
 
+    #[cfg(test)]
     fn children(modes: &[Self]) -> Result<Option<Arc<subagents::ChildExecution>>> {
+        Self::children_in(modes, None)
+    }
+
+    fn children_in(
+        modes: &[Self],
+        limits: Option<&aw_agent_core::Resources>,
+    ) -> Result<Option<Arc<subagents::ChildExecution>>> {
+        if let Some(limits) = limits {
+            if modes.is_empty() || modes.contains(&Self::InProcess) {
+                return Err(Error::Denied("child resources require process placements"));
+            }
+            aw_agent_core::ResourceDomain::new(limits.clone()).prepare()?;
+        }
         use clap::ValueEnum;
         let default = match modes {
             [] | [Self::InProcess] => return Ok(None),
@@ -797,21 +861,31 @@ impl SessionExecution {
                 children = children.offer(label.get_name(), mode.child())?;
             }
         }
-        Ok(Some(Arc::new(subagents::ChildExecution::new(children)?)))
+        Ok(Some(Arc::new(subagents::ChildExecution::new(
+            children, limits,
+        )?)))
     }
 
     pub(crate) fn executor(
         self,
+        resources: &SessionResources,
     ) -> Result<Option<Arc<dyn aw_agent_core::resident::SessionExecutor>>> {
+        let limits = resources.resolve()?;
         let sandboxed = match self {
+            Self::InProcess if limits.is_some() => {
+                return Err(Error::Denied("Session resources require a process"))
+            }
             Self::InProcess => return Ok(None),
             Self::Process => false,
             Self::SandboxedProcess => true,
         };
-        Ok(Some(Arc::new(aw::session_process::SessionProcess::new(
-            std::env::current_exe()?,
-            sandboxed,
-        )?)))
+        let mut process =
+            aw::session_process::SessionProcess::new(std::env::current_exe()?, sandboxed)?;
+        if let Some(limits) = limits {
+            aw_agent_core::ResourceDomain::new(limits.clone()).prepare()?;
+            process = process.resources(limits)?;
+        }
+        Ok(Some(Arc::new(process)))
     }
 }
 
@@ -1484,6 +1558,9 @@ struct AgentCliArgs {
     #[cfg(feature = "web")]
     #[arg(long, value_enum, default_value_t = SessionExecution::SERVER_DEFAULT)]
     session_execution: SessionExecution,
+    #[cfg(feature = "web")]
+    #[command(flatten)]
+    resources: SessionResources,
     #[command(flatten)]
     startup: AgentStartupArgs,
     #[command(flatten)]
@@ -1504,6 +1581,9 @@ struct WebCommandCliArgs {
     #[cfg(feature = "web")]
     #[arg(long, value_enum, default_value_t = SessionExecution::SERVER_DEFAULT)]
     session_execution: SessionExecution,
+    #[cfg(feature = "web")]
+    #[command(flatten)]
+    resources: SessionResources,
     #[cfg(all(feature = "web", target_os = "linux"))]
     #[command(subcommand)]
     command: Option<web_service::Command>,
@@ -1562,6 +1642,8 @@ pub(crate) struct RunArgs {
     web: bool,
     #[cfg(feature = "web")]
     session_execution: SessionExecution,
+    #[cfg(feature = "web")]
+    session_limits: SessionResources,
     app_mode: AppModeArg,
     tui_mode_override: Option<config::TuiMode>,
     socket: Option<PathBuf>,
@@ -1669,6 +1751,8 @@ pub(crate) struct RunArgs {
     subagents: bool,
     #[cfg(feature = "web")]
     subagent_execution: Vec<SessionExecution>,
+    #[cfg(feature = "web")]
+    subagent_resources: Option<aw_agent_core::Resources>,
     subagent_tools: aw::ToolMode,
     subagent_max_created: u32,
     subagent_max_active: u32,
@@ -1870,6 +1954,8 @@ impl RunArgs {
             diagnostics_protocol: false,
             web,
             #[cfg(feature = "web")]
+            session_limits: SessionResources::default(),
+            #[cfg(feature = "web")]
             session_execution: if web || agent_mode {
                 SessionExecution::SERVER_DEFAULT
             } else {
@@ -1996,6 +2082,8 @@ impl RunArgs {
             subagents: tools.subagents,
             #[cfg(feature = "web")]
             subagent_execution: tools.subagent_execution,
+            #[cfg(feature = "web")]
+            subagent_resources: tools.subagent_resources,
             subagent_tools: tools.subagent_tools,
             subagent_max_created: tools.subagent_max_created,
             subagent_max_active: tools.subagent_max_active,
@@ -2245,6 +2333,7 @@ impl AgentCliArgs {
         #[cfg(feature = "web")]
         {
             run.session_execution = self.session_execution;
+            run.session_limits = self.resources;
         }
         run
     }
@@ -2269,6 +2358,7 @@ impl WebCommandCliArgs {
         #[cfg(feature = "web")]
         let run = RunArgs {
             session_execution: self.session_execution,
+            session_limits: self.resources,
             ..run
         };
         run
@@ -2917,7 +3007,7 @@ fn run_agent_with_shell_containment(
                 "--subagent-execution requires --subagent-enabled on a native SQLite owner",
             ));
         }
-        SessionExecution::children(&args.subagent_execution)?
+        SessionExecution::children_in(&args.subagent_execution, args.subagent_resources.as_ref())?
     };
     #[cfg(all(feature = "web", target_os = "linux"))]
     let child_mcp = args.server_control_child_mcp.is_some();
@@ -2951,7 +3041,7 @@ fn run_agent_with_shell_containment(
         ));
     }
     #[cfg(feature = "web")]
-    let session_executor = args.session_execution.executor()?;
+    let session_executor = args.session_execution.executor(&args.session_limits)?;
     let standalone_web = wants_web && !wants_owner;
     if !standalone_web && (args.web_save_defaults || args.web_ignore_defaults) {
         return Err(Error::Config("web defaults apply only to standalone aw web".into()));
@@ -4320,7 +4410,10 @@ fn run_agent_with_shell_containment(
                                 .ok_or(Error::Denied(
                                     "selected child MCP requires managed child workers",
                                 ))?;
-                            let tools = owner_runtime.block_on(aw_mcp::prepare_tools(&args.mcp))?;
+                            let tools = owner_runtime.block_on(aw_mcp::prepare_tools_in(
+                                &args.mcp,
+                                agent.resource_domain(),
+                            ))?;
                             workers.offer_mcp_tools(key, tools)?;
                         }
                         Some(Arc::new(
@@ -4852,7 +4945,7 @@ fn run_schedule_due(args: ScheduleRunDueCliArgs) -> Result<u8> {
         .min(i64::MAX as u128) as i64;
     // Reject unsupported or ambiguous placement before claiming a scheduled run.
     #[cfg(feature = "web")]
-    SessionExecution::children(&args.tools.subagent_execution)?;
+    SessionExecution::children_in(&args.tools.subagent_execution, args.tools.subagent_resources.as_ref())?;
     let (store, definitions) = sessions::open_sqlite_owner_with_definitions(&state)?;
     // One owner and one cutoff. Only a verified pre-intent wait yields
     // to another schedule. Each admitted pipeline prints its own result.
@@ -13505,6 +13598,23 @@ mod phase54_cli_tests {
     #[cfg(feature = "web")]
     #[test]
     fn session_execution_is_a_server_launch_option() {
+        let Some(TopCommand::Web { args }) = cli_taxonomy::parse::<Cli>([
+            "aw",
+            "web",
+            "--session-resources",
+            "small",
+            "--resource-profile",
+            "small=memory-max=1GiB,cpu-quota=50%",
+        ])
+        .command
+        else {
+            panic!("web command")
+        };
+        let mut settings = args.into_run().session_limits;
+        assert_eq!(settings.resolve().unwrap().unwrap().cpu_quota, Some(50));
+        assert!(SessionExecution::InProcess.executor(&settings).is_err());
+        settings.resource_profile.push("small=tasks-max=10".into());
+        assert!(settings.resolve().is_err());
         assert_eq!(
             parse(&["aw"]).run.into_run().session_execution,
             SessionExecution::InProcess

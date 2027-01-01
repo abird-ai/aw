@@ -16,7 +16,7 @@ operations, typed facts, borrowed data and thin adapters.
 
 ## Execution placement
 
-[Runtime scope and target design](EXECUTION.md) · [Rollout](TODO.md#execution-placement)
+[Runtime scope and target design](EXECUTION.md) · [Resource domains](RESOURCES.md) · [Rollout](TODO.md#execution-placement)
 
 The CLI server commands default to one private process per active Session.
 Ordinary CLI, SDK and RPC calls remain direct. Use `--session-execution`

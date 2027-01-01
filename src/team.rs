@@ -48,6 +48,8 @@ pub(crate) enum Command {
         /// Execution mode for each private participant Session.
         #[arg(long, value_enum, default_value_t = crate::SessionExecution::SERVER_DEFAULT)]
         session_execution: crate::SessionExecution,
+        #[command(flatten)]
+        resources: crate::SessionResources,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -407,11 +409,12 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
             config,
             listen,
             session_execution,
+            resources,
         } => {
             if !listen.ip().is_loopback() {
                 return Err(Error::Denied("team listener must be numeric loopback"));
             }
-            let executor = session_execution.executor()?;
+            let executor = session_execution.executor(&resources)?;
             let prepared = prepare(&team_file, config.as_deref())?;
             let store = open_store(&prepared)?;
             super::runtime()?.block_on(async move {

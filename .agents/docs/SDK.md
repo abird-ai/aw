@@ -4176,6 +4176,45 @@ A Tool bound with `Placement::per_agent` owns a private team: use a new
 builder and binding for each Agent. `fresh_execution_identity()` rejects
 those registrations instead of silently sharing them.
 
+Optional [resource domains](../plans/shared-agent-apis/RESOURCES.md) charge
+private processes to the originating Session, including local shell/Graph
+Jobs even when the owner launches them. A reusable `SessionProcess::resources`
+policy creates a new allowance on `fresh_execution_identity()`. Pass
+`agent.session_executor()` to a child only to retain the **same** allowance.
+For independent placements prepare a new plan. Supply the executor **before**
+attaching local MCP peers. A mismatched private process domain is rejected.
+
+```rust
+use aw_host::execution::{Execution, ResourceDomain, Resources, Supervisor, Worker};
+
+let workloads = ResourceDomain::new("memory-max=6GiB,tasks-max=512".parse()?);
+let session: Resources = "memory-max=1GiB,cpu-quota=200%,tasks-max=128".parse()?;
+let worker = Worker::process().resources("cpu-quota=100%".parse()?)?;
+let supervisor = Supervisor::new().support(worker.clone());
+let owner = supervisor.cohort().session(binding); // trusted AgentExecutionBinding
+let plan = Execution::per_session(worker)
+    .in_domain(workloads.clone())
+    .resources(session);
+// Supply the actual pins and use bind_route for independent Tools.
+let prepared = supervisor.prepare(&plan, &[], &owner)?;
+let budget = prepared.resource_domain().unwrap().clone();
+budget.prepare()?; // optional eager host preflight
+// After launch, budget.usage()? reads the whole tree.
+```
+
+For a private launcher without a placement plan, use
+`SessionProcess::new(executable, false)?.resources(session)?`.
+`agent.resource_domain()` exposes the live aggregate. A shared worker's
+limits cover **all** its lanes. A plugin can select a collective budget
+with `ProcessPlugin::resources` before declaring its exact support.
+
+Rust callers constructing `ToolContext` directly must supply
+`resource_domain` (`None` for an unconstrained root). Forward the original
+handle to descendants. Use `PreparedPipeLaunch::inherit_resources` for
+a host launch. Never reconstruct a budget from Tool arguments. Inspect
+`PipeProcess::resource_usage()` or the final `ProcessReceipt::resources`
+without changing the original stop or retry decision.
+
 One lazy broker runtime per host process reserves up to 32 worker processes
 and 128 lanes across private Sessions, Agent groups and compute teams.
 `with_capacity` can impose a tighter Session budget. Share a launcher across

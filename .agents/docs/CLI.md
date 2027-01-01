@@ -30,6 +30,28 @@ an interrupted request just because the worker stopped.
 Use `--subagent-execution` separately for permitted native CLI children.
 The server switch does not grant delegation.
 
+### Resource limits
+
+For a whole-instance ceiling, configure the service manager alone. To limit
+**each Session tree** on Linux, first provide a [delegated service](../plans/shared-agent-apis/RESOURCES.md#linux-host).
+For example, inside that service:
+
+```sh
+aw web --session-resources 'memory-max=1GiB,cpu-quota=150%,tasks-max=64'
+aw serve --resource-profile 'standard=memory-high=768MiB,memory-max=1GiB,swap-max=0' \
+  --session-resources standard
+```
+
+- Also supported on `aw team serve`: a fresh allowance per participant.
+  Omit the flag for ordinary execution. An unavailable backend or
+  `in-process` placement is an error, not an unconstrained fallback.
+- For native CLI children, add `--subagent-resources 'cpu-quota=50%,tasks-max=32'`
+  to `--subagent-enabled --subagent-execution process`. Every offered
+  placement must be a process. Nested children remain under their ancestors.
+- Percentages are relative to one CPU. [All controls and units](../plans/shared-agent-apis/RESOURCES.md#policy-reference)
+  include per-device I/O, not disk capacity. A budget is not a sandbox.
+  Keep separate headroom for owner-side work and recovery.
+
 ## Native Agent references
 
 In a durable Session, native Jobs and model history-source requests accept `^` for the current Agent’s visible parent. Forking history does not create a parent relation. A direct parent can queue work or request close on its delegated child, not on a sibling history fork in the child’s Session. Attached RPC clients use canonical refs instead.
