@@ -47,6 +47,14 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   approved owner, claim, retirement and restore guarantees. No new replay
   or transfer.
 
+### Consumer APIs
+
+- [x] [Proposed Rust shapes and migration paths](CONSUMERS.md) for Platform
+  and Dotlink. Design only; no dependency, source or consumer changes.
+- [ ] Pending design approval: exact receipt checks and finite Job projection
+  first; request-aware admission, Process, filesystem and API ergonomics next.
+  Keep consumer adoption and production lifecycle qualification independent.
+
 ### Execution resources
 
 [Enforcement and boundaries](RESOURCES.md) · [CLI](../../docs/CLI.md#resource-limits) · [SDK](../../docs/SDK.md#hosted-session-workers)
@@ -130,6 +138,15 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   providers, release performance, production load or deployment qualification.
 
 ## Tests and verification
+
+### Consumer API checks
+
+- [ ] At implementation, reuse approval and provider fixtures for refusal
+  before intent, original writer and lost admission ACK; exercise finite
+  MCP delivery with a tight envelope, skipped node and unread gap. Cover
+  Process overflow, uncertain launch and scoped mutation with existing suites.
+- [ ] Verify reduced dependency graphs and real consumer builds at their
+  selected pins before claiming adoption. No live rollout implied.
 
 ### Local SDK mechanisms
 
