@@ -5,7 +5,7 @@
 //! which owns status classification. Output truncation is observability only;
 //! incomplete reader/drain state is an independent `Status::incomplete` fact
 //! and never erases an otherwise known physical/semantic process outcome.
-use super::{batch::Status, status::Primary};
+use super::status::{Primary, Status};
 pub use crate::execution_stop::Cleanup;
 use crate::execution_stop::{StopReason, StopRecord};
 use std::fmt::{self, Write as _};
@@ -177,7 +177,7 @@ impl ProcessTerminal {
 
     /// The aggregate status has an 8 KiB ceiling for 64 nodes. Keep the
     /// command and per-stream verdicts here; full evidence lives on each node.
-    #[cfg(feature = "durable")]
+    #[cfg(all(feature = "batch", feature = "durable"))]
     pub(super) fn append_graph_detail(self, text: &mut String) {
         write!(text, "exit={}", self.exit).expect("string");
         if let Some(reason) = self.stop_reason() {

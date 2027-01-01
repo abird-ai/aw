@@ -16,7 +16,7 @@ enable the other features.
 | full | no | rw plus opt-in async, durable task and sandbox modules |
 | read / write / binary / lifecycle | indirect | Fine-grained compiling of tool families |
 | async | no | Tokio adapter only, no second execution runtime |
-| durable | no | Task fencing, spool, checkpoints and retention; host journal remains owner |
+| durable | no | Process facts, task fencing, spool, checkpoints and retention without the batch compiler; host owns the journal |
 | sandbox | no | Host-selected isolation plan, no model shell grant |
 
 These are build features ONLY. The runtime host separately authenticates

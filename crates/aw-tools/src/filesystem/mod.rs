@@ -27,7 +27,7 @@ pub mod private_artifact;
 pub mod progress;
 #[cfg(feature = "rw")]
 pub mod request;
-#[cfg(feature = "batch")]
+#[cfg(any(feature = "batch", feature = "durable"))]
 pub mod runner;
 pub mod schema;
 pub mod status;
