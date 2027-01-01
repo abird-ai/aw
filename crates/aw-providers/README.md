@@ -25,6 +25,11 @@ argument limits, token ceilings and bounded filtered refusal text. Stage
 privately, call `finish_model` at clean EOF, and inspect the per-send
 `Observation` even on failure. Check the final consumer feature union.
 
+Metered Chat can [validate usage](../../.agents/docs/SDK.md#use-a-restricted-sender)
+without reparsing SSE. `usage_aliases` selects cache hit/miss handling;
+`validate_usage` receives typed canonical detail presence, checked totals
+and a borrowed normalized breakdown. It can reject, never override checks.
+
 An input error ends the response, including when using the Chat, Responses
 or Ollama decoder directly. Discard provisional output and the decoder.
 A later completion marker cannot release earlier calls. Gemini accepts

@@ -1919,6 +1919,25 @@ Feed `plan.decoder(&mut observation, stage.writer())?` incrementally; consume
 `finish_model()` only at clean EOF. Check `observation.token_overrun()` even
 on failure. A typed rejection never grants retry or execution.
 
+For canonical Chat billing counters, configure the reader before binding:
+
+```rust
+use aw_providers::codec::chat::{Aliases, Completions};
+
+let plan = Completions::metered(limits)
+    .usage_aliases(Aliases::Ignore)
+    .validate_usage(|u| {
+        u.cached_input().valid_if_present() && u.reasoning().valid_if_present()
+    })
+    .bind(&spec)?;
+```
+
+This allows absent detail objects and zero counts, but not null objects or
+missing counters. `Ignore` excludes top-level `prompt_cache_hit_tokens` and
+`prompt_cache_miss_tokens`. `Reject` forbids either key; the default
+`Recognize` checks and merges them. Neither alias fills a missing canonical
+detail in the validator. The predicate runs before EOF, not at settlement.
+
 ### Continue or erase under owner custody
 
 - **Opt-in direct journals only.** Implement the [exchange protocol](../plans/shared-agent-apis/CONTINUITY.md#sealed-successor-not-transcript-replay)

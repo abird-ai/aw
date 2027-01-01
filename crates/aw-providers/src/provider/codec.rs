@@ -93,10 +93,16 @@ impl<'s> ResponsePlan<'s> {
 
 pub mod chat {
     use super::*;
+    pub use crate::metering::{
+        chat::{Aliases, UsageReport},
+        Detail,
+    };
     use aw_agent_core::{json::MAX_DEPTH, limits::MAX_OUTPUT_BYTES, tool::MAX_TOOL_ARGUMENT_BYTES};
 
     pub struct Completions {
         pub(in crate::provider) tokens: TokenLimits,
+        pub(in crate::provider) aliases: Aliases,
+        pub(in crate::provider) usage_validator: Option<fn(UsageReport<'_>) -> bool>,
         pub(in crate::provider) indexed: bool,
         pub(in crate::provider) json: JsonLimits,
         pub(in crate::provider) refusal: Option<usize>,
@@ -106,6 +112,8 @@ pub mod chat {
         pub fn metered(tokens: TokenLimits) -> Self {
             Self {
                 tokens,
+                aliases: Aliases::Recognize,
+                usage_validator: None,
                 indexed: false,
                 json: JsonLimits {
                     depth: MAX_DEPTH,
@@ -115,6 +123,22 @@ pub mod chat {
                 forbidden: Vec::new(),
             }
         }
+        /// Select how to treat prompt_cache_hit_tokens and prompt_cache_miss_tokens.
+        /// The default recognizes both and checks their consistency.
+        pub fn usage_aliases(mut self, aliases: Aliases) -> Self {
+            self.aliases = aliases;
+            self
+        }
+
+        /// Set the additional check on the terminal usage report. Combine rules
+        /// in one pure predicate; setting it again replaces the previous check.
+        /// Runs at most once after mandatory usage checks, before EOF. Returning
+        /// false invalidates usage and prevents both replies and proposal rejections.
+        pub fn validate_usage(mut self, accept: fn(UsageReport<'_>) -> bool) -> Self {
+            self.usage_validator = Some(accept);
+            self
+        }
+
         pub fn indexed_calls(mut self) -> Self {
             self.indexed = true;
             self
@@ -438,6 +462,9 @@ mod tests {
                 output: 2,
             })
             .indexed_calls()
+            .validate_usage(|u| {
+                u.cached_input().valid_if_present() && u.reasoning().valid_if_present()
+            })
             .filtered_refusal(4)
             .forbid_field("rejected_tools")
             .forbid_field("private_trace")
@@ -478,6 +505,16 @@ mod tests {
             panic!()
         };
         assert_eq!(reply.reply().tool_calls()[0].id, "ax");
+
+        // A known proposal fault cannot qualify for correction on invalid usage.
+        let rejected = good
+            .replace(r#""b""#, r#""old""#)
+            .replace(r#"{"reasoning_tokens":1}"#, "null");
+        let mut obs = Observation::default();
+        assert!(parse(&rejected, &mut obs).is_err());
+        assert!(obs.invalid_usage);
+        assert_eq!(obs.reported_total(), Some(9));
+
         for (body, expected) in [
             (good.replace("\"b\"", "\"old\""), CallFault::InvalidId),
             (good.replace("\"b\"", "\"ax\""), CallFault::InvalidId),
@@ -613,6 +650,75 @@ mod tests {
             assert_eq!(obs.reported_charge.unwrap().pico, 10001);
             assert!(!obs.invalid_usage);
         }
+    }
+
+    #[test]
+    fn metered_details_keep_canonical_presence_separate_from_aliases() -> Result<()> {
+        use crate::codec::{
+            chat::{Aliases, Completions, Detail},
+            OutputSpec, ResponseSpec, TokenLimits,
+        };
+
+        let spec = ResponseSpec::new("m", OutputSpec::default())?;
+        let policy = || {
+            Completions::metered(TokenLimits {
+                input: 7,
+                output: 2,
+            })
+        };
+        let read = |policy: Completions, mut usage: Value| -> Result<Observation> {
+            usage["prompt_tokens"] = json!(7);
+            usage["completion_tokens"] = json!(2);
+            usage["total_tokens"] = json!(9);
+            let event = json!({"id":"r","model":"m","choices":[],"usage":usage});
+            let mut obs = Observation::default();
+            let mut stage = spec.stage();
+            let mut decoder = policy.bind(&spec)?.decoder(&mut obs, stage.writer())?;
+            decoder.push(TEXT.as_bytes())?;
+            decoder.push(format!("data: {event}\n\n").as_bytes())?;
+            decoder.push(DONE.as_bytes())?;
+            decoder.finish_model()?;
+            Ok(obs)
+        };
+
+        let strict = || {
+            policy().usage_aliases(Aliases::Ignore).validate_usage(|u| {
+                u.cached_input().valid_if_present() && u.reasoning().valid_if_present()
+            })
+        };
+        let alternate = json!({"prompt_cache_hit_tokens":4, "prompt_cache_miss_tokens":3});
+        let obs = read(strict(), alternate.clone())?;
+        assert_eq!((obs.usage.cache_read, obs.usage.cache_misses), (None, None));
+        let recognized = policy().validate_usage(|u| {
+            u.cached_input() == Detail::Absent && u.breakdown.cache_read == Some(4)
+        });
+        read(recognized, alternate)?;
+
+        let zero = json!({
+            "prompt_tokens_details":{"cached_tokens":0},
+            "completion_tokens_details":{"reasoning_tokens":1},
+            "prompt_cache_hit_tokens":4
+        });
+        let obs = read(strict(), zero)?;
+        assert_eq!(
+            (obs.usage.cache_read, obs.usage.reasoning),
+            (Some(0), Some(1))
+        );
+
+        let incomplete = json!({"prompt_tokens_details":null,"completion_tokens_details":{}});
+        let inspect = policy().validate_usage(|u| {
+            u.cached_input() == Detail::Null && u.reasoning() == Detail::Incomplete
+        });
+        read(inspect, incomplete.clone())?;
+        assert!(read(strict(), incomplete).is_err());
+        let missing = json!({"prompt_tokens_details":{}, "prompt_cache_hit_tokens":4});
+        assert!(read(strict(), missing).is_err());
+        let reject = policy().usage_aliases(Aliases::Reject);
+        assert!(read(reject, json!({"prompt_cache_miss_tokens":null})).is_err());
+        let mandatory = policy().validate_usage(|_| panic!("invalid report reached consumer"));
+        let excessive = json!({"prompt_tokens_details":{"cached_tokens":8}});
+        assert!(read(mandatory, excessive).is_err());
+        Ok(())
     }
 
     #[test]

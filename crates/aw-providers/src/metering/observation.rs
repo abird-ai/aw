@@ -1,6 +1,9 @@
 //! Cumulative provider counters. Details are subsets of the corresponding
 //! totals, not additional tokens. None never means a confirmed zero.
-use super::{Charge, Currency, Outcome};
+use super::{
+    chat::{Aliases, OpenAiFrame},
+    Charge, Currency, Outcome,
+};
 use aw_agent_core::completion::Usage;
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
@@ -129,7 +132,7 @@ fn remainder(total: Option<u64>, parts: &[Option<u64>]) -> Option<u64> {
         .try_fold(total.unwrap_or(u64::MAX), u64::checked_sub)
 }
 
-fn invalid_parts(total: Option<u64>, parts: &[Option<u64>], complete: bool) -> bool {
+pub(super) fn invalid_parts(total: Option<u64>, parts: &[Option<u64>], complete: bool) -> bool {
     let remaining = remainder(total, parts);
     remaining.is_none() || (complete && total.is_some() && remaining != Some(0))
 }
@@ -422,48 +425,6 @@ impl Observation {
         );
     }
 
-    // Only for a single, terminal Chat report. `openai` already checked the
-    // co-reported cache, reasoning, audio and other inclusive detail bounds.
-    pub(crate) fn require_chat_usage(&mut self, usage: &Value) -> crate::Result<()> {
-        let (Some(input), Some(output), Some(total)) = (
-            usage["prompt_tokens"].as_u64(),
-            usage["completion_tokens"].as_u64(),
-            usage["total_tokens"].as_u64(),
-        ) else {
-            return Err(crate::Error::Protocol("missing Chat token counts"));
-        };
-        self.invalid_usage |= input.checked_add(output) != Some(total)
-            || !usage["input_tokens"].is_null()
-            || !usage["output_tokens"].is_null()
-            || !usage["input_tokens_details"].is_null()
-            || !usage["output_tokens_details"].is_null();
-        for (details, bound) in [
-            (&usage["prompt_tokens_details"], input),
-            (&usage["completion_tokens_details"], output),
-        ] {
-            if let Some(fields) = details.as_object() {
-                self.invalid_usage |= fields.iter().any(|(key, value)| {
-                    key.ends_with("_tokens") && value.as_u64().is_none_or(|n| n > bound)
-                });
-            }
-        }
-        let details = &usage["completion_tokens_details"];
-        self.invalid_usage |= invalid_parts(
-            Some(output),
-            &[
-                self.usage.reasoning,
-                self.usage.audio_output,
-                details["accepted_prediction_tokens"].as_u64(),
-                details["rejected_prediction_tokens"].as_u64(),
-            ],
-            false,
-        );
-        if self.invalid_usage || self.invalid_charge {
-            return Err(crate::Error::Protocol("invalid Chat usage report"));
-        }
-        Ok(())
-    }
-
     // Route and charge conflicts are independent of token report acceptance.
     pub(crate) fn openai_metadata(&mut self, root: &Value, data: &str, responses: bool) {
         self.route(root);
@@ -487,21 +448,40 @@ impl Observation {
     }
 
     pub(crate) fn openai(&mut self, root: &Value, data: &str, responses: bool) {
+        self.openai_frame(root, data, responses, Aliases::Recognize);
+    }
+
+    pub(crate) fn openai_frame<'a>(
+        &mut self,
+        root: &'a Value,
+        data: &str,
+        responses: bool,
+        aliases: Aliases,
+    ) -> Option<OpenAiFrame<'a>> {
         self.openai_metadata(root, data, responses);
         let u = &root["usage"];
         if u.is_null() {
-            return;
+            return None;
         }
-        let (input, output) = if responses {
-            ("input_tokens", "output_tokens")
+        let (input, output, prompt_details, completion_details) = if responses {
+            (
+                "input_tokens",
+                "output_tokens",
+                "input_tokens_details",
+                "output_tokens_details",
+            )
         } else {
-            ("prompt_tokens", "completion_tokens")
+            (
+                "prompt_tokens",
+                "completion_tokens",
+                "prompt_tokens_details",
+                "completion_tokens_details",
+            )
         };
-        let (i, o) = if responses {
-            (&u["input_tokens_details"], &u["output_tokens_details"])
-        } else {
-            (&u["prompt_tokens_details"], &u["completion_tokens_details"])
-        };
+        let prompt_details = u.get(prompt_details);
+        let completion_details = u.get(completion_details);
+        let i = prompt_details.unwrap_or(&Value::Null);
+        let o = completion_details.unwrap_or(&Value::Null);
         let b = &mut self.usage;
         self.invalid_usage |=
             !u.is_object() || [i, o].iter().any(|v| !v.is_null() && !v.is_object());
@@ -509,9 +489,20 @@ impl Observation {
         let prompt = counter(&mut b.totals.input_tokens, &u[input], invalid);
         let completion = counter(&mut b.totals.output_tokens, &u[output], invalid);
         let cached = counter(&mut b.cache_read, &i["cached_tokens"], invalid);
-        let hits = counter(&mut b.cache_read, &u["prompt_cache_hit_tokens"], invalid);
         let total = counter(&mut self.reported_total, &u["total_tokens"], invalid);
-        let misses = counter(&mut b.cache_misses, &u["prompt_cache_miss_tokens"], invalid);
+        const HITS: &str = "prompt_cache_hit_tokens";
+        const MISSES: &str = "prompt_cache_miss_tokens";
+        let (hits, misses) = match aliases {
+            Aliases::Recognize => (
+                counter(&mut b.cache_read, &u[HITS], invalid),
+                counter(&mut b.cache_misses, &u[MISSES], invalid),
+            ),
+            Aliases::Ignore => (None, None),
+            Aliases::Reject => {
+                *invalid |= u.get(HITS).is_some() || u.get(MISSES).is_some();
+                (None, None)
+            }
+        };
         let ttl = &i["cache_write_tokens_details"];
         *invalid |= !ttl.is_null() && !ttl.is_object();
         // Keep only co-reported counts here. Combining a revised subset with
@@ -547,6 +538,12 @@ impl Observation {
             self.additional_work |= !u["deferred_tools_details"].is_null()
                 || !u["cost_details"]["server_tool_cost"].is_null();
         }
+        Some(OpenAiFrame {
+            usage: u,
+            prompt: prompt_details,
+            completion: completion_details,
+            cached,
+        })
     }
 
     pub(crate) fn messages(&mut self, message: &Value, totals: &Usage) {

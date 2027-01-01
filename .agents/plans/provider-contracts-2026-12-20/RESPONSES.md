@@ -248,6 +248,8 @@ stream, an HTTP connection, a token report or even JSON.
 // aw_providers::codec; named wire options only at this boundary.
 impl chat::Completions {
     pub fn metered(tokens: TokenLimits) -> Self;
+    pub fn usage_aliases(self, aliases: chat::Aliases) -> Self;
+    pub fn validate_usage(self, accept: fn(chat::UsageReport<'_>) -> bool) -> Self;
     pub fn indexed_calls(self) -> Self;
     pub fn json_limits(self, limits: JsonLimits) -> Self;
     pub fn filtered_refusal(self, max_chars: usize) -> Self;
@@ -315,6 +317,8 @@ let spec = ResponseSpec::new(&expected.model, OutputSpec::default())?
 let plan = chat::Completions::metered(TokenLimits {
         input: u64::from(input_ceiling), output: expected.max,
     })
+    .usage_aliases(chat::Aliases::Ignore)
+    .validate_usage(|u| u.cached_input().valid_if_present() && u.reasoning().valid_if_present())
     .indexed_calls()
     .json_limits(JsonLimits { raw_argument_bytes: 16 * 1024, depth: 32 })
     .filtered_refusal(2048)
@@ -367,6 +371,14 @@ caller, partial response or lost receipt is not proof the upstream stopped.
   Keep prior usage, invalid/conflict flags and known overruns on error,
   cancellation and drop. A known excess outranks a later failure. No
   extrapolating prices or exact usage from a partial report.
+- `UsageReport` exposes checked `input_tokens`, `output_tokens`,
+  `total_tokens` and borrowed `breakdown`. `cached_input()` and `reasoning()`
+  preserve canonical detail shape as `Detail::{Absent, Null, Incomplete, Value}`.
+  Top-level prompt cache hits/misses are recognized by default, ignored or
+  forbidden by policy. Never use them to fill a missing nested field.
+  The optional predicate runs at most once after mandatory usage checks.
+  False marks `invalid_usage` and prevents both replies and typed rejections.
+  No raw event access, mutation, settlement or callback on each delta.
 - `stop` needs visible nonempty text. `length` has no calls. In filtered
   mode only `content_filter` may have refusal text: nonblank, bounded in
   Unicode scalar values across fragments, empty content, no calls. Expose

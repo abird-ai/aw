@@ -136,6 +136,7 @@ impl ChatEvidence {
         root: &Value,
         finished: bool,
         observation: &mut crate::metering::Observation,
+        usage: Option<crate::metering::chat::OpenAiFrame<'_>>,
     ) -> Result<()> {
         if let Some(bound) = &self.bound {
             bound.envelope(root, observation)?;
@@ -170,7 +171,7 @@ impl ChatEvidence {
             .as_array()
             .ok_or(Error::Protocol("missing choices"))?;
         let terminal = match choices.as_slice() {
-            [] if finished && !root["usage"].is_null() => true,
+            [] if finished && usage.is_some() => true,
             [choice] if !finished && choice["index"].as_u64() == Some(0) => {
                 let delta = &choice["delta"];
                 if !choice["message"].is_null()
@@ -188,11 +189,12 @@ impl ChatEvidence {
             }
             _ => return Err(Error::Protocol("ambiguous Chat choice or usage")),
         };
-        if !root["usage"].is_null() {
+        if let Some(frame) = usage {
             if !terminal {
                 return Err(Error::Protocol("nonterminal Chat usage"));
             }
-            observation.require_chat_usage(&root["usage"])?;
+            let validate = self.bound.as_ref().and_then(|b| b.policy.usage_validator);
+            observation.require_chat_usage(frame, validate)?;
             self.reported = true;
         }
         Ok(())
@@ -386,7 +388,8 @@ impl OpenAiDecoder {
                 obs.invalid_usage |= !o["usage"].is_null();
                 return Err(Error::Protocol("data after terminal Chat usage"));
             }
-            obs.openai(&o, data, false);
+            let aliases = bound.map(|b| b.policy.aliases).unwrap_or_default();
+            let usage = obs.openai_frame(&o, data, false, aliases);
             // A rejected frame can still report inclusive output. Observe
             // the split evidence without accepting or retaining the delta.
             obs.saw_reasoning |= self.meta.finish_reason.is_empty()
@@ -395,18 +398,23 @@ impl OpenAiDecoder {
                     .flatten()
                     .any(|v| v.as_str().is_some_and(|s| !s.is_empty()));
             if let Some(proof) = &mut self.metered {
-                proof.event(&o, !self.meta.finish_reason.is_empty(), obs)?;
+                proof.event(&o, !self.meta.finish_reason.is_empty(), obs, usage)?;
+                if proof.reported {
+                    self.meta.usage.clone_from(&obs.usage.totals);
+                }
             }
         }
         if o.get("error").is_some_and(|v| !v.is_null()) {
             return Err(Error::Protocol("provider error event (body withheld)"));
         }
-        if let Some(u) = o.get("usage") {
-            update_totals(
-                &mut self.meta.usage,
-                &u["prompt_tokens"],
-                &u["completion_tokens"],
-            );
+        if self.metered.is_none() {
+            if let Some(u) = o.get("usage") {
+                update_totals(
+                    &mut self.meta.usage,
+                    &u["prompt_tokens"],
+                    &u["completion_tokens"],
+                );
+            }
         }
         let choices = choices.ok_or(Error::Protocol("missing choices"))?;
         if choices.is_empty() {

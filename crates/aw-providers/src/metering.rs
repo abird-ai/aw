@@ -1,5 +1,6 @@
 //! Optional, executor-local HTTP observations. Not an authorization, journal,
 //! receipt or budget. No implicit catalog lookup or durable serialization.
+pub(crate) mod chat;
 mod estimate;
 mod observation;
 #[cfg(test)]
@@ -19,6 +20,24 @@ use std::sync::{
 };
 #[cfg(any(test, feature = "http"))]
 use {crate::config::Profile, aw_agent_core::TurnOptions};
+
+/// An optional detail object and the counter it is expected to contain.
+/// Malformed counters fail protocol validation, independently of this view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail<T> {
+    Absent,
+    Null,
+    /// An object was supplied without the requested counter.
+    Incomplete,
+    Value(T),
+}
+
+impl<T> Detail<T> {
+    /// Omission is allowed; a supplied object must contain the counter.
+    pub fn valid_if_present(&self) -> bool {
+        matches!(self, Self::Absent | Self::Value(_))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
