@@ -127,16 +127,33 @@ fn validate_part(part: &Value) -> Result<()> {
     if object.contains_key("thought") && !part["thought"].is_boolean() {
         return Err(Error::Protocol("Gemini thought marker is invalid"));
     }
-    match (
-        object.get("text").and_then(Value::as_str),
-        object.get("functionCall"),
-    ) {
-        (Some(text), None) => {
+    // A Part carries one payload. A second union member must not disappear
+    // behind a caption or ride along in a private Tool continuation.
+    if object.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "inlineData"
+                | "inline_data"
+                | "fileData"
+                | "file_data"
+                | "functionResponse"
+                | "function_response"
+                | "function_call"
+                | "executableCode"
+                | "executable_code"
+                | "codeExecutionResult"
+                | "code_execution_result"
+        )
+    }) {
+        return Err(Error::Protocol("unsupported Gemini part payload"));
+    }
+    match (object.get("text"), object.get("functionCall")) {
+        (Some(Value::String(text)), None) => {
             if text.len() > MAX_TEXT {
                 return Err(Error::Limit("Gemini text part too large"));
             }
         }
-        (None, Some(call)) => {
+        (None, Some(call)) if part["thought"] != true => {
             let name = read_str(call, "name")?;
             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
             let id = if call["id"].is_null() {

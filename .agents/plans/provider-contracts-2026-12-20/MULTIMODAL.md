@@ -263,7 +263,10 @@ let response = decoder.finish()?; // only on clean transport EOF
   `Observation`. Interpret completion per protocol: Chat's marker is not a
   Gemini finish or an Ollama terminal record. No Chat framing imposed on
   binary responses. Validate before extending buffers. A fatal error poisons
-  the response; no executable calls or success on drop.
+  the response; no executable calls or success on drop. A text codec
+  cannot silently drop native media and accept the remaining caption
+  or calls. Check individual parts and terminal aggregates. A private
+  thought is not a Tool proposal.
 - Enforce structural integrity for every codec. Bind additional evidence to the
   request, not `strict: bool`. Refuse before sending if the codec cannot supply
   required evidence. Do not require a Chat token total for an operation priced

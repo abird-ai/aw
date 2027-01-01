@@ -542,13 +542,35 @@ pub struct ResponsesDecoder {
     missing_continuation: bool,
 }
 
-fn message_refuses(item: &Value) -> bool {
-    item["content"]
-        .as_array()
-        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "refusal"))
+fn responses_media(kind: &str) -> bool {
+    matches!(
+        kind,
+        "image_generation_call"
+            | "output_image"
+            | "output_audio"
+            | "output_video"
+            | "audio"
+            | "audio_transcript"
+            | "output_audio_transcript"
+    )
 }
 
 impl ResponsesDecoder {
+    // Streams may report only the part, the enclosing item or the aggregate.
+    // Even after a refusal, check the rest before releasing a terminal.
+    fn observe_output(&mut self, item: &Value) -> Result<()> {
+        for part in std::iter::once(item).chain(item["content"].as_array().into_iter().flatten()) {
+            match part["type"].as_str() {
+                Some("refusal") => self.refused = true,
+                Some(kind) if responses_media(kind) => {
+                    return Err(Error::Protocol("unsupported Responses media output"))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     // Optional evidence may be absent, but a malformed field cannot
     // be ignored if we later release calls.
     fn confirmation_index(&mut self, event: &Value) -> Option<u64> {
@@ -730,7 +752,7 @@ impl ResponsesDecoder {
             }
             "response.content_part.added" | "response.content_part.done" => {
                 self.note_non_function(&event);
-                self.refused |= event["part"]["type"] == "refusal";
+                self.observe_output(&event["part"])?;
                 Ok(Decoded::default())
             }
             "response.output_text.done" | "response.refusal.done" => {
@@ -763,7 +785,7 @@ impl ResponsesDecoder {
                     }
                     return Err(Error::Protocol("Responses output item missing"));
                 };
-                self.refused |= message_refuses(item);
+                self.observe_output(item)?;
                 if item["type"] == "function_call" {
                     self.function_item(output_index()?, item, complete)?;
                 } else {
@@ -825,10 +847,12 @@ impl ResponsesDecoder {
                         "Responses terminal status is inconsistent with completion",
                     ));
                 }
-                let refused = self.refused
-                    || response["output"]
-                        .as_array()
-                        .is_some_and(|items| items.iter().any(message_refuses));
+                if let Some(items) = response["output"].as_array() {
+                    for item in items {
+                        self.observe_output(item)?;
+                    }
+                }
+                let refused = self.refused;
                 self.meta.finish_reason = if self.structured_answer
                     && (kind == "response.incomplete" || response["status"] == "incomplete")
                 {
@@ -861,6 +885,13 @@ impl ResponsesDecoder {
             )),
             "response.failed" | "error" => {
                 Err(Error::Protocol("Responses API error event (body withheld)"))
+            }
+            kind if kind
+                .strip_prefix("response.")
+                .and_then(|tail| tail.split('.').next())
+                .is_some_and(responses_media) =>
+            {
+                Err(Error::Protocol("unsupported Responses media output"))
             }
             // Reasoning/continuation events, lifecycle markers, annotations and
             // completed text items are intentionally not exposed as transcript
@@ -1005,6 +1036,10 @@ impl OllamaDecoder {
             totals
         });
         let m = o.get("message");
+        let images = &o["message"]["images"];
+        if !images.is_null() && !images.as_array().is_some_and(Vec::is_empty) {
+            return Err(Error::Protocol("unsupported Ollama image output"));
+        }
         if let Some(array) = m.and_then(|v| v.get("tool_calls")).filter(|v| !v.is_null()) {
             let array = array
                 .as_array()

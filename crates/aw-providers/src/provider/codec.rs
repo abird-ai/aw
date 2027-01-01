@@ -302,6 +302,43 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_payloads_cannot_be_dropped_to_release_text_or_calls() {
+        use ProviderKind::*;
+        for (kind, body) in [
+            (
+                Gemini,
+                r#"data: {"candidates":[{"content":{"parts":[{"text":"caption","inlineData":{"mimeType":"image/png","data":"AA=="}}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":3}}"#,
+            ),
+            (
+                Gemini,
+                r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}},"fileData":{"fileUri":"hidden"}}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":3}}"#,
+            ),
+            (
+                Gemini,
+                r#"data: {"candidates":[{"content":{"parts":[{"thought":true,"functionCall":{"name":"read","args":{}}}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":3}}"#,
+            ),
+            (
+                Ollama,
+                r#"{"message":{"content":"caption","images":["AA=="]},"done":true,"eval_count":3}"#,
+            ),
+            (
+                OpenaiResponses,
+                r#"data: {"type":"response.completed","response":{"output":[{"type":"image_generation_call","result":"AA=="}],"usage":{"output_tokens":3}}}"#,
+            ),
+        ] {
+            let profile = Profile::for_endpoint(kind, "https://test.invalid/v1");
+            let prepared = prepare(&profile, ResponseEvidence::Protocol).unwrap();
+            let mut obs = Observation::default();
+            let mut text = String::new();
+            let wire = format!("{body}\n\n");
+            let result = decode(prepared, wire.as_bytes().chunks(3), &mut obs, &mut text);
+            assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+            assert!(text.is_empty());
+            assert_eq!(obs.usage.totals.output_tokens, Some(3));
+        }
+    }
+
+    #[test]
     fn native_refusals_are_not_answers_or_permission_to_release_calls() {
         let native = |kind, body: &str| {
             let profile = Profile::for_endpoint(kind, "https://test.invalid/v1");
@@ -327,6 +364,14 @@ mod tests {
                 panic!("expected refusal");
             };
             assert!(matches!(reply.finish(), Finish::Refused));
+        }
+        for media in [
+            r#"data: {"type":"response.audio.delta","delta":"AA=="}"#,
+            r#"data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_image"}]}}"#,
+            r#"data: {"type":"response.content_part.added","part":{"type":"output_audio"}}"#,
+        ] {
+            let body = format!("{media}\n\n{responses}");
+            assert!(native(ProviderKind::OpenaiResponses, &body).is_err());
         }
         let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}"#;
         for delta in [json!({"refusal":"no"}), json!([]), json!({"role":"user"})] {

@@ -3564,6 +3564,10 @@ async fn gemini_calls_require_valid_reasons_and_complete_sse() -> aw::Result<()>
     for (candidate, accept) in [
         (json!({"finishReason":null}), true),
         (json!({"finishReason":"FINISH_REASON_UNSPECIFIED"}), true),
+        (
+            json!({"content":{"parts":[{"text":"caption","inlineData":{"mimeType":"image/png","data":"AA=="}}]}}),
+            false,
+        ),
         (json!({"finishReason":"UNKNOWN"}), false),
         (json!({"finishReason":false}), false),
     ] {
@@ -3667,6 +3671,12 @@ async fn rejected_tool_rounds_keep_independently_reported_usage() -> aw::Result<
             {"function":{"name":"echo"}}
         ]}
     });
+    let mut mixed = ollama.clone();
+    mixed["message"]["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    mixed["message"]["images"] = json!(["AA=="]);
     let anthropic = |stop: &str, closed: bool| {
         let body = messages_sse_with_usage(
             json!({"type":"tool_use","id":"a","name":"echo","input":{}}),
@@ -3689,6 +3699,16 @@ async fn rejected_tool_rounds_keep_independently_reported_usage() -> aw::Result<
                 200,
                 "application/x-ndjson",
                 format!("{ollama}\n").into_bytes(),
+            ),
+            0,
+            3,
+        ),
+        (
+            config::ProviderKind::Ollama,
+            (
+                200,
+                "application/x-ndjson",
+                format!("{mixed}\n").into_bytes(),
             ),
             0,
             3,

@@ -168,10 +168,17 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   HTTP checks, attempt isolation and settlement. Shared native decoders
   accept whole or fragmented input. Metered Chat requires exact identity,
   terminal evidence and clean EOF; rejected proposals expose no calls.
-- [ ] **Extended operations.** Qualify incremental and out-of-order media
-  assembly, concrete mixed-output codecs, custody, accounting and large-body
-  limits together. No implicit approval for durable, remote, paid, long-running
-  or duplex operations. Stock HTTP output remains text and tool calls.
+- [x] **Finite indexed assembly.** [Known-length media and text](../../docs/SDK.md#decode-interleaved-output-in-a-rust-provider)
+  share one attempt budget. Validate each payload once and commit in logical
+  order only after an answer terminal. No change to stock HTTP admission.
+- [x] **Reject unexpected native media.** Gemini mixed payloads and
+  thought-marked calls, Ollama image results and Responses media events,
+  parts and aggregates cannot silently become text or Tool replies.
+  Keep observed usage separate from acceptance.
+- [ ] **Extended operations.** Qualify concrete mixed-output codecs, custody,
+  accounting, decode limits and large-body streaming together. No implicit
+  approval for durable, remote, paid, long-running or duplex operations.
+  Stock HTTP output remains text and tool calls.
 
 ## Tests and verification
 
@@ -190,9 +197,20 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 - [x] Workspace review regressions: effective media and tool-history limits,
   fragmented native refusals, malformed sibling IDs, conflicting charges,
   original writer failures and rejected-stream usage without retry authority.
-- [ ] Before broader enablement: exercise partial binary assembly, reorder
-  and cancellation, compare peak memory on large mixed and ordinary outputs,
-  and verify per-send settlement with the actual restricted sender.
+- [x] A1 `cargo test -p aw-agent-core --features prompt-media --test generation`
+  (8) and `--no-default-features` (3), plus malformed fragments in the
+  library. One-byte PNG chunks, interleaving, missing part, refusal,
+  cancellation and false non-dispatch; no accepted prefix or retry.
+  Five fresh debug processes per case, 512 KiB accepted through the Agent
+  in 4 KiB chunks: median peak RSS 8,992 KiB for text, 7,976 KiB for
+  448 KiB silent WAV plus 64 KiB caption. Whole-process observations,
+  not an allocation guarantee or HTTP benchmark.
+- [x] A1 `cargo test -p aw-providers --features prompt-media --lib`
+  (194) and seven selected `aw-cli --test http_providers` loopbacks:
+  Gemini, Ollama and Responses completion, calls, media input and usage
+  on rejected replies. Unexpected output tests include fragmented bodies.
+- [ ] Before broader enablement, verify codec-specific bounds and per-send
+  settlement with the actual restricted sender.
   No live endpoint or release qualification.
 
 - [x] [One-shot CLI](../../docs/CLI.md) in Full and lightweight builds.
