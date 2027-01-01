@@ -17,6 +17,14 @@ decoder. Select `ResponseEvidence::Protocol` or, for streamed Chat with usage,
 `MeteredTokens`. The caller still owns disclosure, dispatch, staging, clean
 EOF and settlement. A rejected proposal carries no executable calls.
 
+If you already own request bytes, [bind a response reader](../../.agents/plans/provider-contracts-2026-12-20/RESPONSES.md#restricted-sender-example)
+instead. `default-features = false` omits the stock `http` client and
+its TLS dependencies. `codec::ResponsePlan::native` uses native evidence;
+`codec::chat::Completions::metered` can require indexed calls, joined
+argument limits, token ceilings and bounded filtered refusal text. Stage
+privately, call `finish_model` at clean EOF, and inspect the per-send
+`Observation` even on failure. Check the final consumer feature union.
+
 An input error ends the response, including when using the Chat, Responses
 or Ollama decoder directly. Discard provisional output and the decoder.
 A later completion marker cannot release earlier calls. Gemini accepts

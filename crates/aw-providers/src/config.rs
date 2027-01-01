@@ -1,6 +1,5 @@
 use crate::{Error, Result};
 use fs2::FileExt;
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use url::Url;
 
 pub const MAX_CONFIG_BYTES: usize = 128 * 1024;
 pub use aw_agent_core::limits::{
@@ -804,6 +804,7 @@ pub use policy::{
     RequestOptions, Reset, RetrySettings, ScheduledRetry, ScheduledRetrySettings,
     ScheduledRetrySource,
 };
+#[cfg(feature = "http")]
 pub(crate) use presets::RequestHeaders;
 pub use presets::{
     builtins, Adapter, CatalogRoute, CredentialHeader, Dialect, EndpointPolicy, Preset,

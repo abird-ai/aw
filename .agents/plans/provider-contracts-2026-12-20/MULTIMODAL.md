@@ -242,6 +242,10 @@ pub enum Finish {
 
 ## One decoder per response
 
+[Response API](RESPONSES.md) separates Core response requirements,
+private capture and the selected wire proof. The prepared path below remains
+available when AW owns encoding.
+
 Separate the transport from the existing [decoder dispatch](../../../crates/aw-providers/src/provider/stream.rs).
 The stock client and a restricted sender drive the same per-protocol state.
 The public seam for an external sender is a bounded byte consumer, not the

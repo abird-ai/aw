@@ -1,19 +1,23 @@
 //! One decoder per invocation. Framing, timeouts and size limits are shared;
 //! only the selected protocol may establish terminal success.
+#[cfg(feature = "http")]
+use super::ModelReply;
 use super::{
     anthropic,
-    codec::DecodedResponse,
+    codec::{ModelResponse, ResponseSpec},
     compaction::Capture,
     decode::{Decoded, OllamaDecoder, OpenAiDecoder, ResponsesDecoder},
     framing::{Lines, Sse},
-    gemini, DeltaSink, ModelReply,
+    gemini, DeltaSink,
 };
 use crate::{
     config::{Adapter, Profile, Protocol},
     metering::Observation,
     Error, Result,
 };
+#[cfg(feature = "http")]
 use futures_util::StreamExt;
+#[cfg(feature = "http")]
 use std::time::Duration;
 
 pub(super) const MAX_WIRE_BYTES: usize = 32 * 1024 * 1024;
@@ -88,17 +92,18 @@ impl Decoder {
         }
     }
 
-    fn finish(self) -> Result<DecodedResponse> {
+    fn finish(self, spec: Option<&ResponseSpec<'_>>) -> Result<ModelResponse> {
         match self {
-            Self::Chat(d) => return d.finish_response(),
+            Self::Chat(d) => return d.finish_response(spec),
             Self::Responses(d) => d.finish(),
             Self::Messages(d) => d.finish(),
             Self::Gemini(d) => d.finish(),
             Self::Ollama(d) => d.finish(),
         }
-        .map(DecodedResponse::Reply)
+        .map(ModelResponse::Reply)
     }
 
+    #[cfg(feature = "http")]
     pub(super) async fn read(
         self,
         response: reqwest::Response,
@@ -144,15 +149,26 @@ impl Decoder {
                 break;
             }
         }
-        body.finish(observation, sink)?.into_reply()
+        body.finish(observation, sink, None)?.into_reply()
     }
 }
 
 pub(super) enum End {
     // Stock HTTP can stop at an SSE terminal without waiting on a live socket.
+    #[cfg(feature = "http")]
     Protocol,
     // A restricted sender attests clean transport EOF separately.
     Eof,
+}
+
+impl End {
+    fn protocol(&self) -> bool {
+        match self {
+            #[cfg(feature = "http")]
+            Self::Protocol => true,
+            Self::Eof => false,
+        }
+    }
 }
 
 pub(super) struct Body {
@@ -196,7 +212,7 @@ impl Body {
             )?;
             // Ollama validates every record, including any unterminated tail.
             self.marker = emit(item, sink)? && !ndjson;
-            Ok(self.marker && matches!(self.end, End::Protocol))
+            Ok(self.marker && self.end.protocol())
         })
     }
 
@@ -204,9 +220,10 @@ impl Body {
         mut self,
         observation: Option<&mut Observation>,
         sink: &mut DeltaSink<'_>,
-    ) -> Result<DecodedResponse> {
-        if self.marker && matches!(self.end, End::Protocol) {
-            return self.decoder.finish();
+        spec: Option<&ResponseSpec<'_>>,
+    ) -> Result<ModelResponse> {
+        if self.marker && self.end.protocol() {
+            return self.decoder.finish(spec);
         }
         let trailing = self.lines.finish()?;
         if let Decoder::Ollama(d) = &mut self.decoder {
@@ -220,7 +237,7 @@ impl Body {
         {
             return Err(Error::Protocol("stream ended without its completion marker; partial output was not committed to context"));
         }
-        self.decoder.finish()
+        self.decoder.finish(spec)
     }
 }
 

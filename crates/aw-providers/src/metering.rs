@@ -5,17 +5,20 @@ mod observation;
 #[cfg(test)]
 mod tests;
 use crate::{
-    config::{Dialect, Profile, Protocol},
+    config::{Dialect, Protocol},
     Error, Result,
 };
-use aw_agent_core::{InvocationContext, TurnOptions};
+use aw_agent_core::InvocationContext;
 pub use estimate::{estimate, Comparison, CreditPolicy, Estimate, Gap, Line, Quote};
 pub use observation::{Breakdown, Observation};
 use serde::Serialize;
+#[cfg(any(test, feature = "http"))]
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
+#[cfg(any(test, feature = "http"))]
+use {crate::config::Profile, aw_agent_core::TurnOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +101,7 @@ pub struct Attempt {
     pub destination: Option<String>,
     pub context: Option<InvocationContext>,
     /// Standalone compaction is a separate paid operation, not a chat ordinal.
+    #[cfg(feature = "http")]
     pub compaction: Option<Box<crate::provider::compaction::CompactIntent>>,
     pub requested_model: String,
     pub protocol: Protocol,
@@ -130,12 +134,14 @@ impl Attempt {
 /// One callback per attempted HTTP dispatch, including dropped futures.
 /// Use a nonblocking local sink. No credentials or response text are sent.
 #[derive(Clone)]
+#[cfg(any(test, feature = "http"))]
 pub struct Meter {
     connection: String,
     rates: Arc<std::collections::BTreeMap<String, crate::catalog::PinnedQuote>>,
     notify: Arc<dyn Fn(Attempt) + Send + Sync>,
 }
 
+#[cfg(any(test, feature = "http"))]
 impl Meter {
     pub fn new(connection: &str, notify: impl Fn(Attempt) + Send + Sync + 'static) -> Result<Self> {
         crate::config::validate_profile_name(connection)?;
@@ -195,6 +201,7 @@ impl Meter {
             connection: self.connection.clone(),
             destination,
             context: turn.map(|(ctx, _)| ctx.clone()),
+            #[cfg(feature = "http")]
             compaction: None,
             requested_model: model.to_owned(),
             protocol: adapter.protocol,
@@ -216,6 +223,7 @@ impl Meter {
 }
 
 #[cfg(feature = "prompt-image")]
+#[cfg(any(test, feature = "http"))]
 impl Breakdown {
     fn for_prompt(options: &TurnOptions) -> Self {
         let mut usage = Self::default();
@@ -235,12 +243,15 @@ impl Breakdown {
     }
 }
 
+#[cfg(any(test, feature = "http"))]
 pub(crate) struct Pending<'a> {
     meter: &'a Meter,
     report: Option<Box<Attempt>>,
 }
 
+#[cfg(any(test, feature = "http"))]
 impl Pending<'_> {
+    #[cfg(feature = "http")]
     pub(crate) fn compact(&mut self, intent: &crate::provider::compaction::CompactIntent) {
         let report = self.report.as_mut().expect("live attempt");
         report.compaction = Some(Box::new(intent.clone()));
@@ -258,6 +269,7 @@ impl Pending<'_> {
         report.outcome = Outcome::Terminal;
     }
 }
+#[cfg(any(test, feature = "http"))]
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         if let Some(mut report) = self.report.take() {

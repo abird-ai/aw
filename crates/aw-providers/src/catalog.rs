@@ -708,6 +708,7 @@ impl Cache {
 }
 
 /// Configured IDs only, independent of cache location, prices and credentials.
+#[cfg(feature = "http")]
 pub(crate) fn manual_models(profile: &Profile) -> Result<Vec<String>> {
     profile.validate()?;
     Ok(configured_ids(profile))
@@ -888,6 +889,7 @@ impl View {
 }
 /// Private verifier for an observation or rate card, not an account grant.
 #[derive(Clone)]
+#[cfg_attr(not(any(test, feature = "http")), allow(dead_code))]
 struct CredentialCheck {
     salt: [u8; 32],
     tag: String,
@@ -901,18 +903,21 @@ impl CredentialCheck {
         })
     }
 
+    #[cfg(any(test, feature = "http"))]
     fn matches(&self, key: Option<&str>) -> bool {
         self.tag == salted_tag(&self.salt, key.unwrap_or_default().as_bytes())
     }
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(any(test, feature = "http")), allow(dead_code))]
 pub(crate) struct PinnedQuote {
     quote: crate::metering::Quote,
     destination: String,
     credential: CredentialCheck,
 }
 
+#[cfg(any(test, feature = "http"))]
 impl PinnedQuote {
     pub(crate) fn for_request(
         &self,
@@ -1025,6 +1030,7 @@ impl Cache {
         }))
     }
 
+    #[cfg(feature = "http")]
     async fn refresh_snapshot(&self, profile: &Profile) -> Result<CatalogSnapshot> {
         crate::discovery::require_online(profile)?;
         let secret = credential(profile)?;
@@ -1033,6 +1039,7 @@ impl Cache {
     }
     /// Save validated observations before applying local settings and prices.
     /// A listing error does not roll back the new snapshot.
+    #[cfg(feature = "http")]
     pub async fn refresh(&self, profile: &Profile) -> Result<View> {
         let saved = self.refresh_snapshot(profile).await?;
         self.project(profile, Some(saved), None)
@@ -1044,11 +1051,13 @@ impl Cache {
             })
     }
     /// Explicit connection check: no stale, configured or bundled substitutes.
+    #[cfg(feature = "http")]
     pub async fn refresh_models(&self, profile: &Profile) -> Result<Vec<String>> {
         let snapshot = self.refresh_snapshot(profile).await?;
         Ok(snapshot.models.into_iter().map(|item| item.id).collect())
     }
 
+    #[cfg(feature = "http")]
     pub async fn for_setup(&self, profile: &Profile) -> Result<Vec<String>> {
         let mode = profile.discovery_mode();
         if mode == DiscoveryMode::Manual {
@@ -1229,6 +1238,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "http")]
     #[tokio::test]
     async fn first_run_candidates_are_discovered_not_bundled_reference_models() {
         let root = temp_dir("setup");
@@ -1252,6 +1262,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "http")]
     #[tokio::test]
     async fn policy_reprojects_one_snapshot_and_manual_catalog_replaces_all_sources() {
         use crate::config::ModelPolicy;

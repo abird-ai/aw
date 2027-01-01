@@ -19,6 +19,7 @@ pub struct AdmittedRequest {
     model: String,
     destination: String,
     token_field: TokenField,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
     credential: CredentialCheck,
     fetched_at: u64,
     local: ModelContract,
@@ -263,6 +264,7 @@ impl AdmittedRequest {
     }
 
     // Check the actual HTTP key, not a second resolution of its reference.
+    #[cfg(feature = "http")]
     pub(crate) fn check_dispatch(&self, key: Option<&str>) -> Result<()> {
         require_fresh(self.fetched_at)?;
         if !self.credential.matches(key) {

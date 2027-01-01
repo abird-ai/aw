@@ -1,21 +1,28 @@
 //! Live tool follow-ups bound to the effective contract. The envelope never
 //! enters the transcript. Invocation ordinal changes between rounds of a Turn.
-use crate::{
-    config::{destination_fingerprint, Profile},
-    Error, Message, Result,
-};
-use aw_agent_core::{InvocationContext, ModelReply, ToolCall, TurnOptions};
+use crate::{Error, Message, Result};
+#[cfg(any(test, feature = "http"))]
+use aw_agent_core::ModelReply;
+use aw_agent_core::ToolCall;
 use sha2::{Digest, Sha256};
+#[cfg(any(test, feature = "http"))]
+use {
+    crate::config::{destination_fingerprint, Profile},
+    aw_agent_core::{InvocationContext, TurnOptions},
+};
 
 pub(super) const MAX_REASONING: usize = 128 * 1024;
 
 pub(super) struct Continuation {
     history: std::collections::BTreeMap<usize, [u8; 32]>,
+    #[cfg(any(test, feature = "http"))]
     current: [u8; 32],
+    #[cfg(any(test, feature = "http"))]
     required: bool,
 }
 
 impl Continuation {
+    #[cfg(any(test, feature = "http"))]
     pub(super) fn new(
         profile: &Profile,
         model: &str,
@@ -63,7 +70,9 @@ impl Continuation {
         }
         Ok(Self {
             history,
+            #[cfg(any(test, feature = "http"))]
             current: digest.finalize().into(),
+            #[cfg(any(test, feature = "http"))]
             required: contract.requires_replay(),
         })
     }
@@ -78,6 +87,7 @@ impl Continuation {
         Ok(format!("aw:http:2:{digest:x}:"))
     }
 
+    #[cfg(any(test, feature = "http"))]
     pub(super) fn bind(&self, reply: &mut ModelReply) -> Result<()> {
         if self.required && !reply.tool_calls().is_empty() && reply.provider_context.is_none() {
             return Err(Error::Protocol(

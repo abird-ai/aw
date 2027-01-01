@@ -46,6 +46,8 @@ pub struct Observation {
     pub byok: Option<bool>,
     pub reported_charge: Option<Charge>,
     pub invalid_usage: bool,
+    #[serde(skip)]
+    pub(crate) token_overrun: bool,
     pub conflicting_route: bool,
     pub invalid_charge: bool,
     pub additional_work: bool,
@@ -676,4 +678,11 @@ fn exact_cost(data: &str, responses: bool, cost: &Value) -> Option<Charge> {
         serde_json::from_str::<Message>(data).ok()?.usage.cost.get()
     };
     Charge::parse(Currency::OpenRouterCredits, decimal).ok()
+}
+
+impl Observation {
+    /// A configured ceiling was exceeded, even if the response later failed.
+    pub fn token_overrun(&self) -> bool {
+        self.token_overrun
+    }
 }

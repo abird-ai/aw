@@ -176,6 +176,11 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
   partial or thought-marked calls, Ollama image results and Responses media events,
   parts and aggregates cannot silently become text or Tool replies.
   Keep observed usage separate from acceptance.
+- [x] **[Finite responses](RESPONSES.md).** Core projection, private staging,
+  physical-send evidence, independent codec binding, typed indexed-call
+  faults and default-on HTTP feature isolation. No provider trait change.
+- [ ] **Restricted sender.** Verify the actual consumer feature union, request
+  bytes, routing, deadlines, dispatch and settlement against its owner fixtures.
 - [ ] **Extended operations.** Qualify concrete mixed-output codecs, custody,
   accounting, decode limits and large-body streaming together. No implicit
   approval for durable, remote, paid, long-running or duplex operations.
@@ -183,6 +188,10 @@ Base: `760a1aaa13643b81f9246aa9aed2eafb80697d2a`
 
 ## Tests and verification
 
+- [x] Finite response SDK, A1: 148 provider tests without HTTP, 195 with
+  HTTP and media. Reduced normal tree excludes `reqwest`, Rustls, native TLS
+  and OpenSSL. Strict reduced Clippy with media passed. Counts overlap;
+  this does not establish the restricted sender's resolved feature union.
 - [x] [Combined workspace gate](../shared-agent-apis/TODO.md#tests-and-verification):
   direct, bound and admitted calls, ordinary text and tool follow-up, refusal,
   progress then empty final, poisoned output and paid-but-unattached results.

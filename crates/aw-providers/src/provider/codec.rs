@@ -2,13 +2,156 @@
 use super::stream::{Body, Decoder, End, MAX_WIRE_BYTES};
 use crate::{
     config::{Dialect, Profile},
-    metering::{Observation, Outcome},
+    metering::Outcome,
     Error, Result,
 };
 use aw_agent_core::{
     limits::bounded_json, ModelOutput, ModelReply, ModelRequest, OrderedMessages,
     ToolDeclarationEvidence,
 };
+
+pub use crate::metering::Observation;
+pub use aw_agent_core::{
+    response::{
+        CallFault, CallLimits, CallSpec, CapturedReply, ModelResponse, RejectedProposal,
+        ResponseSpec,
+    },
+    Finish, OutputSpec,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct TokenLimits {
+    pub input: u64,
+    pub output: u64,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct JsonLimits {
+    pub raw_argument_bytes: usize,
+    pub depth: usize,
+}
+
+/// Bind an independently encoded request to a single reader before dispatch.
+pub struct ResponsePlan<'s> {
+    spec: &'s ResponseSpec<'s>,
+    decoder: Decoder,
+    router: bool,
+}
+impl<'s> ResponsePlan<'s> {
+    pub fn native(profile: &Profile, spec: &'s ResponseSpec<'_>) -> Result<Self> {
+        profile.validate()?;
+        let contract = profile.generation_contract(spec.model(), None)?;
+        let tools = spec.calls().is_some();
+        if !spec.output().is_text()
+            || tools
+                && (!profile.supports_tools()
+                    || contract.capabilities.tools == Some(false)
+                    || contract.requires_replay())
+        {
+            return Err(Error::Unavailable(
+                "unsupported external response combination",
+            ));
+        }
+        let adapter = profile.adapter();
+        if let Some(schema) = spec.schema_value() {
+            profile.check_schema_protocol(adapter.protocol)?;
+            adapter.protocol.check_schema_assertions(schema)?;
+            if tools
+                && profile.schema_tool_limit()
+                    != aw_agent_core::provider::ToolInputLimit::Unrestricted
+            {
+                return Err(Error::Unavailable("cannot combine schema and tools"));
+            }
+        }
+        Ok(Self {
+            spec,
+            decoder: Decoder::new(
+                adapter,
+                profile,
+                spec.model(),
+                tools,
+                spec.schema_value().is_some(),
+            ),
+            router: contract.dialect == Dialect::Openrouter,
+        })
+    }
+
+    pub fn decoder<'io, 'out>(
+        self,
+        observation: &'io mut Observation,
+        out: &'io mut ModelOutput<'out>,
+    ) -> Result<ResponseDecoder<'io, 'out>>
+    where
+        's: 'io,
+    {
+        ResponseDecoder::start(self.decoder, self.router, Some(self.spec), observation, out)
+    }
+}
+
+pub mod chat {
+    use super::*;
+    use aw_agent_core::{json::MAX_DEPTH, limits::MAX_OUTPUT_BYTES, tool::MAX_TOOL_ARGUMENT_BYTES};
+
+    pub struct Completions {
+        pub(in crate::provider) tokens: TokenLimits,
+        pub(in crate::provider) indexed: bool,
+        pub(in crate::provider) json: JsonLimits,
+        pub(in crate::provider) refusal: Option<usize>,
+        pub(in crate::provider) forbidden: Option<&'static str>,
+    }
+    impl Completions {
+        pub fn metered(tokens: TokenLimits) -> Self {
+            Self {
+                tokens,
+                indexed: false,
+                json: JsonLimits {
+                    depth: MAX_DEPTH,
+                    raw_argument_bytes: MAX_TOOL_ARGUMENT_BYTES,
+                },
+                refusal: None,
+                forbidden: None,
+            }
+        }
+        pub fn indexed_calls(mut self) -> Self {
+            self.indexed = true;
+            self
+        }
+        pub fn json_limits(mut self, limits: JsonLimits) -> Self {
+            self.json = limits;
+            self
+        }
+        pub fn filtered_refusal(mut self, max_chars: usize) -> Self {
+            self.refusal = Some(max_chars);
+            self
+        }
+        pub fn forbid_field(mut self, field: &'static str) -> Self {
+            self.forbidden = Some(field);
+            self
+        }
+
+        pub fn bind<'s>(self, spec: &'s ResponseSpec<'_>) -> Result<ResponsePlan<'s>> {
+            if !spec.output().is_text() {
+                return Err(Error::Unavailable("Chat response requires text output"));
+            }
+            if !(1..=MAX_DEPTH).contains(&self.json.depth)
+                || !(2..=MAX_TOOL_ARGUMENT_BYTES).contains(&self.json.raw_argument_bytes)
+                || self.tokens.input == 0
+                || self.tokens.output == 0
+                || self
+                    .refusal
+                    .is_some_and(|n| !(1..=MAX_OUTPUT_BYTES / 4).contains(&n))
+                || self.forbidden.is_some_and(str::is_empty)
+            {
+                return Err(Error::Limit("invalid metered Chat limits"));
+            }
+            let decoder = super::super::decode::OpenAiDecoder::bound(spec, self);
+            Ok(ResponsePlan {
+                spec,
+                decoder: Decoder::Chat(decoder),
+                router: false,
+            })
+        }
+    }
+}
 
 /// Required response evidence, selected before encoding, not a retry policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,18 +241,7 @@ impl PreparedRequest {
         observation: &'a mut Observation,
         out: &'a mut ModelOutput<'out>,
     ) -> Result<ResponseDecoder<'a, 'out>> {
-        out.check()?;
-        if *observation != Observation::default() {
-            return Err(Error::Conflict("response needs a fresh observation"));
-        }
-        observation.router = self.router;
-        observation.usage.input_images = Some(0);
-        Ok(ResponseDecoder {
-            body: Some(Body::new(self.decoder, End::Eof)),
-            observation,
-            out,
-            outcome: Outcome::Unconfirmed,
-        })
+        ResponseDecoder::start(self.decoder, self.router, None, observation, out)
     }
 }
 
@@ -131,12 +263,20 @@ pub enum DecodedResponse {
     },
 }
 
-impl DecodedResponse {
-    pub(super) fn into_reply(self) -> Result<ModelReply> {
-        match self {
-            Self::Reply(reply) => Ok(reply),
-            Self::Rejected { .. } => Err(Error::Protocol("unusable tool proposal")),
-        }
+impl TryFrom<ModelResponse> for DecodedResponse {
+    type Error = Error;
+    fn try_from(value: ModelResponse) -> Result<Self> {
+        Ok(match value {
+            ModelResponse::Reply(r) => Self::Reply(r),
+            ModelResponse::Rejected(r) => Self::Rejected {
+                call_count: r.call_count(),
+                fault: match r.fault() {
+                    CallFault::InvalidArguments => ProposalFault::InvalidArguments,
+                    CallFault::UnofferedFunction => ProposalFault::UnofferedFunction,
+                    _ => return Err(Error::Protocol("unsupported rejection evidence")),
+                },
+            },
+        })
     }
 }
 
@@ -145,12 +285,42 @@ impl DecodedResponse {
 #[must_use]
 pub struct ResponseDecoder<'a, 'out> {
     body: Option<Body>,
+    spec: Option<&'a ResponseSpec<'a>>,
+    remaining: usize,
     observation: &'a mut Observation,
     out: &'a mut ModelOutput<'out>,
     outcome: Outcome,
 }
 
-impl ResponseDecoder<'_, '_> {
+impl<'a, 'out> ResponseDecoder<'a, 'out> {
+    fn start(
+        decoder: Decoder,
+        router: bool,
+        spec: Option<&'a ResponseSpec<'a>>,
+        observation: &'a mut Observation,
+        out: &'a mut ModelOutput<'out>,
+    ) -> Result<Self> {
+        out.check()?;
+        if *observation != Observation::default() {
+            return Err(Error::Conflict("response needs a fresh observation"));
+        }
+        if spec.is_some_and(|s| s.output() != out.output_spec()) {
+            return Err(Error::Conflict("response writer spec mismatch"));
+        }
+        observation.router = router;
+        if spec.is_none() {
+            observation.usage.input_images = Some(0);
+        }
+        let remaining = spec.map_or(usize::MAX, ResponseSpec::output_bytes);
+        Ok(Self {
+            body: Some(Body::new(decoder, End::Eof)),
+            spec,
+            observation,
+            out,
+            remaining,
+            outcome: Outcome::Unconfirmed,
+        })
+    }
     /// Supply one borrowed chunk (or the entire body). Any failure is fatal.
     pub fn push(&mut self, chunk: &[u8]) -> Result<()> {
         let body = self
@@ -158,6 +328,10 @@ impl ResponseDecoder<'_, '_> {
             .as_mut()
             .ok_or(Error::Protocol("response already rejected"))?;
         let result = body.push(chunk, Some(self.observation), None, &mut |s| {
+            self.remaining = self
+                .remaining
+                .checked_sub(s.len())
+                .ok_or(Error::Limit("response spec output bytes"))?;
             self.out.text(s)
         });
         if result.is_err() {
@@ -167,12 +341,34 @@ impl ResponseDecoder<'_, '_> {
     }
 
     /// Call only upon clean transport EOF, never on timeout or a lost stream.
-    pub fn finish(mut self) -> Result<DecodedResponse> {
+    pub fn finish(self) -> Result<DecodedResponse> {
+        self.finish_model()?.try_into()
+    }
+
+    /// Consume the response exactly once, after clean transport EOF.
+    pub fn finish_model(mut self) -> Result<ModelResponse> {
         let body = self
             .body
             .take()
             .ok_or(Error::Protocol("response already rejected"))?;
-        let response = body.finish(Some(self.observation), &mut |s| self.out.text(s))?;
+        let response = body.finish(
+            Some(self.observation),
+            &mut |s| {
+                self.remaining = self
+                    .remaining
+                    .checked_sub(s.len())
+                    .ok_or(Error::Limit("response spec output bytes"))?;
+                self.out.text(s)
+            },
+            self.spec,
+        )?;
+        if let (Some(spec), ModelResponse::Reply(reply)) = (self.spec, &response) {
+            if let Finish::Calls(batch) = reply.finish() {
+                spec.calls()
+                    .ok_or(Error::Protocol("no tools offered"))?
+                    .check(batch)?;
+            }
+        }
         self.out.check()?;
         self.outcome = Outcome::Terminal;
         Ok(response)
@@ -218,6 +414,131 @@ mod tests {
             &ModelRequest::new("m", &messages, &tools),
             evidence,
         )
+    }
+
+    #[test]
+    fn bound_calls_preserve_original_indexes_and_independent_evidence() -> Result<()> {
+        use super::{
+            chat, CallFault, CallLimits, JsonLimits, ModelResponse, OutputSpec, ResponseSpec,
+            TokenLimits,
+        };
+        let spec = ResponseSpec::new("m", OutputSpec::default())?
+            .with_calls(["read"], ["old"])?
+            .limit_calls(CallLimits {
+                max_calls: 2,
+                max_argument_bytes: 16,
+            })?;
+        let parse = |body: &str, obs: &mut Observation| {
+            let plan = chat::Completions::metered(TokenLimits {
+                input: 7,
+                output: 2,
+            })
+            .indexed_calls()
+            .filtered_refusal(4)
+            .forbid_field("rejected_tools")
+            .json_limits(JsonLimits {
+                raw_argument_bytes: 16,
+                depth: 12,
+            })
+            .bind(&spec)?;
+            let mut stage = spec.stage();
+            let mut d = plan.decoder(obs, stage.writer())?;
+            for chunk in body.as_bytes().chunks(3) {
+                d.push(chunk)?;
+            }
+            let result = d.finish_model();
+            stage.finish(result)
+        };
+        let event = |calls: Value, reason: Value| {
+            format!(
+                "data: {}\r\n\r\n",
+                json!({
+                    "id":"r","model":"m","choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":reason}]
+                })
+            )
+        };
+        let first = event(
+            json!([
+                {"index":0,"type":"function","id":"a","function":{"name":"re","arguments":"{"}},
+                {"index":1,"type":"function","id":"b","function":{"name":"read","arguments":"{}"}}
+            ]),
+            Value::Null,
+        );
+        let last = event(
+            json!([{"index":0,"id":"x","function":{"name":"ad","arguments":"}"}}]),
+            json!("tool_calls"),
+        );
+        let good = format!("{first}{last}{USAGE}{DONE}");
+        let ModelResponse::Reply(reply) = parse(&good, &mut Observation::default())? else {
+            panic!()
+        };
+        assert_eq!(reply.reply().tool_calls()[0].id, "ax");
+        for (body, expected) in [
+            (good.replace("\"b\"", "\"old\""), CallFault::InvalidId),
+            (good.replace("\"b\"", "\"ax\""), CallFault::InvalidId),
+            (good.replace("\"b\"", "\"bad id\""), CallFault::InvalidId),
+            (
+                good.replace("\"read\"", "\"other\""),
+                CallFault::UnofferedFunction,
+            ),
+            (
+                good.replace("\"{}\"", "\"                 {}\""),
+                CallFault::InvalidArguments,
+            ),
+            (
+                good.replace("\"{}\"", "\"[]\""),
+                CallFault::InvalidArguments,
+            ),
+            (
+                format!(
+                    "{}{}",
+                    event(json!([{"index":2,"type":"function"}]), Value::Null),
+                    good
+                ),
+                CallFault::TooManyCalls,
+            ),
+        ] {
+            let mut obs = Observation::default();
+            let ModelResponse::Rejected(fault) = parse(&body, &mut obs)? else {
+                panic!()
+            };
+            assert_eq!(fault.fault(), expected);
+            assert_eq!(obs.reported_total(), Some(9));
+            assert!(parse(&format!("{body}data: "), &mut Observation::default()).is_err());
+        }
+        for body in [
+            good.replace("\"index\":1", "\"index\":3"),
+            good.replace("\"index\":1", "\"index\":128"),
+            good.replace("\"type\":\"function\"", "\"extra\":null"),
+            good.replace("\"model\":", "\"rejected_tools\":null,\"model\":"),
+        ] {
+            assert!(parse(&body, &mut Observation::default()).is_err());
+        }
+        let mut obs = Observation::default();
+        assert!(parse(
+            &format!("{first}{last}{}bad\n", USAGE.replace(":7", ":8")),
+            &mut obs
+        )
+        .is_err());
+        assert!(obs.token_overrun());
+        let refusal = format!(
+            "{}{}{}",
+            TEXT.replace("\"content\":\"hé\"", "\"refusal\":\"no\"")
+                .replace("stop", "content_filter"),
+            USAGE,
+            DONE
+        );
+        let ModelResponse::Reply(r) = parse(&refusal, &mut Observation::default())? else {
+            panic!()
+        };
+        assert_eq!(r.reply().refusal_text(), Some("no"));
+        assert!(!serde_json::to_string(r.reply()).unwrap().contains("\"no\""));
+        assert!(parse(
+            &refusal.replace("\"no\"", "\"     \""),
+            &mut Observation::default()
+        )
+        .is_err());
+        Ok(())
     }
 
     fn metered() -> PreparedRequest {
@@ -298,6 +619,28 @@ mod tests {
             assert!(matches!(result, Ok(DecodedResponse::Reply(_))), "{result:?}");
             assert_eq!(text, "ok");
             assert_eq!(obs.reported_total(), None);
+
+            // Independently encoded request, same native reader and terminal.
+            let history = [Message::text(1, Role::User, "go")];
+            let spec = ModelRequest::new("m", &history, &[])
+                .response_spec()
+                .unwrap()
+                .limit_output(2)
+                .unwrap();
+            let plan = super::ResponsePlan::native(&profile, &spec).unwrap();
+            let mut staged = spec.stage();
+            let mut observation = Observation::default();
+            let mut decoder = plan.decoder(&mut observation, staged.writer()).unwrap();
+            decoder.push(body.as_bytes()).unwrap();
+            let terminal = decoder.finish_model();
+            let super::ModelResponse::Reply(reply) = staged.finish(terminal).unwrap() else {
+                panic!()
+            };
+            assert!(matches!(
+                reply.answer().unwrap().parts().next(),
+                Some(aw_agent_core::Part::Text("ok"))
+            ));
+            assert_eq!(observation.reported_total(), None);
         }
     }
 

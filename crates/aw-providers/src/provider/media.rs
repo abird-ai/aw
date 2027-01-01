@@ -1,8 +1,13 @@
 //! Native user-message parts. Media stays on its original projected message.
+#[cfg(feature = "http")]
 use super::UserParts;
 use crate::config::{Adapter, Dialect, PromptFormat, Protocol};
-use aw_agent_core::{Error, InputDescriptor, Message, PromptPart, Result, TurnOptions};
+use aw_agent_core::{Error, InputDescriptor, Result};
+#[cfg(feature = "http")]
+use aw_agent_core::{Message, PromptPart, TurnOptions};
+#[cfg(feature = "http")]
 use base64::{engine::general_purpose::STANDARD, Engine};
+#[cfg(feature = "http")]
 use serde_json::{json, Value};
 
 enum Encoding {
@@ -12,7 +17,7 @@ enum Encoding {
     OllamaImage,
     ChatVideo,
     ResponsesVideo,
-    InputAudio(&'static str),
+    InputAudio(#[cfg_attr(not(feature = "http"), allow(dead_code))] &'static str),
     AudioString,
     GeminiInline,
 }
@@ -75,6 +80,7 @@ impl Encoding {
         }
     }
 
+    #[cfg(feature = "http")]
     fn encode(&self, mime: &str, bytes: &[u8]) -> Value {
         let data_url = || {
             let mut url = format!("data:{mime};base64,");
@@ -149,6 +155,7 @@ pub(super) fn validate(
     Ok(())
 }
 
+#[cfg(feature = "http")]
 pub(super) fn user_parts(
     adapter: Adapter,
     messages: &[Message],
@@ -196,6 +203,7 @@ pub(super) fn user_parts(
     })
 }
 
+#[cfg(feature = "http")]
 #[cfg(test)]
 mod tests {
     use super::*;

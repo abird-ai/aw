@@ -1,11 +1,18 @@
 //! Real HTTP adapters. No model discovery, auth refresh, redirects or retries.
 mod anthropic;
 mod chat;
-mod codec;
+pub mod codec;
+#[cfg(feature = "http")]
 pub mod compaction;
+#[cfg(not(feature = "http"))]
+mod compaction {
+    mod capture;
+    pub(super) use capture::Capture;
+}
 mod continuation;
 pub mod decode;
 mod funding;
+#[cfg(feature = "http")]
 mod reset;
 
 pub use codec::{
@@ -15,6 +22,7 @@ pub use funding::{FundingObservation, FundingReply};
 
 // Only an original, direct inference connection refusal can attest no
 // request bytes. Never classify stream errors, TLS failures or timeouts by text.
+#[cfg(feature = "http")]
 fn dispatch_error(error: reqwest::Error, private_round: bool) -> Error {
     use std::error::Error as _;
     if !private_round && error.is_connect() && !error.is_timeout() {
@@ -32,6 +40,7 @@ fn dispatch_error(error: reqwest::Error, private_round: bool) -> Error {
     crate::transport(error)
 }
 
+#[cfg(feature = "http")]
 fn limit_kind(body: &[u8]) -> Option<ProviderLimit> {
     #[derive(serde::Deserialize)]
     struct Envelope<'a> {
@@ -78,6 +87,7 @@ fn limit_kind(body: &[u8]) -> Option<ProviderLimit> {
     }
 }
 
+#[cfg(feature = "http")]
 async fn http_failure(mut response: reqwest::Response, profile: &Profile) -> Error {
     let status = response.status().as_u16();
     let now = std::time::SystemTime::now();
@@ -118,25 +128,31 @@ mod stream;
 use crate::{
     catalog::AdmittedRequest,
     config::{
-        Adapter, Dialect, GenerationOptions, ModelContract, Profile, Protocol, RequestOptions,
-        ToolSupport,
+        Dialect, GenerationOptions, ModelContract, Profile, Protocol, RequestOptions, ToolSupport,
     },
     Error, Message, Result,
 };
 use continuation::Continuation;
 use serde_json::{json, Value};
+#[cfg(feature = "http")]
 use sha2::{Digest, Sha256};
-use std::{borrow::Cow, io::Read, time::Duration};
+use std::borrow::Cow;
+#[cfg(feature = "http")]
 use zeroize::Zeroizing;
+#[cfg(feature = "http")]
+use {
+    crate::config::Adapter,
+    aw_agent_core::{error::ProviderLimit, ModelOutput, RetryKind},
+    std::{io::Read, time::Duration},
+};
 
 pub use aw_agent_core::provider::{DeltaSink, ModelFuture, ModelReply, Provider};
 use aw_agent_core::{
-    error::ProviderLimit,
     provider::{missing_tool_continuation, ToolInputLimit},
-    ModelCall, ModelIntent, ModelOutput, ModelRequest, RequestSupport, RetryKind, Role, ToolSpec,
-    TurnOptions,
+    ModelCall, ModelIntent, ModelRequest, RequestSupport, Role, ToolSpec, TurnOptions,
 };
 
+#[cfg(feature = "http")]
 pub struct HttpProvider {
     client: reqwest::Client,
     profile: Profile,
@@ -162,6 +178,7 @@ fn take_user_message(parts: &mut Option<UserParts>, message: &Message) -> Option
         .map(|input| input.entry)
 }
 
+#[cfg(feature = "http")]
 impl HttpProvider {
     pub fn with_meter(mut self, meter: crate::metering::Meter) -> Self {
         self.meter = Some(meter);
@@ -450,6 +467,7 @@ impl Profile {
     }
 }
 
+#[cfg(feature = "http")]
 impl HttpProvider {
     async fn execute(&self, call: ModelCall<'_>, out: &mut ModelOutput<'_>) -> Result<ModelReply> {
         out.check()?;
@@ -600,6 +618,7 @@ impl HttpProvider {
     }
 }
 
+#[cfg(feature = "http")]
 fn chat_post_digest(domain: &[u8], endpoint: &reqwest::Url, mut body: Value) -> Option<[u8; 32]> {
     // Independent of serde_json's preserve_order feature; keep message order.
     body.sort_all_objects();
@@ -611,6 +630,7 @@ fn chat_post_digest(domain: &[u8], endpoint: &reqwest::Url, mut body: Value) -> 
 
 // Public wire shape only. The Agent and Store bind native registrations,
 // disclosure grants, execution limits and the original settled effects.
+#[cfg(feature = "http")]
 fn public_tool_round(messages: &[Message], tools: &[ToolSpec]) -> Option<()> {
     use aw_agent_core::{tool::MAX_TOOL_CALLS_PER_ROUND, ToolDeclarationEvidence, ToolEffect};
 
@@ -659,6 +679,7 @@ fn public_tool_round(messages: &[Message], tools: &[ToolSpec]) -> Option<()> {
 }
 
 impl Profile {
+    #[cfg(feature = "http")]
     fn stock_tool_round(&self) -> bool {
         // Only model selection and the qualified root may vary. An omitted
         // dialect selects the endpoint default. Fail closed on new settings.
@@ -671,6 +692,7 @@ impl Profile {
         self == &stock
     }
 
+    #[cfg(feature = "http")]
     fn retry_projection(&self, kind: RetryKind, request: &ModelRequest<'_>) -> Option<[u8; 32]> {
         use crate::config::{CredentialHeader, Preset, RequestHeaders};
 
@@ -894,6 +916,7 @@ impl Profile {
         Ok(request.map(Cow::Borrowed))
     }
 }
+#[cfg(feature = "http")]
 impl Provider for HttpProvider {
     fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
         self.profile.preflight(intent)
@@ -927,12 +950,14 @@ impl Provider for HttpProvider {
 
 /// Lazily creates the HTTP client on the first call. Configuration/SDK construction
 /// has no socket, credentials read, model discovery or server-side inference.
+#[cfg(feature = "http")]
 pub struct LazyHttpProvider {
     profile: Profile,
     meter: Option<crate::metering::Meter>,
     idle_timeout: Duration,
     client: tokio::sync::OnceCell<HttpProvider>,
 }
+#[cfg(feature = "http")]
 impl LazyHttpProvider {
     pub fn with_meter(mut self, meter: crate::metering::Meter) -> Self {
         if let Some(provider) = self.client.get_mut() {
@@ -961,6 +986,7 @@ impl LazyHttpProvider {
         })
     }
 }
+#[cfg(feature = "http")]
 impl Provider for LazyHttpProvider {
     fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
         self.profile.preflight(intent)
@@ -993,6 +1019,7 @@ impl Provider for LazyHttpProvider {
     }
 }
 
+#[cfg(feature = "http")]
 #[cfg(test)]
 mod tool_body_tests {
     use super::*;

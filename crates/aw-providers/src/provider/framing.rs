@@ -20,7 +20,7 @@ impl Lines {
     }
 
     // Deliver complete lines before a later framing error in the same chunk.
-    pub(super) fn push_each(
+    pub fn push_each(
         &mut self,
         bytes: &[u8],
         mut on_line: impl FnMut(String) -> Result<()>,
@@ -70,7 +70,7 @@ pub struct Sse {
     data: String,
 }
 impl Sse {
-    pub(super) fn has_pending_data(&self) -> bool {
+    pub fn has_pending_data(&self) -> bool {
         !self.data.is_empty()
     }
 

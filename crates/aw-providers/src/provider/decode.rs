@@ -1,7 +1,7 @@
 //! Bounded decoders. Tools are buffered until an explicit complete response;
 //! streamed argument fragments are never execution notifications.
 use super::{
-    codec::{DecodedResponse, ProposalFault},
+    codec::{CallFault, ModelResponse, RejectedProposal, ResponseSpec},
     continuation::MAX_REASONING,
 };
 use crate::{config::Dialect, Error, Result};
@@ -121,7 +121,9 @@ struct Fragments {
 
 // Additional evidence for a prepared token contract only. Never reconstruct
 // these facts from the final reply or apply them to ordinary HTTP.
+mod bound;
 struct ChatEvidence {
+    bound: Option<bound::Bound>,
     model: String,
     id: Option<String>,
     offered: Vec<String>,
@@ -135,6 +137,9 @@ impl ChatEvidence {
         finished: bool,
         observation: &mut crate::metering::Observation,
     ) -> Result<()> {
+        if let Some(bound) = &self.bound {
+            bound.envelope(root, observation)?;
+        }
         let id = root["id"]
             .as_str()
             .filter(|s| {
@@ -194,12 +199,16 @@ impl ChatEvidence {
     }
 
     fn fragment(
+        &self,
         calls: &BTreeMap<u64, Fragments>,
         index: u64,
         first_in_delta: bool,
         call: &Value,
     ) -> Result<()> {
-        let next = calls.len() as u64;
+        let next = self
+            .bound
+            .as_ref()
+            .map_or(calls.len() as u64, |b| u64::from(b.seen.count_ones()));
         let function = &call["function"];
         if index == next {
             let id = call["id"]
@@ -253,6 +262,7 @@ pub struct OpenAiDecoder {
 impl OpenAiDecoder {
     pub(super) fn require_metering(&mut self, model: &str, tools: &[aw_agent_core::ToolSpec]) {
         self.metered = Some(Box::new(ChatEvidence {
+            bound: None,
             model: model.to_owned(),
             id: None,
             offered: tools.iter().map(|tool| tool.name.clone()).collect(),
@@ -304,11 +314,17 @@ impl OpenAiDecoder {
                 if data != "[DONE]" || !proof.reported {
                     return Err(Error::Protocol("missing terminal Chat evidence"));
                 }
+                let has_calls = if let Some(b) = &proof.bound {
+                    b.terminal(&self.meta.finish_reason, self.saw_text)?;
+                    b.seen != 0
+                } else {
+                    !self.calls.is_empty()
+                };
                 match self.meta.finish_reason.as_str() {
-                    "tool_calls" if !self.refused && !self.calls.is_empty() => {}
-                    "stop" if (self.saw_text || self.refused) && self.calls.is_empty() => {}
-                    "content_filter" if self.calls.is_empty() => {}
-                    "length" if !self.refused && self.calls.is_empty() => {}
+                    "tool_calls" if !self.refused && has_calls => {}
+                    "stop" if (self.saw_text || self.refused) && !has_calls => {}
+                    "content_filter" if !has_calls => {}
+                    "length" if !self.refused && !has_calls => {}
                     _ => return Err(Error::Protocol("inconsistent Chat finish")),
                 }
             }
@@ -344,8 +360,16 @@ impl OpenAiDecoder {
         if data.is_empty() && self.metered.is_none() {
             return Ok(Decoded::default());
         }
-        let mut o =
-            event_object(data).map_err(|_| Error::Protocol("invalid chat-completions JSON"))?;
+        let bound = self.metered.as_ref().and_then(|p| p.bound.as_ref());
+        let mut o = match bound {
+            Some(b) => aw_agent_core::json::object(
+                data.as_bytes(),
+                super::framing::MAX_FRAME_BYTES,
+                b.policy.json.depth,
+            ),
+            None => event_object(data),
+        }
+        .map_err(|_| Error::Protocol("invalid chat-completions JSON"))?;
         let choices = o.get("choices").and_then(Value::as_array);
         let choice = choices.and_then(|items| single_choice(items));
         let delta = choice.and_then(|c| c.get("delta"));
@@ -353,6 +377,9 @@ impl OpenAiDecoder {
             .and_then(|d| d.get("reasoning_content"))
             .filter(|v| !v.is_null());
         if let Some(obs) = observation {
+            if let Some(b) = bound {
+                b.observe(&o, obs);
+            }
             if self.metered.as_ref().is_some_and(|proof| proof.reported) {
                 // Keep the first report. A second one is ambiguous even if identical.
                 obs.openai_metadata(&o, data, false);
@@ -399,10 +426,13 @@ impl OpenAiDecoder {
             return Err(Error::Protocol("invalid Chat delta"));
         }
         if let Some(part) = d.get("refusal").filter(|v| !v.is_null()) {
-            self.refused |= !part
+            let part = part
                 .as_str()
-                .ok_or(Error::Protocol("invalid refusal delta"))?
-                .is_empty();
+                .ok_or(Error::Protocol("invalid refusal delta"))?;
+            self.refused |= !part.is_empty();
+            if let Some(b) = self.metered.as_mut().and_then(|p| p.bound.as_mut()) {
+                b.refuse(part)?;
+            }
         }
         if let Some(part) = reasoning {
             let part = part
@@ -435,8 +465,14 @@ impl OpenAiDecoder {
                     return Err(Error::Limit("too many tool calls"));
                 }
                 check_function_kind(call)?;
-                if self.metered.is_some() {
-                    ChatEvidence::fragment(&self.calls, index, position == 0, call)?;
+                if let Some(proof) = &mut self.metered {
+                    if !proof.bound.as_ref().is_some_and(|b| b.policy.indexed) {
+                        proof.fragment(&self.calls, index, position == 0, call)?;
+                    }
+                    if let Some(bound) = &mut proof.bound {
+                        bound.fragment(&mut self.calls, index, call)?;
+                        continue;
+                    }
                 }
                 let f = self.calls.entry(index).or_default();
                 append(&mut f.id, call.get("id"), 128)?;
@@ -469,10 +505,13 @@ impl OpenAiDecoder {
         Ok(Decoded { text, done: false })
     }
     pub fn finish(self) -> Result<ModelReply> {
-        self.finish_response()?.into_reply()
+        self.finish_response(None)?.into_reply()
     }
 
-    pub(super) fn finish_response(self) -> Result<DecodedResponse> {
+    pub(super) fn finish_response(
+        mut self,
+        spec: Option<&ResponseSpec<'_>>,
+    ) -> Result<ModelResponse> {
         if self.state != StreamState::Ended {
             return Err(Error::Protocol(
                 "stream ended without its completion marker",
@@ -482,6 +521,13 @@ impl OpenAiDecoder {
             return Err(Error::Protocol(
                 "Chat returned private reasoning without a visible answer",
             ));
+        }
+        if let Some(bound) = self.metered.as_mut().and_then(|proof| proof.bound.take()) {
+            return bound.finish(
+                self.calls,
+                self.meta,
+                spec.ok_or(Error::Protocol("missing response spec"))?,
+            );
         }
         let call_count = self.calls.len();
         let mut calls = Vec::with_capacity(call_count);
@@ -517,10 +563,10 @@ impl OpenAiDecoder {
             for call in calls {
                 call.validate_envelope()?;
             }
-            return Ok(DecodedResponse::Rejected {
+            return Ok(ModelResponse::Rejected(RejectedProposal::new(
                 call_count,
-                fault: ProposalFault::InvalidArguments,
-            });
+                CallFault::InvalidArguments,
+            )?));
         }
         let provider_context =
             (!calls.is_empty() && !self.reasoning.is_empty()).then_some(self.reasoning);
@@ -531,13 +577,13 @@ impl OpenAiDecoder {
                 .iter()
                 .any(|c| !proof.offered.contains(&c.name))
             {
-                return Ok(DecodedResponse::Rejected {
+                return Ok(ModelResponse::Rejected(RejectedProposal::new(
                     call_count,
-                    fault: ProposalFault::UnofferedFunction,
-                });
+                    CallFault::UnofferedFunction,
+                )?));
             }
         }
-        Ok(DecodedResponse::Reply(reply))
+        Ok(ModelResponse::Reply(reply))
     }
 }
 #[derive(Default)]
