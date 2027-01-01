@@ -40,8 +40,8 @@ pub(crate) async fn invoke_text<C: Future<Output = ()>, A>(
         .run(async { provider.invoke(call, &mut out).await })
         .await;
     *meta = reply.as_ref().ok().map(ModelReply::meta);
-    out.into_result()?;
-    Ok(matches!(reply?.finish(), Finish::Answer).then_some(text))
+    let reply = out.settle(reply)?;
+    Ok(matches!(reply.finish(), Finish::Answer).then_some(text))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

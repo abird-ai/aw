@@ -94,7 +94,19 @@ fn rejected_writes_are_sticky() {
     assert!(out.text("first").is_err());
     assert!(out.text("second").is_err());
     assert!(out.check().is_err());
+    assert!(matches!(
+        out.settle(Err(Error::BeforeDispatch("not sent"))),
+        Err(Error::Cancelled)
+    ));
     assert_eq!(delivered, 1);
+
+    let mut sink = |_: &str| Err(Error::BeforeDispatch("not sent"));
+    let mut out = ModelOutput::new(&mut sink);
+    assert!(out.text("delta").is_err());
+    assert!(matches!(
+        out.settle(Ok(ModelReply::answer(Usage::default()))),
+        Err(Error::Protocol(_))
+    ));
 
     let mut sink = |_: &str| Ok(());
     let mut out = ModelOutput::new(&mut sink);

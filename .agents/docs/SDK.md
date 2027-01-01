@@ -1844,9 +1844,10 @@ impl Provider for Local {
 
 - Use `out.text` for deltas, `text_boundary` for adjacent distinct text
   parts and, with media enabled, `out.media` for a complete validated part.
-  Propagate writer errors. Direct callers consume the writer with
-  `out.into_result()` to recover the original failure even if the provider
-  ignored it. Return `Finish` via `ModelReply`, not an answer
+  Propagate writer errors. Direct callers save reported usage, then call
+  `out.settle(result)?` on the invocation result. This catches ignored writer
+  failures and false non-dispatch claims after output. Use `out.into_result()`
+  for the writer error alone. Return `Finish` via `ModelReply`, not an answer
   body plus a second copy in the stream. `ModelReply::calls` checks a
   nonempty batch; only Agent admission can authorise execution.
 - Return one `retry_projection` by `RetryKind` or `None`. Do not infer

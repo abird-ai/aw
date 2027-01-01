@@ -702,7 +702,7 @@ impl Conversation {
             }
             .await;
             let meta = result.as_ref().ok().map(ModelReply::meta);
-            (out.into_result().and(result), meta)
+            (out.settle(result), meta)
         };
         let (outcome, error) = match result {
             Ok(reply) if matches!(reply.finish(), Finish::Answer) && !answer.is_empty() => {

@@ -48,7 +48,7 @@ impl ModelOutput<'_> {
         })
     }
 
-    pub(crate) fn settle_indexed(&mut self, reply: &Result<ModelReply>) {
+    pub(super) fn settle_indexed(&mut self, reply: &Result<ModelReply>) {
         if let Some(slots) = self.indexed.take().filter(|_| self.failure.is_none()) {
             if let Err(error) = self.commit(slots.into_vec(), reply) {
                 self.failure.get_or_insert(error);
@@ -59,7 +59,7 @@ impl ModelOutput<'_> {
     fn commit(&mut self, slots: Vec<Slot>, reply: &Result<ModelReply>) -> Result<()> {
         match reply.as_ref().map(|reply| reply.finish()) {
             Ok(Finish::Answer) => {}
-            Ok(Finish::Calls(_)) | Err(Error::BeforeDispatch(_)) => {
+            Ok(Finish::Calls(_)) => {
                 return Err(Error::Protocol(
                     "indexed output contradicts provider terminal",
                 ));

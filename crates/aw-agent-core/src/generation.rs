@@ -459,14 +459,36 @@ impl<'s> ModelOutput<'s> {
         self.failure.map_or(Ok(()), Err)
     }
 
-    pub(crate) fn finish(self) -> (Content, Option<Error>) {
+    /// Finish a direct invocation. Save any reported usage first: a writer
+    /// failure or contradictory terminal rejects the reply, not its cost.
+    pub fn settle(self, reply: Result<crate::ModelReply>) -> Result<crate::ModelReply> {
+        let (_, failure) = self.finish(&reply);
+        failure.map_or(reply, Err)
+    }
+
+    /// Settle the terminal and writer together, before classifying retries.
+    pub(crate) fn finish(mut self, reply: &Result<crate::ModelReply>) -> (Content, Option<Error>) {
+        let started = !self.content.is_empty();
+        #[cfg(feature = "prompt-image")]
+        let started = started || self.indexed.is_some();
+        if started && matches!(reply, Err(Error::BeforeDispatch(_))) {
+            self.failure.get_or_insert(Error::Protocol(
+                "provider claimed non-dispatch after output",
+            ));
+        }
+        #[cfg(feature = "prompt-image")]
+        self.settle_indexed(reply);
         (self.content, self.failure)
     }
 }
 
 fn record(failure: &mut Option<Error>, result: Result<()>) -> Result<()> {
     result.map_err(|error| {
-        failure.get_or_insert(error);
+        // A sink cannot attest whether the provider dispatched a request.
+        failure.get_or_insert(match error {
+            Error::BeforeDispatch(_) => Error::Protocol("output callback claimed non-dispatch"),
+            other => other,
+        });
         Error::Protocol("stream callback rejected")
     })
 }

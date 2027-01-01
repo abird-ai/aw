@@ -387,9 +387,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 deadline,
             )
             .await;
-            #[cfg(feature = "prompt-image")]
-            output.settle_indexed(&generated);
-            let (content, sink_fault) = output.finish();
+            let (content, sink_fault) = output.finish(&generated);
             let undisbursed = matches!(generated, Err(Error::BeforeDispatch(_)))
                 && content.is_empty()
                 && sink_fault.is_none();
@@ -484,13 +482,17 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
             &self.turn.answer[round_start..],
         );
         assistant.tool_calls = reply.tool_calls().to_vec();
-        assistant.provider_context = reply.provider_context.take();
         if let Some(j) = &agent.journal {
-            let mut recorded = assistant.clone();
-            recorded.provider_context = None;
-            j.append(id, JournalEntry::Assistant { message: recorded })
-                .await?;
+            j.append(
+                id,
+                JournalEntry::Assistant {
+                    message: assistant.clone(),
+                },
+            )
+            .await?;
         }
+        // Private continuation belongs only to the live message.
+        assistant.provider_context = reply.provider_context.take();
         if !matches!(reply.finish(), crate::Finish::Calls(_)) {
             let complete = matches!(reply.finish(), crate::Finish::Answer);
             #[cfg(feature = "structured-output")]

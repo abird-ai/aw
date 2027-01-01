@@ -357,5 +357,13 @@ async fn streaming_fragments_and_ambiguous_transport_never_auto_retry() {
         assert_eq!(turn.outcome, Outcome::Failed);
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert_eq!(turn.invocations.len(), 1);
+        if partial && !ambiguous {
+            assert_eq!(turn.invocations[0].outcome, "stream_rejected");
+            assert!(!turn
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("no bytes dispatched"));
+        }
     }
 }

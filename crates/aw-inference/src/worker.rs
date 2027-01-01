@@ -403,7 +403,7 @@ impl DeviceWorker {
         let receipt_meta = result.as_ref().ok().map(ModelReply::meta);
         // Recover writer and local limits, but never mask a lost connection or cancellation.
         let result = match result {
-            Ok(_) | Err(Error::Protocol(_)) => out.into_result().and(result),
+            Ok(_) | Err(Error::Protocol(_) | Error::BeforeDispatch(_)) => out.settle(result),
             other => other,
         };
         let text = std::mem::take(
