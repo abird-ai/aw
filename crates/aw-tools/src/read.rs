@@ -151,6 +151,91 @@ fn skip_line(
         )),
     }
 }
+fn check_window(first: usize, lines: usize, cap: usize) -> Result<(), ReadError> {
+    if first == 0 || lines == 0 || cap == 0 || cap > MAX_WINDOW_BYTES {
+        return Err(ReadError::Limit("invalid file window"));
+    }
+    Ok(())
+}
+fn check_prefix(bytes: usize, more: bool, stop: &dyn Fn() -> bool) -> Result<(), ReadError> {
+    if more && stop() {
+        return Err(ReadError::Cancelled);
+    }
+    if more && bytes == 0 {
+        return Err(ReadError::Limit("one line exceeds tool byte limit"));
+    }
+    Ok(())
+}
+
+/// A whole-line slice of caller-admitted UTF-8, including original terminators.
+#[derive(Debug, Clone, Copy)]
+pub struct TextWindow<'a> {
+    pub raw: &'a str,
+    pub first: usize,
+    pub lines: usize,
+    /// There are bytes after this slice, independently of skipped input.
+    pub has_more: bool,
+}
+
+/// Selection only. The caller owns file admission, classification and scan costs.
+pub fn select<'a>(
+    text: &'a str,
+    first: usize,
+    lines: usize,
+    max_bytes: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<TextWindow<'a>, ReadError> {
+    check_window(first, lines, max_bytes)?;
+    let mut start = 0;
+    let mut end = 0;
+    let mut count = 0;
+    let mut skip = first - 1;
+    while end < text.len() && count < lines {
+        if stop() {
+            return Err(ReadError::Cancelled);
+        }
+        let cap = if skip != 0 {
+            MAX_OFFSET_SCAN_BYTES - end
+        } else {
+            max_bytes - (end - start)
+        };
+        let tail = &text.as_bytes()[end..];
+        let take = tail[..cap.min(tail.len())]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(tail.len(), |i| i + 1);
+        if take > cap {
+            if skip != 0 {
+                return Err(ReadError::Limit(
+                    "read offset requires scanning more than 32 MiB",
+                ));
+            }
+            break;
+        }
+        end += take;
+        if skip != 0 {
+            start = end;
+            skip -= 1;
+        } else {
+            count += 1;
+        }
+    }
+    if stop() {
+        return Err(ReadError::Cancelled);
+    }
+    if first != 1 && start == text.len() || skip != 0 {
+        return Err(ReadError::Denied("read offset is past the end of file"));
+    }
+    let has_more = end < text.len();
+    check_prefix(end - start, has_more, stop)?;
+    Ok(TextWindow {
+        raw: &text[start..end],
+        first,
+        lines: count,
+        has_more,
+    })
+}
+
 /// Whole lines only. An oversized first line fails; later ones are left
 /// for a fresh request. Use `page` for continuation inside a line.
 pub fn window(
@@ -161,9 +246,7 @@ pub fn window(
     numbered: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<(String, bool), ReadError> {
-    if offset == 0 || limit == 0 || cap == 0 || cap > MAX_WINDOW_BYTES {
-        return Err(ReadError::Limit("invalid file window"));
-    }
+    check_window(offset, limit, cap)?;
     let mut scanned = 0usize;
     for _ in 1..offset {
         if !skip_line(reader, &mut scanned, stop)? {
@@ -212,12 +295,7 @@ pub fn window(
         output.extend_from_slice(prefix.as_bytes());
         output.extend_from_slice(&line);
     }
-    if has_more && stop() {
-        return Err(ReadError::Cancelled);
-    }
-    if has_more && output.is_empty() {
-        return Err(ReadError::Limit("one line exceeds tool byte limit"));
-    }
+    check_prefix(output.len(), has_more, stop)?;
     let text =
         String::from_utf8(output).map_err(|_| ReadError::Denied("file is not UTF-8 text"))?;
     Ok((text, has_more))
@@ -227,6 +305,25 @@ pub fn window(
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[test]
+    fn admitted_windows_charge_raw_bytes_and_match_logical_lines() {
+        let text = "skipped\nalpha\r\n\x0cbeta\r";
+        let stop = || false;
+        let selected = select(text, 2, 2, 7, &stop).unwrap();
+        assert_eq!(
+            (selected.raw, selected.lines, selected.has_more),
+            ("alpha\r\n", 1, true)
+        );
+        assert!(select(text, 2, 1, 6, &stop).is_err());
+        assert!(select(text, 4, 1, 9, &stop).is_err());
+        let query = crate::search::LineMatcher::literal("beta").unwrap();
+        let row = query.matches(text, &stop).next().unwrap().unwrap();
+        assert_eq!((row.number, row.text), (3, "\x0cbeta\r"));
+        assert!(crate::text::text_bytes(text.as_bytes()).is_none());
+        let mut stopped = query.matches(text, &|| true);
+        assert!(matches!(stopped.next(), Some(Err(ReadError::Cancelled))));
+        assert!(stopped.next().is_none());
+    }
     #[test]
     fn windows_preserve_crlf_and_numbered_windows() {
         let text = b"alpha\r\nbeta\r\ngamma";

@@ -306,6 +306,71 @@ pub struct GrepSummary {
     pub incomplete: Incomplete,
 }
 
+/// A compiled query over already admitted text. Does not open or classify files.
+pub struct LineMatcher(Regex);
+impl LineMatcher {
+    pub fn literal(pattern: &str) -> Result<Self, QueryError> {
+        Self::compile(pattern, true, false)
+    }
+    pub fn regex(pattern: &str, ignore_case: bool) -> Result<Self, QueryError> {
+        Self::compile(pattern, false, ignore_case)
+    }
+    fn compile(pattern: &str, literal: bool, ignore_case: bool) -> Result<Self, QueryError> {
+        if pattern.is_empty()
+            || pattern.len() > MAX_GREP_PATTERN
+            || pattern.chars().any(char::is_control)
+        {
+            return Err(QueryError::InvalidPattern);
+        }
+        let escaped;
+        let expression = if literal {
+            escaped = regex::escape(pattern);
+            &escaped
+        } else {
+            pattern
+        };
+        let regex = RegexBuilder::new(expression)
+            .case_insensitive(ignore_case)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .build()
+            .map_err(|_| QueryError::InvalidPattern)?;
+
+        Ok(Self(regex))
+    }
+    /// One primary per matching logical line. Cancellation is terminal, not EOF.
+    pub fn matches<'a>(
+        &'a self,
+        text: &'a str,
+        stop: &'a dyn Fn() -> bool,
+    ) -> impl Iterator<Item = Result<GrepLine<'a>, crate::read::ReadError>> + 'a {
+        let mut rows = text.lines().enumerate();
+        let mut done = false;
+        std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            loop {
+                if stop() {
+                    done = true;
+                    return Some(Err(crate::read::ReadError::Cancelled));
+                }
+                let Some((index, line)) = rows.next() else {
+                    done = true;
+                    return None;
+                };
+                if self.0.is_match(line) {
+                    return Some(Ok(GrepLine {
+                        number: index + 1,
+                        text: line,
+                        primary: true,
+                    }));
+                }
+            }
+        })
+    }
+}
+
 struct CompiledQuery {
     window: filesystem::OffsetWindow,
     regex: Regex,
@@ -313,12 +378,6 @@ struct CompiledQuery {
 }
 
 fn compile_query(options: &GrepOptions<'_>) -> Result<CompiledQuery, QueryError> {
-    if options.pattern.is_empty()
-        || options.pattern.len() > MAX_GREP_PATTERN
-        || options.pattern.chars().any(char::is_control)
-    {
-        return Err(QueryError::InvalidPattern);
-    }
     if options.depth == 0 || options.depth > filesystem::MAX_WALK_DEPTH {
         return Err(QueryError::InvalidDepth);
     }
@@ -334,19 +393,7 @@ fn compile_query(options: &GrepOptions<'_>) -> Result<CompiledQuery, QueryError>
         return Err(QueryError::InvalidLimits);
     }
 
-    let escaped;
-    let expression = if options.literal {
-        escaped = regex::escape(options.pattern);
-        &escaped
-    } else {
-        options.pattern
-    };
-    let regex = RegexBuilder::new(expression)
-        .case_insensitive(options.ignore_case)
-        .size_limit(1 << 20)
-        .dfa_size_limit(1 << 20)
-        .build()
-        .map_err(|_| QueryError::InvalidPattern)?;
+    let regex = LineMatcher::compile(options.pattern, options.literal, options.ignore_case)?.0;
     let glob = options
         .glob
         .map(|pattern| {
