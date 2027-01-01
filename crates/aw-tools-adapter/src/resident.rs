@@ -93,7 +93,9 @@ impl Job {
                 OperationId::Bash | OperationId::Pwsh | OperationId::Powershell
             ),
             Self::Graph => operation == OperationId::Batch,
-            Self::Control(kind, _) => operation == crate::jobs_tools::metadata(*kind).0,
+            Self::Control(kind, profile) => {
+                operation == crate::jobs_tools::metadata(*kind).0 && profile.limits().is_ok()
+            }
         };
         if !valid || definition.spec.effect != crate::agent_effect(operation.effect()) {
             return Err(INVALID_JOB);

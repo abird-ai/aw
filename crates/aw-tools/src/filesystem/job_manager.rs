@@ -31,6 +31,11 @@ use std::{
 #[cfg(feature = "async")]
 use tokio::sync::{futures::Notified, watch, Notify};
 
+mod finite_read;
+pub use finite_read::{
+    FiniteJobRead, GraphResult, OutputFacts, PendingDelivery, ReadTarget, RetainedStream,
+    ShellNodeDefault, StagedPage,
+};
 mod output_page;
 pub use output_page::{JobReadEncoding, OutputChunk};
 
@@ -3689,6 +3694,17 @@ impl JobManager {
         limit: usize,
     ) -> Result<(OutputPage, StagedOutputRange), Error> {
         let output = self.output_handle(id, coordinate, stream)?;
+        Self::stage_range(output, coordinate, stream, owner, position, limit)
+    }
+
+    fn stage_range(
+        output: Arc<Mutex<OwnedOutput>>,
+        coordinate: usize,
+        stream: OutputStream,
+        owner: OutputOwner,
+        position: OutputPosition,
+        limit: usize,
+    ) -> Result<(OutputPage, StagedOutputRange), Error> {
         let page = output
             .lock()
             .map_err(|_| Error::Poisoned)?
@@ -4175,39 +4191,32 @@ impl JobManager {
     }
 
     fn retained_output_bytes(
-        &self,
-        id: &str,
-        coordinate: usize,
-        stream: OutputStream,
+        output: Option<Arc<Mutex<OwnedOutput>>>,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, Error> {
         if max_bytes == 0 {
             return Ok(None);
         }
-        let first = match self.output_page(id, coordinate, stream, 0, 1) {
-            Ok(page) => page,
-            Err(Error::OutputMissing) => return Ok(Some(Vec::new())),
-            Err(error) => return Err(error),
+        let Some(output) = output else {
+            return Ok(Some(Vec::new()));
         };
-        if first.retained_bytes > max_bytes as u64 {
+        let mut output = output.lock().map_err(|_| Error::Poisoned)?;
+        if output.released {
+            return Err(Error::OutputReleased);
+        }
+        let total = output.spool.retained_bytes();
+        if total > max_bytes as u64 {
             return Ok(None);
         }
-        let total = first.retained_bytes as usize;
-        if total == 0 {
-            return Ok(Some(Vec::new()));
-        }
+        let total = total as usize;
         let mut bytes = Vec::with_capacity(total);
-        let mut offset = 0u64;
         while bytes.len() < total {
             let limit = (total - bytes.len()).min(MAX_SPOOL_PAGE_BYTES);
-            let page = self.output_page(id, coordinate, stream, offset, limit)?;
-            if page.bytes.is_empty() && offset < page.retained_bytes {
+            let page = output.spool.read_retained_page(bytes.len() as u64, limit)?;
+            if page.is_empty() {
                 return Err(Error::OutputFailure);
             }
-            offset = offset
-                .checked_add(page.bytes.len() as u64)
-                .ok_or(Error::InvalidOutput)?;
-            bytes.extend_from_slice(&page.bytes);
+            bytes.extend_from_slice(&page);
         }
         Ok(Some(bytes))
     }
@@ -4279,12 +4288,25 @@ impl JobManager {
     /// grammar. Returns `None` rather than truncating when the exact result
     /// cannot fit `max_bytes`; callers must expose/page the same Job instead.
     pub fn render_graph_result(&self, id: &str, max_bytes: usize) -> Result<Option<String>, Error> {
+        self.render_graph_result_for(id, max_bytes, None)
+    }
+    fn render_graph_result_for(
+        &self,
+        id: &str,
+        max_bytes: usize,
+        expected: Option<&Arc<[NodePlan]>>,
+    ) -> Result<Option<String>, Error> {
         if max_bytes == 0 {
             return Err(Error::InvalidOutput);
         }
         let (states, summary) = {
             let state = self.state.lock().map_err(|_| Error::Poisoned)?;
             let managed = state.jobs.get(id).ok_or(Error::NotFound)?;
+            if expected.is_some_and(|plans| {
+                !managed.visibility.is_exposed() || !Arc::ptr_eq(plans, &managed.plans)
+            }) {
+                return Err(Error::ReplayMismatch);
+            }
             if managed.job.journal_ambiguous() {
                 return Err(Error::ReplayUnknown);
             }
@@ -4292,7 +4314,15 @@ impl JobManager {
                 return Err(Error::Busy);
             }
             let states = (1..=managed.job.total())
-                .map(|coordinate| managed.job.state(coordinate).ok_or(Error::InvalidPlans))
+                .map(|coordinate| {
+                    Ok::<_, Error>((
+                        managed.job.state(coordinate).ok_or(Error::InvalidPlans)?,
+                        managed
+                            .outputs
+                            .get(&(coordinate, OutputStream::Result))
+                            .cloned(),
+                    ))
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             (states, Self::graph_summary_line(managed)?)
         };
@@ -4301,7 +4331,7 @@ impl JobManager {
         }
         let mut blocks = Vec::new();
         let mut used = summary.len();
-        for (index, state) in states.into_iter().enumerate() {
+        for (index, (state, output)) in states.into_iter().enumerate() {
             let coordinate = index + 1;
             let NodeState::Terminal { status, .. } = state else {
                 return Err(Error::Busy);
@@ -4317,9 +4347,7 @@ impl JobManager {
                 continue;
             }
             let remaining = max_bytes.saturating_sub(used).saturating_sub(2);
-            let Some(bytes) =
-                self.retained_output_bytes(id, coordinate, OutputStream::Result, remaining)?
-            else {
+            let Some(bytes) = Self::retained_output_bytes(output, remaining)? else {
                 return Ok(None);
             };
             let text = std::str::from_utf8(&bytes).map_err(|_| Error::OutputFailure)?;
@@ -7755,6 +7783,23 @@ mod tests {
     #[test]
     fn terminal_skipped_node_without_stream_has_idempotent_noop_finish() {
         let (manager, owner) = claimed_output_job("skip-no-output", 1024);
+        manager
+            .set_finite_kind("skip-no-output", FiniteJobKind::Graph)
+            .unwrap();
+        let ReadTarget::Stream(stream) = manager
+            .resolve_read_parts("skip-no-output", Some(1), None, ShellNodeDefault::Result)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(!stream.ready(0).unwrap());
+        let ReadTarget::Graph(graph) = manager
+            .resolve_read_parts("skip-no-output", None, None, ShellNodeDefault::Result)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(graph.render(1024), Err(Error::Busy));
         assert_eq!(
             manager.finish_output_for_owner("skip-no-output", None, None, owner),
             Err(Error::Busy),
@@ -7800,6 +7845,14 @@ mod tests {
             Err(Error::OutputMissing),
             "an explicit nonexistent stream is still an invalid target"
         );
+        assert!(
+            stream.ready(0).unwrap(),
+            "a skipped node will never attach a writer"
+        );
+        manager.expire_terminal("skip-no-output").unwrap();
+        admit_simple(&manager, "skip-no-output", true);
+        assert_eq!(stream.ready(0), Err(Error::ReplayMismatch));
+        assert_eq!(graph.render(1024), Err(Error::ReplayMismatch));
     }
 
     #[test]
@@ -8633,6 +8686,58 @@ mod tests {
         assert!(!repeat.changed && repeat.released);
         let _ = std::fs::remove_file(stdout_path);
         let _ = std::fs::remove_file(stderr_path);
+    }
+
+    #[test]
+    fn only_the_committed_projected_prefix_earns_delivery() {
+        use crate::{budget::RawPageBytes, execution_ref::JobRef};
+        let (manager, owner) = claimed_output_job("page", 1024);
+        manager
+            .set_finite_kind("page", FiniteJobKind::Graph)
+            .unwrap();
+        let reference = JobRef::parse("j:page/n:1").unwrap();
+        let ReadTarget::Stream(stream) = manager
+            .resolve_read(&reference, None, ShellNodeDefault::Stdout)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(stream.stream(), OutputStream::Result);
+        assert!(!stream.ready(0).unwrap());
+        manager
+            .attach_output_memory("page", 1, stream.stream(), [owner])
+            .unwrap();
+        let writer = manager.output_writer("page", 1, stream.stream()).unwrap();
+        writer.append("éxyz".as_bytes()).unwrap();
+        assert!(stream.ready(0).unwrap());
+        let project = |start| {
+            stream
+                .stage(
+                    owner,
+                    OutputPosition::Absolute(start),
+                    RawPageBytes::new(5).unwrap(),
+                )
+                .unwrap()
+                .fit(JobReadEncoding::Base64, |_, chunk| {
+                    Ok::<_, ()>((chunk.data.len() <= 4).then(|| chunk.data.to_owned()))
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let credit = || {
+            manager
+                .output_owner_state("page", 1, stream.stream(), owner)
+                .unwrap()
+                .delivered_through
+        };
+        drop(project(0));
+        project(4).commit().unwrap();
+        assert_eq!(credit(), None);
+        assert_eq!(project(0).commit().unwrap(), "w6l4");
+        assert_eq!(credit(), Some(3));
+        assert!(!stream.ready(5).unwrap());
+        writer.finish().unwrap();
+        assert!(stream.ready(5).unwrap());
     }
 
     #[test]

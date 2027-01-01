@@ -41,6 +41,29 @@ pub struct JobProfile {
     pub list_page_max: usize,
 }
 impl JobProfile {
+    /// Wire maxima are narrower than some local Toolset profiles. Never silently clamp.
+    #[cfg(feature = "job-wire")]
+    pub fn limits(self) -> Result<aw_control::job_contracts::JobLimits, ToolsetError> {
+        self.validate()?;
+        let limits = aw_control::job_contracts::JobLimits {
+            list_items: self.list_page_max,
+            tail_bytes: self.get_tail_max,
+            get_wait_ms: self.get_wait_max_ms,
+            read_bytes: self.read_page_max_bytes,
+            read_wait_ms: self.read_wait_max_ms,
+        };
+        limits
+            .validate()
+            .map_err(|_| ToolsetError::Invalid("Job profile exceeds wire limits"))?;
+        Ok(limits)
+    }
+
+    #[cfg(feature = "job-wire")]
+    pub fn finite(self) -> Result<aw_control::job_contracts::FiniteJobs, ToolsetError> {
+        aw_control::job_contracts::FiniteJobs::new(self.limits()?)
+            .map_err(|_| ToolsetError::Invalid("invalid finite Job limits"))
+    }
+
     /// Raw output and tail defaults are disclosure sizes. Preserve the
     /// smaller default, including a host's explicit status-only tail.
     pub fn constrained_by(self, host: Self) -> Self {

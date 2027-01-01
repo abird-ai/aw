@@ -17,16 +17,10 @@ pub struct OutputChunk<'a> {
 
 impl OutputPage {
     pub fn capture(&self) -> Option<super::StreamCapture> {
-        match self.source {
-            super::OutputSource::Pipe(capture) => Some(capture),
-            _ => None,
-        }
+        self.facts().capture()
     }
     pub fn exact_total(&self) -> Option<u64> {
-        match self.source {
-            super::OutputSource::Materialized if self.writer_finished => Some(self.observed_bytes),
-            _ => self.capture()?.exact_total(),
-        }
+        self.facts().exact_total()
     }
     pub fn retained_complete(&self, represented: usize) -> bool {
         self.writer_finished

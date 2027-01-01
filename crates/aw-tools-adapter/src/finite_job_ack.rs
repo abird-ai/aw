@@ -81,16 +81,7 @@ impl JobRuntime {
         let budget = ctx.result_budget(self.result_limit())?;
         let (id, node) = host.resolve_job_ref(reference)?;
         let reference = host.job_ref(&id, node)?;
-        let kind = host
-            .manager()
-            .finite_kind(&id)
-            .map_err(|_| Error::Denied("Job kind is unavailable"))?;
-        if kind == FiniteJobKind::Graph && node.is_none() {
-            return Err(Error::Denied(
-                "Graph root result is synthesized; ACK exact node output offsets",
-            ));
-        }
-        let (coordinate, stream) = stream_for(host.manager(), &id, kind, node, view)?;
+        let (coordinate, stream) = stream_for(host.manager(), &id, node, view)?;
         let owner = host
             .manager()
             .job_output_owner(&id)

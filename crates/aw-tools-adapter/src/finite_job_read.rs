@@ -9,37 +9,14 @@ use aw_agent_core::{ToolContext, ToolOutput};
 use aw_control::{ReadStreamRequest, StreamEncoding, StreamPage, StreamReadPage};
 use aw_tools::{
     budget::SerializedResultBytes,
-    filesystem::job_manager::{FiniteJobKind, OutputPage, Snapshot, StagedOutputRange},
+    filesystem::job_manager::{OutputPage, Snapshot, StagedOutputRange},
 };
 use std::{sync::Arc, time::Duration};
 
-pub use aw_tools::filesystem::job_manager::{JobReadEncoding, OutputPosition, OutputStream};
-
-/// One retained finite result or stream. Raw page and serialized result
-/// budgets remain independent; the original ToolContext supplies the latter.
-#[derive(Clone, Copy, Debug)]
-pub struct FiniteJobRead<'a> {
-    pub reference: &'a str,
-    /// None selects the Job's natural result; Graph roots expose Result only.
-    pub view: Option<OutputStream>,
-    pub position: OutputPosition,
-    /// Raw bytes, bounded by the original runtime's Job profile.
-    pub limit: Option<usize>,
-    pub encoding: JobReadEncoding,
-    pub wait_ms: u64,
-}
-impl<'a> FiniteJobRead<'a> {
-    pub fn new(reference: &'a str) -> Self {
-        Self {
-            reference,
-            view: None,
-            position: OutputPosition::Absolute(0),
-            limit: None,
-            encoding: JobReadEncoding::Text,
-            wait_ms: 0,
-        }
-    }
-}
+pub use aw_tools::filesystem::job_manager::{
+    FiniteJobRead, JobReadEncoding, OutputPosition, OutputStream,
+};
+use aw_tools::filesystem::job_manager::{GraphResult, ReadTarget, ShellNodeDefault};
 
 impl crate::job_runtime::AgentListHost {
     /// Pin the payload Tool grant independently of Job listing and status.
@@ -151,27 +128,24 @@ impl crate::job_runtime::AgentListHost {
             .map_err(|_| UNAVAILABLE)?
             .job_profile()
             .resolve_read_page(Some(usize::from(request.limit)))
-            .map_err(|_| Error::Limit("finite stream page exceeds host limit"))?
-            .get();
+            .map_err(|_| Error::Limit("finite stream page exceeds host limit"))?;
         let manager = host.manager();
-        let kind = manager.finite_kind(id).map_err(|_| UNAVAILABLE)?;
-        if node.is_none() && kind != FiniteJobKind::Process {
-            return Err(Error::Protocol("Graph stream read requires an exact Node"));
-        }
         let view = output_stream(request.view);
-        let plans = manager.shared_plans(id).map_err(|_| UNAVAILABLE)?;
-        let (coordinate, stream) =
-            select_stream(&plans, kind, node, Some(view)).map_err(Error::Protocol)?;
+        let target =
+            match manager.resolve_read_parts(id, node, Some(view), ShellNodeDefault::Result) {
+                Ok(ReadTarget::Stream(target)) => target,
+                Ok(ReadTarget::Graph(_)) => {
+                    return Err(Error::Protocol("Graph stream read requires an exact Node"))
+                }
+                Err(aw_tools::filesystem::job_manager::Error::InvalidOutput) => {
+                    return Err(Error::Protocol("invalid finite Job stream"))
+                }
+                Err(_) => return Err(UNAVAILABLE),
+            };
+        let (coordinate, stream) = (target.coordinate(), target.stream());
         let owner = manager.job_output_owner(id).map_err(|_| UNAVAILABLE)?;
-        let (raw, range) = manager
-            .stage_output_page_for_owner(
-                id,
-                coordinate,
-                stream,
-                owner,
-                OutputPosition::Absolute(request.offset.get()),
-                limit,
-            )
+        let (raw, range) = target
+            .stage_range(owner, OutputPosition::Absolute(request.offset.get()), limit)
             .map_err(|error| {
                 // InvalidOutput also covers a missing owner. Disclose a bad
                 // offset only if this owner still holds the selected stream.
@@ -242,8 +216,7 @@ impl JobRuntime {
         let profile = self.job_profile();
         let limit = profile
             .resolve_read_page(limit)
-            .map_err(|_| Error::Denied("invalid jobs_read raw page size"))?
-            .get();
+            .map_err(|_| Error::Denied("invalid jobs_read raw page size"))?;
         if wait_ms > profile.read_wait_max_ms {
             return Err(Error::Denied(
                 "jobs_read wait_ms exceeds configured Job wait ceiling",
@@ -260,66 +233,51 @@ impl JobRuntime {
         .expect("validated ToolContext result budget is non-zero");
         let (id, node) = host.resolve_job_ref(reference)?;
         let read = grant.into_finite(&id)?;
-        let kind = host
-            .manager()
-            .finite_kind(&id)
-            .map_err(|_| Error::Denied("Job kind is unavailable"))?;
-        let mut delivered = None;
-        let content = if kind == FiniteJobKind::Graph && node.is_none() {
-            let OutputPosition::Absolute(offset) = position else {
-                return Err(Error::Denied(
-                    "Graph aggregate result needs an absolute offset",
-                ));
-            };
-            if view.is_some_and(|view| view != OutputStream::Result) {
-                return Err(Error::Denied(
-                    "Graph root exposes only the result view; use n:<coordinate> for streams",
-                ));
+        let manager = host.manager();
+        let target = manager
+            .resolve_read_parts(&id, node, view, ShellNodeDefault::Result)
+            .map_err(|_| Error::Denied("Job output view is unavailable"))?;
+        match target {
+            ReadTarget::Graph(graph) => {
+                let OutputPosition::Absolute(offset) = position else {
+                    return Err(Error::Denied(
+                        "Graph aggregate result needs an absolute offset",
+                    ));
+                };
+                wait_for_read(ctx, wait_ms, crate::wait::Wait::GraphResult, graph.wait()).await?;
+                read.check()?;
+                let content =
+                    graph_result_page(manager, &graph, offset, limit.get(), encoding, budget)?;
+                let output = ToolOutput::text(content);
+                output.validate_with_limit(budget.get())?;
+                read.check()?;
+                Ok(output)
             }
-            if wait_ms != 0 {
-                crate::wait::Wait::GraphResult
-                    .during(
+            ReadTarget::Stream(stream) => {
+                if let OutputPosition::Absolute(offset) = position {
+                    wait_for_read(
                         ctx,
-                        conditional_snapshot(host, &id, None, None, wait_ms, ctx),
+                        wait_ms,
+                        crate::wait::Wait::Output,
+                        stream.wait_for(offset),
                     )
                     .await?;
-            }
-            read.check()?;
-            graph_result_page(host.manager(), &id, offset, limit, encoding, budget)?
-        } else {
-            let (coordinate, stream) = stream_for(host.manager(), &id, kind, node, view)?;
-            if let OutputPosition::Absolute(offset) = position {
-                crate::wait::Wait::Output
-                    .during(
-                        ctx,
-                        wait_for_output(host, &id, coordinate, stream, offset, wait_ms, ctx),
-                    )
-                    .await?;
-            }
-            read.check()?;
-            let owner = host
-                .manager()
-                .job_output_owner(&id)
-                .map_err(|_| Error::Denied("Job output owner is unavailable"))?;
-            let (page, range) = host
-                .manager()
-                .stage_output_page_for_owner(&id, coordinate, stream, owner, position, limit)
-                .map_err(|_| Error::Denied("Job output view is unavailable"))?;
-            let (rendered, credited) = page.render(encoding, budget).map_err(Error::Limit)?;
-            delivered = Some((range, credited));
-            rendered
-        };
-        let output = ToolOutput::text(content);
-        output.validate_with_limit(budget.get())?;
-        read.check()?;
-        if let Some((range, count)) = delivered {
-            host.manager()
-                .credit_staged_output(&id, range, count)
-                .map_err(|_| {
+                }
+                read.check()?;
+                let owner = manager
+                    .job_output_owner(&id)
+                    .map_err(|_| Error::Denied("Job output owner is unavailable"))?;
+                let delivery = stream
+                    .stage(owner, position, limit)
+                    .map_err(|_| Error::Denied("Job output view is unavailable"))?
+                    .render(encoding, budget)
+                    .map_err(Error::Limit)?;
+                read.check()?;
+                delivery.commit().map(ToolOutput::text).map_err(|_| {
                     Error::Denied("Job output owner cannot record this delivered prefix")
-                })?;
+                })
+            }
         }
-        Ok(output)
     }
 }
 
@@ -334,40 +292,23 @@ pub(crate) fn output_stream(stream: aw_control::Stream) -> OutputStream {
 pub(crate) fn stream_for(
     manager: &aw_tools::filesystem::job_manager::JobManager,
     id: &str,
-    kind: FiniteJobKind,
     node: Option<usize>,
     view: Option<OutputStream>,
 ) -> Result<(usize, OutputStream)> {
-    let plans = manager
-        .shared_plans(id)
-        .map_err(|_| Error::Denied("Job plan is unavailable"))?;
-    select_stream(&plans, kind, node, view).map_err(Error::Denied)
-}
-
-fn select_stream(
-    plans: &[aw_tools::filesystem::job_manager::NodePlan],
-    kind: FiniteJobKind,
-    node: Option<usize>,
-    view: Option<OutputStream>,
-) -> std::result::Result<(usize, OutputStream), &'static str> {
-    let coordinate = node.unwrap_or(1);
-    let plan = plans
-        .get(coordinate.saturating_sub(1))
-        .ok_or("Job node is out of range")?;
-    let stream = match view {
-        Some(OutputStream::Stdout | OutputStream::Stderr) if !plan.tool().is_shell() => {
-            return Err("native Job nodes expose only the result view");
-        }
-        Some(stream) => stream,
-        None if node.is_none() && kind == FiniteJobKind::Process => OutputStream::Stdout,
-        None => OutputStream::Result,
+    let ReadTarget::Stream(target) = manager
+        .resolve_read_parts(id, node, view, ShellNodeDefault::Result)
+        .map_err(|_| Error::Denied("Job output view is unavailable"))?
+    else {
+        return Err(Error::Denied(
+            "Graph root result is synthesized; ACK exact node output offsets",
+        ));
     };
-    Ok((coordinate, stream))
+    Ok((target.coordinate(), target.stream()))
 }
 
 fn graph_result_page(
     manager: &aw_tools::filesystem::job_manager::JobManager,
-    id: &str,
+    graph: &GraphResult<'_>,
     offset: u64,
     limit: usize,
     encoding: JobReadEncoding,
@@ -379,8 +320,8 @@ fn graph_result_page(
     let render_limit = usize::try_from(spool_limit)
         .unwrap_or(usize::MAX)
         .min(16 * 1024 * 1024);
-    let rendered = manager
-        .render_graph_result(id, render_limit)
+    let rendered = graph
+        .render(render_limit)
         .map_err(|error| match error {
             aw_tools::filesystem::job_manager::Error::Busy => {
                 Error::Conflict("Graph result is not terminal")
@@ -458,75 +399,31 @@ pub(crate) async fn conditional_snapshot(
     manager.get(id).map_err(|_| UNAVAILABLE)
 }
 
-/// Byte-aware finite-stream observation. A revision alone never completes
-/// this wait. Subscribe before inspecting retained bytes so publication
-/// between the check and await is observed without polling.
-async fn wait_for_output(
-    host: &crate::job_host::JobHost,
-    id: &str,
-    coordinate: usize,
-    stream: OutputStream,
-    offset: u64,
-    wait_ms: u64,
+async fn wait_for_read(
     ctx: &ToolContext,
+    wait_ms: u64,
+    kind: crate::wait::Wait,
+    wait: impl std::future::Future<
+        Output = std::result::Result<(), aw_tools::filesystem::job_manager::Error>,
+    >,
 ) -> Result<()> {
     ctx.check_cancellation()?;
     if wait_ms == 0 {
         return Ok(());
     }
-    let manager = host.manager();
-    let mut changes = manager
-        .subscribe_changes(id)
-        .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
-    loop {
-        ctx.check_cancellation()?;
-        let _ = *changes.borrow_and_update();
-        match manager.output_summary(id, coordinate, stream) {
-            Ok((summary, finished)) => {
-                if summary.retained_bytes > offset || finished || summary.truncated {
-                    return Ok(());
-                }
-            }
-            Err(aw_tools::filesystem::job_manager::Error::OutputMissing) => {
-                // The Process node may not have attached its spool yet.
-            }
-            Err(aw_tools::filesystem::job_manager::Error::OutputReleased) => {
-                return Ok(());
-            }
-            Err(_) => return Err(Error::Denied("Job output view is unavailable")),
-        }
-        // A Graph node may settle skipped/failed without ever attaching
-        // an output stream. Do not keep its reader waiting for siblings.
-        match manager.node_state(id, coordinate) {
-            Ok(aw_tools::filesystem::job::NodeState::Terminal { .. }) => return Ok(()),
-            Ok(_) => {}
-            Err(_) => return Err(Error::Denied("Job node is unavailable")),
-        }
-        let snapshot = manager
-            .get(id)
-            .map_err(|_| Error::Denied("Job is not exposed or missing"))?;
-        // When no requested bytes are ready, do not wait until the caller
-        // deadline on a journal-fenced stream; do not fabricate EOF.
-        if snapshot.journal_unknown {
-            return Err(Error::Conflict(
-                "Job journal outcome unknown; reconcile before waiting for output",
-            ));
-        }
-        if snapshot.lifecycle == aw_tools::filesystem::job::Lifecycle::Terminal
-            || tokio::time::Instant::now() >= deadline
-        {
-            return Ok(());
-        }
+    kind.during(ctx, async {
+        use aw_tools::filesystem::job_manager::Error as JobError;
         tokio::select! {
             biased;
-            _ = ctx.cancelled() => return Err(Error::Cancelled),
-            changed = changes.changed() => {
-                if changed.is_err() {
-                    return Err(Error::Protocol("Job output notification source closed"));
-                }
-            }
-            _ = tokio::time::sleep_until(deadline) => return Ok(()),
+            _ = ctx.cancelled() => Err(Error::Cancelled),
+            result = wait => result.map_err(|e| match e {
+                JobError::ReplayUnknown => Error::Conflict(
+                    "Job journal outcome unknown; reconcile before waiting for output",
+                ),
+                _ => Error::Denied("Job output view is unavailable"),
+            }),
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => Ok(()),
         }
-    }
+    })
+    .await
 }

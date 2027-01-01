@@ -101,7 +101,7 @@ impl JobLimits {
         read_wait_ms: 30_000,
     };
 
-    fn validate(self) -> Result<(), ValidationError> {
+    pub fn validate(self) -> Result<(), ValidationError> {
         if !(1..=Self::MAX.list_items).contains(&self.list_items)
             || self.tail_bytes > Self::MAX.tail_bytes
             || self.get_wait_ms > Self::MAX.get_wait_ms
@@ -367,6 +367,84 @@ fn history_filter(filter: &Value) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Local Process and Graph controls. This grammar does not grant access to a Job.
+#[derive(Clone, Copy, Debug)]
+pub struct FiniteJobs {
+    limits: JobLimits,
+    node_input: bool,
+}
+
+impl FiniteJobs {
+    pub fn new(limits: JobLimits) -> Result<Self, ValidationError> {
+        limits.validate()?;
+        Ok(Self {
+            limits,
+            node_input: false,
+        })
+    }
+    /// Allow addressing an interactive Graph node. The host still checks its live input grant.
+    #[must_use]
+    pub fn with_node_input(mut self) -> Self {
+        self.node_input = true;
+        self
+    }
+
+    fn accepts_node(self, method: JobMethod) -> bool {
+        match method {
+            JobMethod::Cancel | JobMethod::List => false,
+            JobMethod::Send => self.node_input,
+            _ => true,
+        }
+    }
+
+    pub fn schema(self, method: JobMethod) -> Result<Value, ValidationError> {
+        let mut schema = method.params_schema(self.limits)?;
+        let props = schema["properties"]
+            .as_object_mut()
+            .expect("Job schema object");
+        for key in ["scope", "after", "filter"] {
+            props.remove(key);
+        }
+        if method == JobMethod::List {
+            props.remove("ref");
+            return Ok(schema);
+        }
+        props.remove("cursor");
+        if method == JobMethod::Read {
+            props.get_mut("view").expect("read view")["enum"] =
+                json!(["result", "stdout", "stderr", null]);
+        }
+        let pattern = if self.accepts_node(method) {
+            "^j:[a-zA-Z0-9][a-zA-Z0-9._~-]{0,63}(/n:[1-9][0-9]{0,9})?$"
+        } else {
+            "^j:[a-zA-Z0-9][a-zA-Z0-9._~-]{0,63}$"
+        };
+        props.insert(
+            "ref".into(),
+            json!({
+                "type": "string",
+                "maxLength": crate::execution_ref::MAX_JOB_REF_BYTES,
+                "pattern": pattern,
+            }),
+        );
+        schema["required"] = if method == JobMethod::Send {
+            json!(["ref", "input"])
+        } else {
+            json!(["ref"])
+        };
+        Ok(schema)
+    }
+
+    /// Decode only after duplicate-safe framing. Never default a missing ref to an Agent.
+    pub fn parse<'a>(
+        &self,
+        method: JobMethod,
+        args: &'a Value,
+    ) -> Result<JobParams<'a>, ValidationError> {
+        method.parse_params(args, self.limits, Some(*self))
+    }
+}
+
 impl JobMethod {
     /// Original JobsTool parameter schema; descriptors can narrow limits and add
     /// presentation text, never authority. Byte and cross-field checks also run
@@ -419,13 +497,14 @@ impl JobMethod {
     /// ref, validating an anchor/path, granting delivery
     /// credit or acting on a mutation belongs exclusively to its original owner.
     pub fn parse(self, args: &Value, limits: JobLimits) -> Result<JobParams<'_>, &'static str> {
-        self.parse_params(args, limits).map_err(|err| err.0)
+        self.parse_params(args, limits, None).map_err(|err| err.0)
     }
 
     fn parse_params(
         self,
         args: &Value,
         limits: JobLimits,
+        finite: Option<FiniteJobs>,
     ) -> Result<JobParams<'_>, ValidationError> {
         limits.validate()?;
         let keys: &[&str] = match self {
@@ -451,6 +530,25 @@ impl JobMethod {
             return Err(ValidationError("invalid execution ref"));
         }
         let required_ref = || reference.ok_or(ValidationError("explicit Job ref required"));
+        if let Some(profile) = finite {
+            if args.get("scope").is_some()
+                || args.get("filter").is_some()
+                || args.get("after").is_some()
+                || (self != Self::List && args.get("cursor").is_some())
+                || (self == Self::List && args.get("ref").is_some())
+            {
+                return Err(ValidationError("invalid finite Job selector"));
+            }
+            if self != Self::List {
+                let (id, node) = crate::execution_ref::JobRef::parse_parts(required_ref()?)
+                    .map_err(|_| ValidationError("expected local finite Job ref"))?;
+                if crate::SourceJobRef::is_source_handle(id)
+                    || (node.is_some() && !profile.accepts_node(self))
+                {
+                    return Err(ValidationError("invalid finite Job target"));
+                }
+            }
+        }
         let rev = bounded(optional(args, "rev")?, 1, u64::MAX)?;
         let cursor: Option<&str> = optional(args, "cursor")?;
         if cursor.is_some_and(|s| s.is_empty() || s.len() > 512) {
@@ -477,7 +575,11 @@ impl JobMethod {
                 let tail = bounded(optional(args, "tail")?, 0, limits.tail_bytes)?;
                 let reference = reference.unwrap_or(".");
                 let wait_ms = wait(limits.get_wait_ms)?;
-                let owner = status_owner(reference).map_err(ValidationError)?;
+                let owner = if finite.is_some() {
+                    StatusOwner::Finite
+                } else {
+                    status_owner(reference).map_err(ValidationError)?
+                };
                 if !matches!(owner, StatusOwner::Finite) {
                     if tail.is_some() {
                         return Err(ValidationError("tail requires a Process or Graph"));
@@ -513,6 +615,14 @@ impl JobMethod {
             }
             Self::Read => {
                 let view = keyword(args, "view")?;
+                if finite.is_some()
+                    && !matches!(
+                        view,
+                        None | Some(JobView::Result | JobView::Stdout | JobView::Stderr)
+                    )
+                {
+                    return Err(ValidationError("expected finite Job view"));
+                }
                 let filter = args.get("filter").filter(|f| !f.is_null());
                 if let Some(filter) = filter {
                     if view.is_some() {
@@ -521,6 +631,18 @@ impl JobMethod {
                         ));
                     }
                     history_filter(filter)?;
+                }
+                let wait_ms = wait(limits.read_wait_ms)?;
+                if finite.is_some()
+                    && wait_ms != 0
+                    && args
+                        .get("offset")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|n| n < 0)
+                {
+                    return Err(ValidationError(
+                        "negative-offset jobs_read is an immediate tail snapshot",
+                    ));
                 }
                 JobParams::Read {
                     reference: reference.unwrap_or("."),
@@ -539,7 +661,7 @@ impl JobMethod {
                         .transpose()?,
                     limit: limit(limits.read_bytes)?,
                     encoding: keyword(args, "encoding")?.unwrap_or(Encoding::Text),
-                    wait_ms: wait(limits.read_wait_ms)?,
+                    wait_ms,
                 }
             }
             Self::Send => {
@@ -566,17 +688,19 @@ impl JobMethod {
                     ExecutionSegment::{Job, Turn},
                 };
                 let reference = reference.unwrap_or(".");
-                let target = ExecutionRef::parse(reference)
-                    .map_err(|_| ValidationError("invalid Job input reference"))?;
-                match target.suffix() {
-                    [] if matches!(input, JobInput::Text(_)) => {}
-                    // The original Job owner distinguishes Process from Graph.
-                    [Job(h)] | [Turn(_), Job(h)]
-                        if !crate::SourceJobRef::is_source_handle(h.as_str()) => {}
-                    _ => {
-                        return Err(ValidationError(
-                            "jobs_send requires Agent text or Process root input",
-                        ))
+                if finite.is_none() {
+                    let target = ExecutionRef::parse(reference)
+                        .map_err(|_| ValidationError("invalid Job input reference"))?;
+                    match target.suffix() {
+                        [] if matches!(input, JobInput::Text(_)) => {}
+                        // The original Job owner distinguishes Process from Graph.
+                        [Job(h)] | [Turn(_), Job(h)]
+                            if !crate::SourceJobRef::is_source_handle(h.as_str()) => {}
+                        _ => {
+                            return Err(ValidationError(
+                                "jobs_send requires Agent text or Process root input",
+                            ))
+                        }
                     }
                 }
                 JobParams::Send {
@@ -650,5 +774,38 @@ impl JobOutput {
             return Err(ValidationError("Job projection exceeds result budget"));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn finite_arguments_preserve_terminal_intent_and_target_scope() {
+    use JobMethod::*;
+    let jobs = FiniteJobs::new(JobLimits::MAX).unwrap();
+    for (offset, expected) in [(None, None), (Some(0), Some(0)), (Some(6), Some(6))] {
+        let mut args = json!({"ref":"j:local"});
+        if let Some(n) = offset {
+            args["offset"] = json!(n);
+        }
+        assert!(matches!(
+            jobs.parse(Ack, &args),
+            Ok(JobParams::Ack { offset, .. }) if offset == expected
+        ));
+    }
+    assert!(jobs
+        .parse(Ack, &json!({"ref":"j:local","offset":null}))
+        .is_err());
+    let send = json!({"ref":"j:local/n:2","input":{"eof":true}});
+    assert!(jobs.parse(Send, &send).is_err());
+    assert!(jobs.with_node_input().parse(Send, &send).is_ok());
+    assert!(Send.parse(&send, JobLimits::MAX).is_err());
+    let read = jobs.schema(Read).unwrap();
+    assert!(read["properties"].get("filter").is_none());
+    for args in [
+        json!({"ref":"."}),
+        json!({"ref":"j:local","filter":null}),
+        json!({"ref":"j:local","view":"messages"}),
+        json!({"ref":"j:local","offset":-1,"wait_ms":1}),
+    ] {
+        assert!(jobs.parse(Read, &args).is_err());
     }
 }

@@ -6,7 +6,7 @@ use crate::{
     finite_job_ack::{FiniteJobAckThrough, FiniteJobFinish},
     finite_job_cancel::FiniteJobCancel,
     finite_job_get::JobsGet,
-    finite_job_read::{FiniteJobRead, JobReadEncoding},
+    finite_job_read::FiniteJobRead,
     finite_job_send::{FiniteJobInput, FiniteJobSend},
     job_control,
     job_runtime::{ControlReplayDecision, JobRuntime},
@@ -15,11 +15,9 @@ use crate::{
 };
 use aw_agent_core::{Tool, ToolContext, ToolFuture, ToolOutput, ToolSpec};
 pub(crate) use aw_control::job_contracts::JobMethod as JobsKind;
-use aw_control::job_contracts::{
-    Encoding, JobInput, JobLimits, JobParams, JobView, ListScope, Offset,
-};
+use aw_control::job_contracts::{Encoding, JobInput, JobLimits, JobParams, JobView, ListScope};
 use aw_tools::{
-    filesystem::job_manager::{OutputPosition, OutputStream},
+    filesystem::job_manager::OutputStream,
     job_event::{EventRule, EventRuleSet, JobEventKind, JobWakeMode},
     toolset::JobProfile,
     OperationId,
@@ -113,13 +111,7 @@ impl JobsTool {
     }
 
     pub(super) fn limits(profile: JobProfile) -> JobLimits {
-        JobLimits {
-            list_items: profile.list_page_max,
-            tail_bytes: profile.get_tail_max,
-            get_wait_ms: profile.get_wait_max_ms,
-            read_bytes: profile.read_page_max_bytes,
-            read_wait_ms: profile.read_wait_max_ms,
-        }
+        profile.limits().expect("validated Jobs limits")
     }
 
     fn parse<'a>(&self, args: &'a Value) -> Result<JobParams<'a>> {
@@ -339,7 +331,7 @@ impl JobsTool {
                             .await?
                     }
                 }
-                JobParams::Read {
+                params @ JobParams::Read {
                     reference,
                     encoding,
                     view,
@@ -349,10 +341,6 @@ impl JobsTool {
                     offset,
                     wait_ms,
                 } => {
-                    let encoding = match encoding {
-                        Encoding::Text => JobReadEncoding::Text,
-                        Encoding::Base64 => JobReadEncoding::Base64,
-                    };
                     let view = view.map(JobView::as_str);
                     let limit = self
                         .runtime
@@ -383,7 +371,7 @@ impl JobsTool {
                             return Err(Error::Denied("Agent Job router registration changed"));
                         }
                         if let Some(output) = output {
-                            if offset.is_some() || encoding == JobReadEncoding::Base64 {
+                            if offset.is_some() || encoding == Encoding::Base64 {
                                 return Err(Error::Denied(
                                     "byte offsets and Base64 require finite Job output",
                                 ));
@@ -392,44 +380,13 @@ impl JobsTool {
                             return Ok(output);
                         }
                     }
-                    if filter.is_some()
-                        || cursor.is_some()
-                        || view.is_some_and(|view| {
-                            matches!(view, "messages" | "tool_calls" | "tool_outputs" | "trace")
-                        })
-                    {
-                        return Err(Error::Denied(
-                            "Agent history fields are invalid for finite Job output",
-                        ));
-                    }
-                    let view = match view {
-                        None => None,
-                        Some("result") => Some(OutputStream::Result),
-                        Some("stdout") => Some(OutputStream::Stdout),
-                        Some("stderr") => Some(OutputStream::Stderr),
-                        Some(_) => return Err(Error::Denied("invalid Job view")),
-                    };
+                    let request = FiniteJobRead::try_from(params).map_err(|e| match e {
+                        aw_tools::toolset::ToolsetError::Invalid(reason) => Error::Denied(reason),
+                        _ => Error::Denied("invalid finite Job read"),
+                    })?;
                     return self
                         .runtime
-                        .read_finite_with_host(
-                            &ctx,
-                            &host,
-                            grant,
-                            FiniteJobRead {
-                                reference,
-                                view,
-                                position: match offset.unwrap_or(Offset::Absolute(0)) {
-                                    Offset::Absolute(n) => OutputPosition::Absolute(n),
-                                    Offset::Signed(n) if n < 0 => {
-                                        OutputPosition::Tail(n.unsigned_abs())
-                                    }
-                                    Offset::Signed(n) => OutputPosition::Absolute(n as u64),
-                                },
-                                limit: Some(limit),
-                                encoding,
-                                wait_ms,
-                            },
-                        )
+                        .read_finite_with_host(&ctx, &host, grant, request)
                         .await;
                 }
                 JobParams::Ack {
