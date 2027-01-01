@@ -95,14 +95,11 @@ impl Presentation {
     }
 
     pub(super) fn matches_file_text(&self, text: &str) -> bool {
-        let mut bytes = Vec::with_capacity(5 + text.len());
-        bytes.extend_from_slice(b"file\0");
-        bytes.extend_from_slice(text.as_bytes());
-        hash(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-            == self.fingerprint
+        let digest = Sha256::new()
+            .chain_update(b"file\0")
+            .chain_update(text)
+            .finalize();
+        format!("{digest:x}") == self.fingerprint
     }
 }
 
@@ -436,7 +433,18 @@ async fn prepare_bound(
     .into_response())
 }
 
-fn retrieve(app: &AppState, request: &Envelope, origin: bool) -> ApiResult<Ticket> {
+enum Side {
+    Origin,
+    Receiver,
+}
+
+// Check the window, owner and ticket under the same lock used for the
+// transition. Only clone a view when it must survive an asynchronous read.
+fn access<'a>(
+    app: &'a AppState,
+    request: &Envelope,
+    side: Side,
+) -> ApiResult<MutexGuard<'a, Registry>> {
     if !valid_token(&request.ticket) {
         return Err(ApiError(StatusCode::NOT_FOUND, "handoff unavailable"));
     }
@@ -450,15 +458,19 @@ fn retrieve(app: &AppState, request: &Envelope, origin: bool) -> ApiResult<Ticke
         .ok_or(ApiError(StatusCode::NOT_FOUND, "handoff unavailable"))?;
     if ticket.source_id != source
         || ticket.owner_epoch != epoch
-        || (origin && ticket.origin_id != request.window_id)
-        || (!origin && ticket.origin_id == request.window_id)
+        || matches!(side, Side::Origin) != (ticket.origin_id == request.window_id)
     {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             "handoff window or source unavailable",
         ));
     }
-    Ok(ticket.clone())
+    Ok(registry)
+}
+
+fn view(app: &AppState, request: &Envelope, side: Side) -> ApiResult<Ticket> {
+    let registry = access(app, request, side)?;
+    Ok(registry.tickets[&request.ticket].clone())
 }
 
 pub(super) async fn inspect(
@@ -466,7 +478,7 @@ pub(super) async fn inspect(
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
-    let ticket = retrieve(&app, &request, false)?;
+    let ticket = view(&app, &request, Side::Receiver)?;
     if !matches!(ticket.phase, Phase::Prepared) {
         return Err(ApiError(StatusCode::CONFLICT, "handoff already accepted"));
     }
@@ -495,19 +507,12 @@ pub(super) async fn accept(
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
-    let ticket = retrieve(&app, &request, false)?;
+    let ticket = view(&app, &request, Side::Receiver)?;
     if !matches!(ticket.phase, Phase::Prepared) {
         return Err(ApiError(StatusCode::CONFLICT, "handoff already accepted"));
     }
     reauthorize_view(&app, &ticket).await?;
-    let mut registry = lock(&app.0.dock);
-    registry.prune();
-    registry.window(
-        &request.window_id,
-        &request.window_proof,
-        &ticket.source_id,
-        &ticket.owner_epoch,
-    )?;
+    let mut registry = access(&app, &request, Side::Receiver)?;
     let held = registry
         .tickets
         .get_mut(&request.ticket)
@@ -530,15 +535,7 @@ pub(super) async fn decline(
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
-    let ticket = retrieve(&app, &request, false)?;
-    let mut registry = lock(&app.0.dock);
-    registry.prune();
-    registry.window(
-        &request.window_id,
-        &request.window_proof,
-        &ticket.source_id,
-        &ticket.owner_epoch,
-    )?;
+    let mut registry = access(&app, &request, Side::Receiver)?;
     let held = registry
         .tickets
         .get_mut(&request.ticket)
@@ -561,41 +558,28 @@ pub(super) async fn confirm(
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
-    let ticket = retrieve(&app, &request, true)?;
-    let mut registry = lock(&app.0.dock);
-    registry.prune();
-    registry.window(
-        &request.window_id,
-        &request.window_proof,
-        &ticket.source_id,
-        &ticket.owner_epoch,
-    )?;
-    let receiver_id = match &registry
-        .tickets
-        .get(&request.ticket)
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "handoff unavailable"))?
-        .phase
-    {
-        Phase::Accepted { receiver_id, .. } => receiver_id.clone(),
-        _ => return Err(ApiError(StatusCode::CONFLICT, "receiver has not accepted")),
+    let mut registry = access(&app, &request, Side::Origin)?;
+    let Registry { windows, tickets } = &mut *registry;
+    let held = tickets
+        .get_mut(&request.ticket)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "handoff unavailable"))?;
+    let Phase::Accepted {
+        receiver_id,
+        confirmation,
+    } = &mut held.phase
+    else {
+        return Err(ApiError(StatusCode::CONFLICT, "receiver has not accepted"));
     };
-    if registry
-        .windows
-        .get(&receiver_id)
-        .is_none_or(|window| window.deadline <= Instant::now())
+    if windows
+        .get(receiver_id)
+        .is_none_or(|w| w.deadline <= Instant::now())
     {
         return Err(ApiError(
             StatusCode::CONFLICT,
             "receiver no longer available",
         ));
     }
-    let held = registry
-        .tickets
-        .get_mut(&request.ticket)
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "handoff unavailable"))?;
-    if let Phase::Accepted { confirmation, .. } = &mut held.phase {
-        confirmation.request();
-    }
+    confirmation.request();
     Ok(Json(serde_json::json!({"state":"confirming"})).into_response())
 }
 
@@ -609,15 +593,7 @@ pub(super) async fn heartbeat(
     use axum::extract::FromRequest;
     let received = Instant::now();
     let request: Envelope = body(Json::from_request(payload, &app).await)?;
-    let ticket = retrieve(&app, &request, false)?;
-    let mut registry = lock(&app.0.dock);
-    registry.prune();
-    registry.window(
-        &request.window_id,
-        &request.window_proof,
-        &ticket.source_id,
-        &ticket.owner_epoch,
-    )?;
+    let mut registry = access(&app, &request, Side::Receiver)?;
     let held = registry
         .tickets
         .get_mut(&request.ticket)
@@ -642,15 +618,7 @@ pub(super) async fn retire(
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
-    let ticket = retrieve(&app, &request, false)?;
-    let mut registry = lock(&app.0.dock);
-    registry.prune();
-    registry.window(
-        &request.window_id,
-        &request.window_proof,
-        &ticket.source_id,
-        &ticket.owner_epoch,
-    )?;
+    let mut registry = access(&app, &request, Side::Receiver)?;
     let held = registry
         .tickets
         .get_mut(&request.ticket)
@@ -677,7 +645,8 @@ pub(super) async fn status(
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
-    let ticket = retrieve(&app, &request, true)?;
+    let registry = access(&app, &request, Side::Origin)?;
+    let ticket = &registry.tickets[&request.ticket];
     let state = match &ticket.phase {
         Phase::Prepared => "prepared",
         Phase::Accepted {
@@ -687,7 +656,6 @@ pub(super) async fn status(
             // Do not instruct the source to close for an already-expired
             // receiving presentation. This is a lease, not a claim of perfect
             // process liveness after the last successful HTTP round trip.
-            let registry = lock(&app.0.dock);
             if registry
                 .windows
                 .get(receiver_id)
@@ -702,8 +670,10 @@ pub(super) async fn status(
         Phase::Declined => "declined",
         Phase::Released { .. } => "released",
     };
+    let document = ticket.document_id.clone();
+    drop(registry);
     Ok(Json(serde_json::json!({
-        "state":state, "document_id":ticket.document_id,
+        "state":state, "document_id":document,
     }))
     .into_response())
 }
@@ -713,18 +683,11 @@ pub(super) async fn release(
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
-    let ticket = retrieve(&app, &request, true)?;
+    let ticket = view(&app, &request, Side::Origin)?;
     // An earlier accepted read is not a perpetual File grant. Recheck
     // current browser auth and physically pinned source before release.
     reauthorize_view(&app, &ticket).await?;
-    let mut registry = lock(&app.0.dock);
-    registry.prune();
-    registry.window(
-        &request.window_id,
-        &request.window_proof,
-        &ticket.source_id,
-        &ticket.owner_epoch,
-    )?;
+    let mut registry = access(&app, &request, Side::Origin)?;
     let Registry { windows, tickets } = &mut *registry;
     let held = tickets
         .get_mut(&request.ticket)
@@ -765,16 +728,11 @@ pub(super) async fn cancel(
     payload: std::result::Result<Json<Envelope>, JsonRejection>,
 ) -> ApiResult<Response> {
     let request = body(payload)?;
-    let ticket = retrieve(&app, &request, true)?;
-    let mut registry = lock(&app.0.dock);
-    registry.prune();
-    let held = registry
-        .tickets
-        .get(&request.ticket)
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "handoff unavailable"))?;
-    if !matches!(held.phase, Phase::Prepared | Phase::Declined)
-        || ticket.origin_id != request.window_id
-    {
+    let mut registry = access(&app, &request, Side::Origin)?;
+    if !matches!(
+        registry.tickets[&request.ticket].phase,
+        Phase::Prepared | Phase::Declined
+    ) {
         return Err(ApiError(
             StatusCode::CONFLICT,
             "accepted handoff cannot be silently rolled back",
