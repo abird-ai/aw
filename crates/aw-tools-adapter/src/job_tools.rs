@@ -84,7 +84,7 @@ fn handoff_receipt(host: &crate::job_host::JobHost, id: &str, budget: usize) -> 
     })
 }
 
-fn background(arguments: &Value) -> Result<bool> {
+pub(super) fn background(arguments: &Value) -> Result<bool> {
     match arguments.get("background") {
         None => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
@@ -135,7 +135,7 @@ fn constructor_wake_rules(arguments: &Value, runtime: &JobRuntime) -> Result<Opt
     Ok(Some(rules))
 }
 
-fn semantic_constructor_arguments(arguments: &Value) -> Result<Value> {
+pub(super) fn semantic_constructor_arguments(arguments: &Value) -> Result<Value> {
     let mut semantic = arguments.clone();
     let object = semantic
         .as_object_mut()
@@ -149,6 +149,24 @@ fn semantic_constructor_arguments(arguments: &Value) -> Result<Value> {
     object.remove("background");
     object.remove("wake");
     Ok(semantic)
+}
+
+pub(super) fn process_plan(name: &str, arguments: &Value) -> Result<Value> {
+    let mut semantic = semantic_constructor_arguments(arguments)?;
+    // Direct scheduling and approval use the complete call. The internal
+    // single-node Process plan carries only the shell arguments.
+    if let Some(node) = semantic.as_object_mut() {
+        node.remove("parallel");
+    }
+    let desc = semantic
+        .as_object_mut()
+        .expect("checked object")
+        .remove("desc");
+    let mut graph = json!({"ops":[[name, semantic]]});
+    if let Some(desc) = desc {
+        graph["desc"] = desc;
+    }
+    Ok(graph)
 }
 
 fn background_parameter() -> Value {
@@ -280,147 +298,171 @@ impl Tool for JobShell {
         self.shell.can_run_parallel(first, second)
     }
 
+    fn worker_wave(&self) -> bool {
+        true
+    }
+
+    fn worker_binding(&self) -> Option<aw_agent_core::resident::WorkerBinding> {
+        crate::resident::Job::Process.binding()
+    }
+
+    fn worker_preflight(&self, arguments: &Value) -> Result<()> {
+        self.validate(arguments)
+    }
+
+    fn worker_effect<'a>(
+        &'a self,
+        ctx: ToolContext,
+        arguments: &'a Value,
+        plan: &'a Value,
+    ) -> aw_agent_core::JournalFuture<'a, Value> {
+        Box::pin(async move {
+            if plan != &process_plan(self.shell.name(), arguments)? {
+                return Err(Error::Denied("Job plan differs from admitted call"));
+            }
+            crate::resident::receipt(self.start(ctx, arguments, plan).await?)
+        })
+    }
+
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
-            let runtime = self.runtime()?;
-            self.validate(arguments)?;
-            if self.shell.source_backed()
-                && (ctx.execution_scope.is_some()
-                    || ctx.effect != aw_agent_core::ToolEffect::Process
-                    || ctx.source != aw_agent_core::ToolSource::trusted_host()
-                    || ctx.execution_owner.is_none()
-                    || ctx.scope.is_none())
-            {
-                return Err(Error::Denied(
-                    "source Process requires its original direct Agent tool invocation",
+            let plan = process_plan(self.shell.name(), arguments)?;
+            self.start(ctx, arguments, &plan).await
+        })
+    }
+}
+
+impl JobShell {
+    async fn start(
+        &self,
+        ctx: ToolContext,
+        arguments: &Value,
+        graph: &Value,
+    ) -> Result<ToolOutput> {
+        let runtime = self.runtime()?;
+        self.validate(arguments)?;
+        if self.shell.source_backed()
+            && (ctx.execution_scope.is_some()
+                || ctx.effect != aw_agent_core::ToolEffect::Process
+                || ctx.source != aw_agent_core::ToolSource::trusted_host()
+                || ctx.execution_owner.is_none()
+                || ctx.scope.is_none())
+        {
+            return Err(Error::Denied(
+                "source Process requires its original direct Agent tool invocation",
+            ));
+        }
+        let run_background = background(arguments)?;
+        let wake = match constructor_wake_rules(arguments, &runtime)? {
+            Some(rules) => runtime.prepare_initial_wake(&ctx, rules)?,
+            None => None,
+        };
+        let direct_budget = ctx.result_budget(runtime.result_limit())?;
+        let decision = runtime.start_finite_replay(
+            &ctx,
+            graph,
+            run_background,
+            FiniteJobKind::Process,
+            wake,
+        )?;
+        let mut started = match decision {
+            StartDecision::New(started) => started,
+            StartDecision::Existing { id, host } => {
+                host.expose(&id)?;
+                return handoff_receipt(&host, &id, direct_budget);
+            }
+            StartDecision::Unknown => {
+                return Ok(ToolOutput::error(
+                    "unknown shell Job admission; do not retry automatically",
                 ));
             }
-            let run_background = background(arguments)?;
-            let wake = match constructor_wake_rules(arguments, &runtime)? {
-                Some(rules) => runtime.prepare_initial_wake(&ctx, rules)?,
-                None => None,
-            };
-            let mut semantic = semantic_constructor_arguments(arguments)?;
-            // Direct scheduling and approval use the complete call. The internal
-            // single-node Process plan carries only the shell arguments.
-            if let Some(node) = semantic.as_object_mut() {
-                node.remove("parallel");
-            }
-            let direct_budget = ctx.result_budget(runtime.result_limit())?;
-            let desc = semantic
-                .as_object_mut()
-                .expect("checked object")
-                .remove("desc");
-            let mut graph = json!({"ops":[[self.shell.name(), semantic]]});
-            if let Some(desc) = desc {
-                graph["desc"] = desc;
-            }
-            let decision = runtime.start_finite_replay(
-                &ctx,
-                &graph,
-                run_background,
-                FiniteJobKind::Process,
-                wake,
-            )?;
-            let mut started = match decision {
-                StartDecision::New(started) => started,
-                StartDecision::Existing { id, host } => {
-                    host.expose(&id)?;
-                    return handoff_receipt(&host, &id, direct_budget);
-                }
-                StartDecision::Unknown => {
-                    return Ok(ToolOutput::error(
-                        "unknown shell Job admission; do not retry automatically",
-                    ));
-                }
-            };
-            let mut handoff = HandoffGuard::new(started.host.clone(), started.id.clone());
-            if run_background {
+        };
+        let mut handoff = HandoffGuard::new(started.host.clone(), started.id.clone());
+        if run_background {
+            handoff.expose()?;
+            drop(started.task);
+            return handoff_receipt(&started.host, &started.id, direct_budget);
+        }
+        let completed = tokio::select! {
+            result = &mut started.task => result,
+            _ = ctx.cancellation.cancelled() => {
                 handoff.expose()?;
-                drop(started.task);
-                return handoff_receipt(&started.host, &started.id, direct_budget);
-            }
-            let completed = tokio::select! {
-                result = &mut started.task => result,
-                _ = ctx.cancellation.cancelled() => {
-                    handoff.expose()?;
-                    runtime.cancel_runner(&ctx, &started.id)?;
-                    return Err(Error::Cancelled);
-                },
-            };
-            let snapshot = match completed {
-                Ok(Ok(snapshot)) => snapshot,
-                Ok(Err(error)) => {
-                    handoff.expose()?;
-                    return Err(error);
-                }
-                Err(_) => {
-                    let _ = started.host.settle_runner_abort(&started.id);
-                    handoff.expose()?;
-                    return Err(Error::Protocol(
-                        "shell Job runner failed; Job exposed for inspection",
-                    ));
-                }
-            };
-            if snapshot.journal_unknown {
+                runtime.cancel_runner(&ctx, &started.id)?;
+                return Err(Error::Cancelled);
+            },
+        };
+        let snapshot = match completed {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(error)) => {
                 handoff.expose()?;
-                return handoff_receipt(&started.host, &started.id, direct_budget);
+                return Err(error);
             }
-            let primary = snapshot
-                .summary
-                .map_or(Primary::Unknown, |summary| summary.0);
-            if primary == Primary::Unknown {
-                return Err(Error::Transport("process outcome uncertain"));
-            }
-            let terminal = started
-                .host
-                .manager()
-                .process_terminal(&started.id, 1)
-                .map_err(|_| Error::Protocol("shell Process terminal facts unavailable"))?;
-            let page = |stream| Self::retained_page(&started.host, &started.id, stream);
-            let direct = if primary == Primary::Fail && terminal.is_none() {
-                // A refused launch has a diagnostic, not a Process exit.
-                let result = page(OutputStream::Result)?;
-                ToolOutput::error(String::from_utf8_lossy(&result.bytes))
-            } else {
-                // Inline results retire the hidden Job. Never discard the only
-                // explanation for a failed zero exit or incomplete output.
-                let header = match terminal {
-                    Some(fact)
-                        if fact.stop.is_some()
-                            || fact.occupancy == aw_tools::filesystem::runner::Occupancy::Live
-                            || fact.status().incomplete =>
-                    {
-                        format!("outcome={} {}", primary.as_str(), fact.status_detail())
-                    }
-                    _ => format!(
-                        "exit: {}",
-                        terminal.map_or(ProcessExit::Unknown, |fact| fact.exit)
-                    ),
-                };
-                let stdout = page(OutputStream::Stdout)?;
-                let stderr = page(OutputStream::Stderr)?;
-                ToolOutput {
-                    content: format!(
-                        "{header}\nstdout:\n{}\nstderr:\n{}",
-                        String::from_utf8_lossy(&stdout.bytes),
-                        String::from_utf8_lossy(&stderr.bytes),
-                    ),
-                    is_error: primary != Primary::Ok,
-                    truncated: stdout.truncated || stderr.truncated,
-                }
-            };
-            if direct.content.len() > direct_budget {
+            Err(_) => {
+                let _ = started.host.settle_runner_abort(&started.id);
                 handoff.expose()?;
-                let output = handoff_receipt(&started.host, &started.id, direct_budget)?;
-                output.validate()?;
-                Ok(output)
-            } else {
-                direct.validate()?;
-                handoff.retire_inline()?;
-                Ok(direct)
+                return Err(Error::Protocol(
+                    "shell Job runner failed; Job exposed for inspection",
+                ));
             }
-        })
+        };
+        if snapshot.journal_unknown {
+            handoff.expose()?;
+            return handoff_receipt(&started.host, &started.id, direct_budget);
+        }
+        let primary = snapshot
+            .summary
+            .map_or(Primary::Unknown, |summary| summary.0);
+        if primary == Primary::Unknown {
+            return Err(Error::Transport("process outcome uncertain"));
+        }
+        let terminal = started
+            .host
+            .manager()
+            .process_terminal(&started.id, 1)
+            .map_err(|_| Error::Protocol("shell Process terminal facts unavailable"))?;
+        let page = |stream| Self::retained_page(&started.host, &started.id, stream);
+        let direct = if primary == Primary::Fail && terminal.is_none() {
+            // A refused launch has a diagnostic, not a Process exit.
+            let result = page(OutputStream::Result)?;
+            ToolOutput::error(String::from_utf8_lossy(&result.bytes))
+        } else {
+            // Inline results retire the hidden Job. Never discard the only
+            // explanation for a failed zero exit or incomplete output.
+            let header = match terminal {
+                Some(fact)
+                    if fact.stop.is_some()
+                        || fact.occupancy == aw_tools::filesystem::runner::Occupancy::Live
+                        || fact.status().incomplete =>
+                {
+                    format!("outcome={} {}", primary.as_str(), fact.status_detail())
+                }
+                _ => format!(
+                    "exit: {}",
+                    terminal.map_or(ProcessExit::Unknown, |fact| fact.exit)
+                ),
+            };
+            let stdout = page(OutputStream::Stdout)?;
+            let stderr = page(OutputStream::Stderr)?;
+            ToolOutput {
+                content: format!(
+                    "{header}\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&stdout.bytes),
+                    String::from_utf8_lossy(&stderr.bytes),
+                ),
+                is_error: primary != Primary::Ok,
+                truncated: stdout.truncated || stderr.truncated,
+            }
+        };
+        if direct.content.len() > direct_budget {
+            handoff.expose()?;
+            let output = handoff_receipt(&started.host, &started.id, direct_budget)?;
+            output.validate()?;
+            Ok(output)
+        } else {
+            direct.validate()?;
+            handoff.retire_inline()?;
+            Ok(direct)
+        }
     }
 }
 
@@ -523,139 +565,172 @@ impl Tool for Batch {
         runtime.validate_graph(&semantic)
     }
 
+    fn worker_binding(&self) -> Option<aw_agent_core::resident::WorkerBinding> {
+        crate::resident::Job::Graph.binding()
+    }
+
+    fn worker_preflight(&self, arguments: &Value) -> Result<()> {
+        self.validate(arguments)
+    }
+
+    fn worker_effect<'a>(
+        &'a self,
+        ctx: ToolContext,
+        arguments: &'a Value,
+        plan: &'a Value,
+    ) -> aw_agent_core::JournalFuture<'a, Value> {
+        Box::pin(async move {
+            if plan != &semantic_constructor_arguments(arguments)? {
+                return Err(Error::Denied("Job plan differs from admitted call"));
+            }
+            crate::resident::receipt(self.start(ctx, arguments, plan).await?)
+        })
+    }
+
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
-            let runtime = self.runtime()?;
-            crate::job_host::require_graph_constructor(&ctx)?;
-            if self.source_backed()
-                && (ctx.effect != ToolEffect::Control
-                    || ctx.source != aw_agent_core::ToolSource::trusted_host()
-                    || ctx.scope.is_none()
-                    || ctx.execution_owner.is_none()
-                    || ctx.execution_site != "local")
-            {
-                return Err(Error::Denied(
-                    "source Graph requires original direct Agent constructor",
-                ));
-            }
-            self.validate(arguments)?;
-            let run_background = background(arguments)?;
-            let wake = match constructor_wake_rules(arguments, &runtime)? {
-                Some(rules) => runtime.prepare_initial_wake(&ctx, rules)?,
-                None => None,
-            };
-            let semantic = semantic_constructor_arguments(arguments)?;
-            let direct_budget = ctx.result_budget(runtime.result_limit())?;
-            let decision = match wake {
-                Some(wake) => {
-                    runtime
-                        .start_replay_presealed_with_initial_wake(
-                            &ctx,
-                            &semantic,
-                            run_background,
-                            Some(wake),
-                        )
-                        .await?
-                }
-                None => {
-                    runtime
-                        .start_replay_presealed(&ctx, &semantic, run_background)
-                        .await?
-                }
-            };
-            let mut started = match decision {
-                StartDecision::New(started) => started,
-                StartDecision::Existing { id, host } => {
-                    if self.source_backed() {
-                        return Err(Error::Transport(
-                            "original source Graph already admitted; inspect before retry",
-                        ));
-                    }
-                    host.expose(&id)?;
-                    return handoff_receipt(&host, &id, direct_budget);
-                }
-                StartDecision::Unknown => {
-                    if self.source_backed() {
-                        return Err(Error::Transport("source Graph admission uncertain"));
-                    }
-                    return Ok(ToolOutput::error(
-                        "unknown batch Job admission; do not retry automatically",
-                    ));
-                }
-            };
-            let mut handoff = HandoffGuard::new(started.host.clone(), started.id.clone());
-            if run_background {
-                handoff.expose()?;
-                drop(started.task);
-                return handoff_receipt(&started.host, &started.id, direct_budget);
-            }
-            let completed = tokio::select! {
-                result = &mut started.task => result,
-                _ = ctx.cancellation.cancelled() => {
-                    handoff.expose()?;
-                    runtime.cancel_runner(&ctx, &started.id)?;
-                    return Err(Error::Cancelled);
-                },
-            };
-            let snapshot = match completed {
-                Ok(Ok(snapshot)) => snapshot,
-                Ok(Err(error)) => {
-                    handoff.expose()?;
-                    return Err(error);
-                }
-                Err(_) => {
-                    let _ = started.host.settle_runner_abort(&started.id);
-                    handoff.expose()?;
-                    return Err(Error::Protocol(
-                        "batch runner task failed; Job exposed for inspection",
-                    ));
-                }
-            };
-            if self.source_backed()
-                && (snapshot.journal_unknown
-                    || (1..=snapshot.total).any(|coordinate| {
-                        started
-                            .host
-                            .manager()
-                            .node_state(&started.id, coordinate)
-                            .map_or(true, |node| {
-                                node.result()
-                                    .is_none_or(|status| status.primary == Primary::Unknown)
-                            })
-                    }))
-            {
-                handoff.expose()?;
-                return Err(Error::Transport(
-                    "source Graph outcome uncertain; inspect before retry",
-                ));
-            }
-            if snapshot.journal_unknown {
-                handoff.expose()?;
-                return handoff_receipt(&started.host, &started.id, direct_budget);
-            }
-            let rendered = started
-                .host
-                .manager()
-                .render_graph_result(&started.id, direct_budget)
-                .map_err(|_| Error::Protocol("cannot render completed batch Graph"))?;
-            if let Some(content) = rendered {
-                let primary = snapshot
-                    .summary
-                    .map_or(Primary::Unknown, |summary| summary.0);
-                let output = ToolOutput {
-                    content,
-                    is_error: graph_error(primary),
-                    truncated: false,
-                };
-                output.validate()?;
-                handoff.retire_inline()?;
-                return Ok(output);
-            }
-            handoff.expose()?;
-            let output = handoff_receipt(&started.host, &started.id, direct_budget)?;
-            output.validate()?;
-            Ok(output)
+            let plan = semantic_constructor_arguments(arguments)?;
+            self.start(ctx, arguments, &plan).await
         })
+    }
+}
+
+impl Batch {
+    async fn start(
+        &self,
+        ctx: ToolContext,
+        arguments: &Value,
+        semantic: &Value,
+    ) -> Result<ToolOutput> {
+        let runtime = self.runtime()?;
+        crate::job_host::require_graph_constructor(&ctx)?;
+        if self.source_backed()
+            && (ctx.effect != ToolEffect::Control
+                || ctx.source != aw_agent_core::ToolSource::trusted_host()
+                || ctx.scope.is_none()
+                || ctx.execution_owner.is_none()
+                || ctx.execution_site != "local")
+        {
+            return Err(Error::Denied(
+                "source Graph requires original direct Agent constructor",
+            ));
+        }
+        self.validate(arguments)?;
+        let run_background = background(arguments)?;
+        let wake = match constructor_wake_rules(arguments, &runtime)? {
+            Some(rules) => runtime.prepare_initial_wake(&ctx, rules)?,
+            None => None,
+        };
+        let direct_budget = ctx.result_budget(runtime.result_limit())?;
+        let decision = match wake {
+            Some(wake) => {
+                runtime
+                    .start_replay_presealed_with_initial_wake(
+                        &ctx,
+                        semantic,
+                        run_background,
+                        Some(wake),
+                    )
+                    .await?
+            }
+            None => {
+                runtime
+                    .start_replay_presealed(&ctx, semantic, run_background)
+                    .await?
+            }
+        };
+        let mut started = match decision {
+            StartDecision::New(started) => started,
+            StartDecision::Existing { id, host } => {
+                if self.source_backed() {
+                    return Err(Error::Transport(
+                        "original source Graph already admitted; inspect before retry",
+                    ));
+                }
+                host.expose(&id)?;
+                return handoff_receipt(&host, &id, direct_budget);
+            }
+            StartDecision::Unknown => {
+                if self.source_backed() {
+                    return Err(Error::Transport("source Graph admission uncertain"));
+                }
+                return Ok(ToolOutput::error(
+                    "unknown batch Job admission; do not retry automatically",
+                ));
+            }
+        };
+        let mut handoff = HandoffGuard::new(started.host.clone(), started.id.clone());
+        if run_background {
+            handoff.expose()?;
+            drop(started.task);
+            return handoff_receipt(&started.host, &started.id, direct_budget);
+        }
+        let completed = tokio::select! {
+            result = &mut started.task => result,
+            _ = ctx.cancellation.cancelled() => {
+                handoff.expose()?;
+                runtime.cancel_runner(&ctx, &started.id)?;
+                return Err(Error::Cancelled);
+            },
+        };
+        let snapshot = match completed {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(error)) => {
+                handoff.expose()?;
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = started.host.settle_runner_abort(&started.id);
+                handoff.expose()?;
+                return Err(Error::Protocol(
+                    "batch runner task failed; Job exposed for inspection",
+                ));
+            }
+        };
+        if self.source_backed()
+            && (snapshot.journal_unknown
+                || (1..=snapshot.total).any(|coordinate| {
+                    started
+                        .host
+                        .manager()
+                        .node_state(&started.id, coordinate)
+                        .map_or(true, |node| {
+                            node.result()
+                                .is_none_or(|status| status.primary == Primary::Unknown)
+                        })
+                }))
+        {
+            handoff.expose()?;
+            return Err(Error::Transport(
+                "source Graph outcome uncertain; inspect before retry",
+            ));
+        }
+        if snapshot.journal_unknown {
+            handoff.expose()?;
+            return handoff_receipt(&started.host, &started.id, direct_budget);
+        }
+        let rendered = started
+            .host
+            .manager()
+            .render_graph_result(&started.id, direct_budget)
+            .map_err(|_| Error::Protocol("cannot render completed batch Graph"))?;
+        if let Some(content) = rendered {
+            let primary = snapshot
+                .summary
+                .map_or(Primary::Unknown, |summary| summary.0);
+            let output = ToolOutput {
+                content,
+                is_error: graph_error(primary),
+                truncated: false,
+            };
+            output.validate()?;
+            handoff.retire_inline()?;
+            return Ok(output);
+        }
+        handoff.expose()?;
+        let output = handoff_receipt(&started.host, &started.id, direct_budget)?;
+        output.validate()?;
+        Ok(output)
     }
 }
 

@@ -2,8 +2,8 @@
 //! No provider continuation, live grant, journal handle or credential crosses it.
 use crate::tool::{CapturedToolGrant, ToolBindingAuthority};
 use crate::{
-    Agent, CancellationToken, CompletionMeta, Error, HistoryState, JournalFuture, Outcome, Result,
-    Tool, ToolCall, ToolContext, ToolOutput, ToolRecord, ToolSpec, ToolStatus, Turn,
+    Agent, CancellationToken, Error, HistoryState, JournalFuture, Result, Tool, ToolCall,
+    ToolContext, ToolOutput, ToolSpec, Turn,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +29,8 @@ pub trait SessionWorker: Send + Sync {
     fn send<'a>(&'a mut self, frame: &'a [u8]) -> JournalFuture<'a, ()>;
     fn recv(&mut self) -> JournalFuture<'_, Vec<u8>>;
     fn stopped(&self) -> CancellationToken;
+    /// Stop the generation and wait for confirmed retirement.
+    fn retire(&mut self) -> JournalFuture<'_, ()>;
 }
 
 pub trait Channel: Send + Sync {
@@ -36,12 +38,58 @@ pub trait Channel: Send + Sync {
     fn write(&self, frame: &[u8]) -> Result<()>;
 }
 
+/// An independently placed Read retains one prepared instance across both
+/// argument checks, approval and effect. No invocation port during validation.
+pub trait ReadComponent: Send + Sync {
+    fn prepare(&self, check: Disclosure) -> JournalFuture<'_, Arc<dyn PreparedRead>>;
+}
+
+pub trait PreparedRead: Send + Sync {
+    fn validate<'a>(&'a self, arguments: &'a Value) -> JournalFuture<'a, bool>;
+    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> crate::ToolFuture<'a>;
+}
+
+/// Issuer-only liveness check, including after waiting for a component lane.
+#[derive(Clone)]
+pub struct Disclosure {
+    grant: CapturedToolGrant,
+    authority: ToolBindingAuthority,
+    gate: Option<Arc<dyn crate::control::AgentStepGate>>,
+}
+
+impl Disclosure {
+    pub fn revalidate(&self) -> Result<()> {
+        let binding = self.grant.binding();
+        if let Some(gate) = &self.gate {
+            gate.allow_tool(&binding.name, &binding.source, &binding.effect)?;
+        }
+        self.grant
+            .with_revalidated_binding(&self.authority, self.grant.actor(), || Ok(()))
+    }
+}
+
 pub trait WorkerImage: Send + Sync {
     fn tool(&self, definition: &WorkerTool, port: Arc<dyn EffectPort>) -> Result<Arc<dyn Tool>>;
 }
 
 pub trait EffectPort: Send + Sync {
+    /// An enrolled authored parent can request only selected, bounded Reads.
+    /// The original child journal ACK precedes entry into the installed Tool.
+    fn read<'a>(
+        &'a self,
+        _call_id: &'a str,
+        _name: &'a str,
+        _arguments: Value,
+    ) -> JournalFuture<'a, ToolOutput> {
+        Box::pin(async { Err(Error::Denied("no authored Read port")) })
+    }
+
     fn call(&self, call_id: &str, arguments: &Value) -> Result<Value>;
+
+    /// Yield the worker lane while the owner services this one operation.
+    fn request<'a>(&'a self, call_id: &'a str, arguments: &'a Value) -> JournalFuture<'a, Value> {
+        Box::pin(async move { self.call(call_id, arguments) })
+    }
 }
 
 pub struct WorkerBinding {
@@ -52,6 +100,8 @@ pub struct WorkerBinding {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerTool {
+    /// Exact third-party source, never a grant.
+    pub mcp_source: Option<(String, u64)>,
     pub spec: ToolSpec,
     pub ceiling: usize,
     pub implementation: String,
@@ -70,33 +120,71 @@ struct Start {
     max_calls: u32,
     request_timeout: Duration,
     tool_timeout: Duration,
-    max_parallel_reads: usize,
+    execution_site: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum Command {
+    Model { id: u64, round: u32 },
+    Admit { invalid: Vec<usize> },
+    Tool { cursor: usize },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum Step {
+    Proposal { validate: Vec<Option<ToolCall>> },
+    Denied,
+    Granted { count: usize },
+    Receipted { width: usize },
+    Superseded,
+    Terminal { turn: Option<Box<Turn>> },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Request {
     Ready,
-    Model,
-    Started(ToolRecord),
-    Finished(ToolRecord),
-    Effect { call_id: String, arguments: Value },
-    Done { outcome: Outcome, answer: String },
+    Service(Command),
+    Valid(bool),
+    Read {
+        parent: String,
+        name: String,
+        arguments: Value,
+    },
+    Effect {
+        call_id: String,
+        arguments: Value,
+    },
+    Result(Option<ToolOutput>),
+    Done,
+    Exhausted,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Response {
     Continue,
-    Model {
-        text: String,
-        meta: CompletionMeta,
-        calls: Vec<ToolCall>,
+    Step(Step),
+    Check(ToolCall),
+    Resume {
+        id: String,
+        result: Value,
+    },
+    Enter {
+        parallel: bool,
+        call: ToolCall,
+        identity: Box<crate::InvocationIdentity>,
+        budget: usize,
     },
     Effect(Value),
+    Read(ToolOutput),
 }
 
-const UNEXPECTED: Error = Error::Protocol("unexpected Session worker operation");
+pub(crate) const EXHAUSTED: Error =
+    Error::Limit("model/tool loop limit reached; no automatic continuation");
+pub(crate) const UNEXPECTED: Error = Error::Protocol("unexpected Session worker operation");
 
 /// The worker is checked out only while generating. Direct Agents never
 /// carry a frame buffer or a grant vector inline.
@@ -125,6 +213,17 @@ impl Slot {
         } else {
             Self::Idle
         };
+    }
+
+    pub async fn shutdown(&mut self) -> Result<()> {
+        let lost = self.lost();
+        if let Self::Ready(mut worker) = std::mem::replace(self, Self::Fenced) {
+            worker.lease.retire().await?;
+        }
+        if !lost {
+            *self = Self::Idle;
+        }
+        Ok(())
     }
 
     pub fn check(&self) -> Result<()> {
@@ -159,17 +258,48 @@ impl Slot {
 /// settled Turn returns its stream for reuse.
 pub(crate) struct Residence {
     lease: Box<dyn SessionWorker>,
-    pending: Option<Request>,
     grants: Vec<CapturedToolGrant>,
+}
+
+/// These borrows are constructed after intent ACK and never leave the owner.
+pub(crate) enum Dispatch<'call, 'turn> {
+    Ordinary,
+    Write(Box<crate::NativeToolCall<'call>>),
+    Authored(&'call mut crate::NativeReadPort<'turn>),
 }
 
 impl Residence {
     pub fn new(executor: &dyn SessionExecutor, grants: Vec<CapturedToolGrant>) -> Box<Self> {
         Box::new(Self {
             lease: executor.open(),
-            pending: None,
             grants,
         })
+    }
+
+    pub(crate) async fn prepare_read(
+        &self,
+        component: &dyn ReadComponent,
+        authority: &ToolBindingAuthority,
+        actor: &crate::PrincipalId,
+        call: &ToolCall,
+        gate: Option<&dyn crate::control::AgentStepGate>,
+    ) -> Result<Option<Arc<dyn PreparedRead>>> {
+        let grant = self
+            .grants
+            .iter()
+            .find(|g| g.actor() == actor && g.binding().name == call.name)
+            .ok_or(Error::Denied("unbound Read component"))?;
+        let check = Disclosure {
+            grant: grant.clone(),
+            authority: authority.clone(),
+            gate: gate.map(|g| g.shared_gate()).transpose()?,
+        };
+        check.revalidate()?;
+        let prepared = component.prepare(check).await?;
+        Ok(prepared
+            .validate(&call.arguments)
+            .await?
+            .then_some(prepared))
     }
 
     pub fn grants(&self) -> &[CapturedToolGrant] {
@@ -186,9 +316,6 @@ impl Residence {
     }
 
     async fn next(&mut self) -> Result<Request> {
-        if let Some(request) = self.pending.take() {
-            return Ok(request);
-        }
         serde_json::from_slice(&self.lease.recv().await?).map_err(|_| UNEXPECTED)
     }
 
@@ -204,10 +331,13 @@ impl Residence {
         // Warm Turns already revalidated the pinned authority generation.
         // The guest retains its registry: never resend schemas or history.
         let tools = if fresh {
-            specs
-                .iter()
-                .map(|spec| agent.worker_tool(spec))
-                .collect::<Result<Vec<_>>>()?
+            let mut tools = Vec::with_capacity(specs.len());
+            for spec in specs {
+                if let Some(tool) = agent.worker_tool(spec)? {
+                    tools.push(tool);
+                }
+            }
+            tools
         } else {
             Vec::new()
         };
@@ -221,8 +351,7 @@ impl Residence {
             max_calls: policy.max_tool_calls,
             request_timeout: options.request_timeout,
             tool_timeout: policy.timeout,
-            // This transport owns exactly one live capability slot.
-            max_parallel_reads: 1,
+            execution_site: policy.execution_site.clone(),
         };
         self.lease.start().await?;
         self.send(&start).await?;
@@ -232,54 +361,37 @@ impl Residence {
         }
     }
 
-    pub async fn model(&mut self) -> Result<()> {
+    pub async fn command(&mut self, reply: Option<Step>) -> Result<Option<Command>> {
+        let terminal = matches!(reply, Some(Step::Terminal { .. }));
+        if let Some(step) = reply {
+            self.send(&Response::Step(step)).await?;
+        }
         match self.next().await? {
-            Request::Model => Ok(()),
+            Request::Service(command) if !terminal => Ok(Some(command)),
+            Request::Done if terminal => Ok(None),
+            Request::Exhausted if !terminal => Err(EXHAUSTED),
             _ => Err(UNEXPECTED),
         }
     }
 
-    pub async fn reply(&mut self, assistant: &crate::Message, meta: CompletionMeta) -> Result<()> {
-        self.send(&Response::Model {
-            text: assistant.content.clone(),
-            meta,
-            calls: assistant.tool_calls.clone(),
-        })
-        .await
-    }
-
-    /// A guest cannot enter even the first Tool until the entire batch passed
-    /// its semantic validation AND the owner has durably acknowledged intent.
-    pub async fn preflight(&mut self, first: &ToolCall) -> Result<bool> {
-        let request = self.next().await?;
-        let accepted = match &request {
-            Request::Started(record)
-                if record.call == *first && record.status == ToolStatus::Running =>
-            {
-                true
-            }
-            Request::Finished(record)
-                if record.call == *first && record.status == ToolStatus::Denied =>
-            {
-                false
-            }
-            _ => return Err(UNEXPECTED),
-        };
-        self.pending = Some(request);
-        Ok(accepted)
-    }
-
-    pub async fn denial(&mut self, call: &ToolCall) -> Result<ToolOutput> {
+    pub async fn validate(&mut self, call: &ToolCall) -> Result<bool> {
+        self.send(&Response::Check(call.clone())).await?;
         match self.next().await? {
-            Request::Finished(record)
-                if record.call == *call
-                    && record.status == ToolStatus::Denied
-                    && record.authored.is_none() =>
-            {
-                record.output.ok_or(UNEXPECTED)
-            }
+            Request::Valid(valid) => Ok(valid),
             _ => Err(UNEXPECTED),
         }
+    }
+
+    fn grant(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+    ) -> Result<crate::tool::ToolBindingSnapshot> {
+        self.grants
+            .iter()
+            .find(|g| g.binding().name == call.name && g.actor() == &ctx.actor)
+            .map(|grant| grant.binding().clone())
+            .ok_or(Error::Denied("resident Tool has no captured grant"))
     }
 
     pub async fn execute(
@@ -288,78 +400,117 @@ impl Residence {
         tool: &dyn Tool,
         ctx: ToolContext,
         call: &ToolCall,
+        mut port: Dispatch<'_, '_>,
     ) -> Result<ToolOutput> {
-        let effect = ctx.effect.clone();
-        let matches = |record: &ToolRecord| {
-            record.call == *call && record.effect == effect && record.authored.is_none()
-        };
-        match self.next().await? {
-            Request::Started(record)
-                if matches(&record)
-                    && record.status == ToolStatus::Running
-                    && record.output.is_none() => {}
-            _ => return Err(UNEXPECTED),
-        }
-        let grant = self
-            .grants
-            .iter()
-            .find(|g| g.binding().name == call.name && g.actor() == &ctx.actor)
-            .ok_or(Error::Denied("resident Tool has no captured grant"))?
-            .binding()
-            .clone();
-        let recheck = |ctx: &ToolContext| {
-            ctx.authorize_peer_tool(&grant)?;
-            authority.revalidate(&ctx.actor, &grant)
-        };
+        let grant = self.grant(call, &ctx)?;
+        let recheck = |ctx: &ToolContext| recheck(authority, ctx, &grant);
         recheck(&ctx)?;
-        self.send(&Response::Continue).await?;
+        self.send(&Response::Enter {
+            parallel: false,
+            call: call.clone(),
+            identity: Box::new(ctx.identity.clone()),
+            budget: ctx.result_budget_bytes,
+        })
+        .await?;
         let mut request = self.next().await?;
-        if effect == crate::ToolEffect::Control && !matches!(request, Request::Effect { .. }) {
-            return Err(Error::Denied("missing owner operation for Control Tool"));
+        while let Request::Read {
+            parent,
+            name,
+            arguments,
+        } = request
+        {
+            let Dispatch::Authored(read) = &mut port else {
+                return Err(UNEXPECTED);
+            };
+            if parent != call.id || self.stopped().is_cancelled() {
+                return Err(UNEXPECTED);
+            }
+            recheck(&ctx)?;
+            let output = read.call_worker(self, &name, arguments).await?;
+            self.send(&Response::Read(output)).await?;
+            request = self.next().await?;
         }
         if let Request::Effect { call_id, arguments } = request {
             if call_id != call.id || ctx.call_id != call_id || self.stopped().is_cancelled() {
                 return Err(UNEXPECTED);
             }
             recheck(&ctx)?;
-            let value = tool.worker_effect(ctx, &call.arguments, &arguments).await?;
+            let value = match port {
+                Dispatch::Write(write) => {
+                    tool.worker_write(*write, &call.arguments, &arguments)
+                        .await?
+                }
+                Dispatch::Ordinary => tool.worker_effect(ctx, &call.arguments, &arguments).await?,
+                Dispatch::Authored(_) => return Err(UNEXPECTED),
+            };
             self.send(&Response::Effect(value)).await?;
             request = self.next().await?;
+        } else if ctx.effect != crate::ToolEffect::Read {
+            return Err(Error::Denied("missing owner operation for effectful Tool"));
         }
-        let Request::Finished(record) = request else {
-            return Err(UNEXPECTED);
-        };
-        if !matches(&record) {
-            return Err(UNEXPECTED);
-        }
-        if record.status == ToolStatus::Interrupted && record.output.is_none() {
-            return Err(Error::Unavailable("resident Tool interrupted"));
-        }
-        let output = record.output.ok_or(UNEXPECTED)?;
-        if record.status
-            != (if output.is_error {
-                ToolStatus::Failed
-            } else {
-                ToolStatus::Succeeded
-            })
-        {
-            return Err(UNEXPECTED);
-        }
-        Ok(output)
-    }
-
-    pub async fn receipted(&mut self) -> Result<()> {
-        self.send(&Response::Continue).await
-    }
-
-    pub async fn finish(&mut self, turn: &Turn) -> Result<()> {
-        match self.next().await? {
-            Request::Done { outcome, answer }
-                if outcome == turn.outcome && answer == turn.answer =>
-            {
-                Ok(())
-            }
+        match request {
+            Request::Result(Some(output)) => Ok(output),
+            Request::Result(None) => Err(Error::Unavailable("resident Tool interrupted")),
             _ => Err(UNEXPECTED),
         }
     }
+}
+
+/// One ordered exchange at a time, never a lock across an owner operation.
+/// The caller has already committed every intent in the original wave.
+pub(crate) struct Wave<'a>(tokio::sync::Mutex<&'a mut Residence>);
+impl<'a> Wave<'a> {
+    pub fn new(worker: &'a mut Residence) -> Self {
+        Self(tokio::sync::Mutex::new(worker))
+    }
+
+    pub async fn execute(
+        &self,
+        authority: &ToolBindingAuthority,
+        tool: &dyn Tool,
+        context: ToolContext,
+        call: &ToolCall,
+    ) -> Result<ToolOutput> {
+        let mut lane = self.0.lock().await;
+        let grant = lane.grant(call, &context)?;
+        recheck(authority, &context, &grant)?;
+        lane.send(&Response::Enter {
+            parallel: true,
+            call: call.clone(),
+            identity: Box::new(context.identity.clone()),
+            budget: context.result_budget_bytes,
+        })
+        .await?;
+        let Request::Effect { call_id, arguments } = lane.next().await? else {
+            return Err(UNEXPECTED);
+        };
+        if call_id != call.id || lane.stopped().is_cancelled() {
+            return Err(UNEXPECTED);
+        }
+        drop(lane);
+        recheck(authority, &context, &grant)?;
+        let result = tool
+            .worker_effect(context, &call.arguments, &arguments)
+            .await?;
+        let mut lane = self.0.lock().await;
+        lane.send(&Response::Resume {
+            id: call_id,
+            result,
+        })
+        .await?;
+        match lane.next().await? {
+            Request::Result(Some(output)) => Ok(output),
+            _ => Err(UNEXPECTED),
+        }
+    }
+}
+
+fn recheck(
+    authority: &ToolBindingAuthority,
+    ctx: &ToolContext,
+    grant: &crate::tool::ToolBindingSnapshot,
+) -> Result<()> {
+    ctx.check_cancellation()?;
+    ctx.authorize_peer_tool(grant)?;
+    authority.revalidate(&ctx.actor, grant)
 }

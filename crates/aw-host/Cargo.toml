@@ -9,7 +9,7 @@ description = "Thin reusable host composition: policy, Agent and original tool e
 
 [features]
 default = []
-worker = ["dep:aw-process", "dep:aw-platform", "dep:serde", "dep:serde_json", "dep:tokio", "tokio/process", "tokio/sync"]
+worker = ["dep:aw-process", "dep:aw-platform", "dep:serde", "dep:serde_json", "dep:tokio", "tokio/process", "tokio/sync", "tokio/rt-multi-thread"]
 native-ui = ["harness", "aw-agent-core/native-ui"]
 pipeline-strategy = ["harness", "dep:aw-store", "aw-store/pipelines"]
 harness = ["dep:aw-control"]

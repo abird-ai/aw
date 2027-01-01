@@ -1,6 +1,6 @@
 //! Private process transport for one resident Agent. The owner retains the
 //! lease across Turns; a failed lease never creates a replacement process.
-use super::{Child, Prepared, SandboxProfile, Scope, WorkerKind};
+use super::{Child, Prepared, SandboxProfile, WorkerKind};
 use aw_agent_core::{
     resident::{self, Channel, SessionExecutor, SessionWorker, WorkerImage},
     CancellationToken, Error, JournalFuture, Result,
@@ -9,12 +9,11 @@ use aw_process::worker::{read_frame, write_frame, Worker, MAX_FRAME_BYTES};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     process::Command,
-    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, Semaphore},
     task::JoinHandle,
     time::timeout,
 };
 
-const START_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 const LOST: Error = Error::Unavailable("Session worker unavailable");
@@ -22,7 +21,7 @@ const LOST: Error = Error::Unavailable("Session worker unavailable");
 // A plain worker must not satisfy a sandboxed launch, even with a miswired entry.
 fn protocol(sandboxed: bool) -> Result<(&'static str, &'static [u8])> {
     if !sandboxed {
-        return Ok(("__aw-session-worker-v1", b"aw-session-ready-v1"));
+        return Ok(("__aw-session-worker-v1", b"aw-session-ready-v2"));
     }
     if !cfg!(target_os = "linux") {
         return Err(Error::Unavailable(
@@ -31,7 +30,7 @@ fn protocol(sandboxed: bool) -> Result<(&'static str, &'static [u8])> {
     }
     Ok((
         "__aw-session-worker-v1-sandboxed",
-        b"aw-session-ready-v1-sandboxed",
+        b"aw-session-ready-v2-sandboxed",
     ))
 }
 
@@ -62,15 +61,7 @@ impl Prepared<'_> {
             }) {
                 return Err(Error::Denied("an existing Agent group is required"));
             }
-            if self
-                .routes()
-                .iter()
-                .any(|route| route.placement().scope() != Scope::WithAgent)
-            {
-                return Err(Error::Unavailable(
-                    "private Session image requires co-located components",
-                ));
-            }
+            self.require_components(&agent)?;
             Some(
                 Arc::new(SessionProcess::for_worker(executable.into(), worker)?)
                     as Arc<dyn SessionExecutor>,
@@ -117,16 +108,12 @@ impl SessionProcess {
         self
     }
 
-    async fn launch(&self) -> Result<Worker> {
+    fn command(&self) -> Command {
         let mut command = Command::new(&self.executable);
         command.arg(self.argument).env_clear().current_dir("/");
         #[cfg(target_os = "linux")]
         aw_platform::prepare_session_worker(command.as_std_mut());
-        let mut worker = Worker::spawn(command).await?;
-        if worker.recv().await? != self.ready {
-            return Err(Error::Protocol("invalid Session worker handshake"));
-        }
-        Ok(worker)
+        command
     }
 }
 
@@ -156,7 +143,7 @@ struct Broker {
     writes: mpsc::Sender<Write>,
     responses: mpsc::Receiver<Vec<u8>>,
     // Signal shutdown rather than aborting the task during reap.
-    _task: JoinHandle<io::Result<()>>,
+    task: JoinHandle<Result<()>>,
 }
 
 struct Write {
@@ -203,15 +190,17 @@ impl SessionWorker for Lease {
                 .try_acquire_owned()
                 .map_err(|_| Error::Unavailable("Session worker capacity exhausted"))?;
             let exit = StopOnDrop::new(&self.stopped);
-            let worker = timeout(START_TIMEOUT, self.process.launch())
-                .await
-                .map_err(|_| Error::Timeout)??;
             let (writes, requests) = mpsc::channel(1);
             let (frames, responses) = mpsc::channel(1);
+            let bootstrap = super::broker::Bootstrap::Session(permit, self.process.ready);
+            let task = super::broker::start(self.process.command(), bootstrap, move |worker| {
+                Box::pin(supervise(worker, requests, frames, exit))
+            })
+            .await?;
             self.broker = Some(Broker {
                 writes,
                 responses,
-                _task: tokio::spawn(supervise(worker, requests, frames, exit, permit)),
+                task,
             });
             Ok(())
         })
@@ -263,18 +252,30 @@ impl SessionWorker for Lease {
         })
     }
 
+    fn retire(&mut self) -> JournalFuture<'_, ()> {
+        Box::pin(async move {
+            self.stopped.cancel();
+            if let Some(broker) = self.broker.take() {
+                broker
+                    .task
+                    .await
+                    .map_err(|_| Error::Unavailable("Session worker reaper lost"))??;
+            }
+            Ok(())
+        })
+    }
+
     fn stopped(&self) -> CancellationToken {
         self.stopped.clone()
     }
 }
 
 async fn supervise(
-    mut worker: Worker,
+    worker: &mut Worker,
     mut requests: mpsc::Receiver<Write>,
     frames: mpsc::Sender<Vec<u8>>,
     exit: StopOnDrop,
-    permit: OwnedSemaphorePermit,
-) -> io::Result<()> {
+) {
     loop {
         // Worker::recv retains partial framing across a competing write. Never
         // wait for response capacity: keep watching EOF while the owner is busy.
@@ -300,13 +301,6 @@ async fn supervise(
             }
         }
     }
-    drop(exit);
-    let reaped = worker.stop().await;
-    if reaped.is_err() {
-        // A failed reap is not free capacity for another generation.
-        permit.forget();
-    }
-    reaped
 }
 
 struct Stdio;

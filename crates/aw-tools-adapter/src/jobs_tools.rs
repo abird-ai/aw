@@ -87,7 +87,10 @@ impl JobsTool {
         }
     }
 
-    fn anchor(reference: Option<&str>, scope: Option<ListScope>) -> Result<Option<ListAnchor<'_>>> {
+    pub(super) fn anchor(
+        reference: Option<&str>,
+        scope: Option<ListScope>,
+    ) -> Result<Option<ListAnchor<'_>>> {
         Ok(match scope {
             None if reference.is_none() => None,
             None | Some(ListScope::Children) => Some(ListAnchor::parse(reference.unwrap_or("."))?),
@@ -109,7 +112,7 @@ impl JobsTool {
         job_control::fingerprint(operation, &semantic)
     }
 
-    fn limits(profile: JobProfile) -> JobLimits {
+    pub(super) fn limits(profile: JobProfile) -> JobLimits {
         JobLimits {
             list_items: profile.list_page_max,
             tail_bytes: profile.get_tail_max,
@@ -215,7 +218,31 @@ impl Tool for JobsTool {
         Ok(())
     }
 
-    fn execute<'a>(&'a self, mut ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+    fn worker_binding(&self) -> Option<aw_agent_core::resident::WorkerBinding> {
+        crate::resident::Job::Control(self.kind, self.runtime.job_profile()).binding()
+    }
+
+    fn worker_effect<'a>(
+        &'a self,
+        ctx: ToolContext,
+        arguments: &'a Value,
+        request: &'a Value,
+    ) -> aw_agent_core::JournalFuture<'a, Value> {
+        Box::pin(async move {
+            if request != arguments {
+                return Err(Error::Denied("Jobs request differs from admitted call"));
+            }
+            crate::resident::receipt(self.apply(ctx, arguments).await?)
+        })
+    }
+
+    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        self.apply(ctx, arguments)
+    }
+}
+
+impl JobsTool {
+    fn apply<'a>(&'a self, mut ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
             let request = self.parse(arguments)?;
             if self.kind == JobsKind::Read {

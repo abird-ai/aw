@@ -79,6 +79,21 @@ impl RoundTools {
         })
     }
 
+    /// Installation is scoped to the original Prompt, not the subset visible
+    /// in its first round. A later round may expose an initially hidden Tool.
+    pub(super) fn installation<'a>(
+        &self,
+        specs: &'a [ToolSpec],
+    ) -> std::borrow::Cow<'a, [ToolSpec]> {
+        if self.hidden.is_empty() {
+            return std::borrow::Cow::Borrowed(specs);
+        }
+        let mut tools = specs.to_vec();
+        tools.extend_from_slice(&self.hidden);
+        tools.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        std::borrow::Cow::Owned(tools)
+    }
+
     pub(super) fn revalidate(&self, agent: &Agent, actor: &PrincipalId, name: &str) -> Result<()> {
         let grant = self
             .grants

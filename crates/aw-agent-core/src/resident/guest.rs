@@ -1,9 +1,8 @@
 //! Blocking, single-flight owner ports for the isolated worker's Agent.
-use super::{Channel, EffectPort, Request, Response, Start, WorkerImage};
+use super::{Channel, Command, EffectPort, Request, Response, Start, Step, WorkerImage};
 use crate::{
-    Agent, AgentEvent, AgentOptions, CancellationToken, Error, Generate, ModelCall, ModelFuture,
-    ModelIntent, ModelOutput, ModelReply, Provider, RequestSupport, Result, Tool, ToolContext,
-    ToolEffect, ToolFuture, ToolPolicy, ToolSpec, ToolStatus, Turn,
+    Agent, AgentOptions, CancellationToken, Error, ModelCall, ModelFuture, ModelOutput, Provider,
+    Result, Tool, ToolContext, ToolFuture, ToolPolicy, ToolSpec,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex, Weak};
@@ -15,6 +14,7 @@ pub async fn serve(channel: Arc<dyn Channel>, image: &dyn WorkerImage) -> Result
         wire: Mutex::new(Wire {
             channel,
             running: None,
+            agent: Weak::new(),
             fault: None,
         }),
         failed: CancellationToken::new(),
@@ -46,7 +46,7 @@ fn limits(
     u32,
     std::time::Duration,
     std::time::Duration,
-    usize,
+    String,
 ) {
     (
         start.max_output_bytes,
@@ -54,7 +54,7 @@ fn limits(
         start.max_calls,
         start.request_timeout,
         start.tool_timeout,
-        start.max_parallel_reads,
+        start.execution_site.clone(),
     )
 }
 
@@ -62,11 +62,18 @@ struct Intent {
     id: String,
     name: String,
     used: bool,
+    wave: Option<tokio::sync::oneshot::Sender<Operation>>,
+}
+
+struct Operation {
+    arguments: Value,
+    resume: tokio::sync::oneshot::Sender<Value>,
 }
 
 struct Wire {
     channel: Arc<dyn Channel>,
     running: Option<Intent>,
+    agent: Weak<Agent>,
     fault: Option<Error>,
 }
 
@@ -124,21 +131,44 @@ impl Guest {
 
     async fn run(self: &Arc<Self>, image: &dyn WorkerImage) -> Result<()> {
         let mut start = self.exchange(Wire::start)?;
-        let mut agent = self.bind(&mut start, image)?;
+        let mut agent = Arc::new(self.bind(&mut start, image)?);
         let bound = limits(&start);
         start.tools = Vec::new();
         loop {
-            let turn = self.generate(&mut agent, &start).await?;
-            let reusable = turn.can_advance_queue() && !agent.needs_reconciliation();
             self.exchange(|wire| {
-                if wire.running.is_some() || turn.id != start.turn_id {
-                    return Err(CLOSED);
-                }
-                wire.send(Request::Done {
-                    outcome: turn.outcome,
-                    answer: turn.answer,
-                })
+                wire.agent = Arc::downgrade(&agent);
+                wire.acknowledge(Request::Ready)
             })?;
+            let mut driver = crate::agent::Driver::default();
+            let mut step = None;
+            let turn = loop {
+                match driver.advance(&agent, step.take()) {
+                    Ok(Some(command)) => match self.service(&agent, command).await? {
+                        Step::Terminal { turn: Some(turn) }
+                            if turn.id == start.turn_id && turn.prompt == start.prompt =>
+                        {
+                            break *turn
+                        }
+                        reply => step = Some(reply),
+                    },
+                    Ok(None) => return Err(RETARGET),
+                    Err(Error::Limit(_)) => {
+                        self.exchange(|wire| wire.send(Request::Exhausted))?;
+                        self.exchange(Wire::start)?;
+                        return Err(RETARGET);
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let reusable = turn.can_advance_queue();
+            self.exchange(|wire| {
+                wire.agent = Weak::new();
+                Ok(())
+            })?;
+            Arc::get_mut(&mut agent)
+                .ok_or(CLOSED)?
+                .accept_worker_result(turn)?;
+            self.exchange(|wire| wire.send(Request::Done))?;
             // The owner retires a non-reusable stream. Exiting here would
             // race the final Done frame with EOF (or FAILED in a shared group).
             start = self.exchange(Wire::start)?;
@@ -155,7 +185,7 @@ impl Guest {
 
     fn bind(self: &Arc<Self>, start: &mut Start, image: &dyn WorkerImage) -> Result<Agent> {
         let history = start.history.take().ok_or(RETARGET)?;
-        if start.max_parallel_reads != 1 || history.needs_reconciliation {
+        if history.needs_reconciliation {
             return Err(Error::Denied("unsupported resident Session state"));
         }
         let options = AgentOptions {
@@ -166,7 +196,7 @@ impl Guest {
         let policy = ToolPolicy {
             max_model_rounds: start.max_rounds,
             max_tool_calls: start.max_calls,
-            max_parallel_reads: start.max_parallel_reads,
+            execution_site: start.execution_site.clone(),
             allow_parallel_bash: false,
             timeout: start.tool_timeout,
             ..ToolPolicy::default()
@@ -179,12 +209,6 @@ impl Guest {
             return Err(RETARGET);
         }
         for definition in &start.tools {
-            if !matches!(
-                definition.spec.effect,
-                ToolEffect::Read | ToolEffect::Control
-            ) {
-                return Err(Error::Denied("unsupported resident Tool effect"));
-            }
             let port = Arc::new(Port {
                 guest: Arc::downgrade(self),
                 name: definition.spec.name.clone(),
@@ -206,77 +230,116 @@ impl Guest {
             {
                 return Err(Error::Denied("unsupported resident Tool dispatch"));
             }
-            agent.register_host_tool(Arc::new(Installed {
+            let installed = Arc::new(Installed {
                 tool,
                 spec,
                 ceiling: definition.ceiling,
-            }))?;
+            });
+            match &definition.mcp_source {
+                None => agent.register_host_tool(installed)?,
+                Some((id, epoch)) => agent.register_source_tool(
+                    installed,
+                    crate::ToolSource::new(
+                        aw_agent_kernel::capability::SourceKind::Mcp,
+                        id,
+                        *epoch,
+                    )?,
+                )?,
+            }
         }
         Ok(agent)
     }
 
-    async fn generate(&self, agent: &mut Agent, start: &Start) -> Result<Turn> {
-        self.exchange(|wire| wire.acknowledge(Request::Ready))?;
-        let mut callback = |event: &AgentEvent| match event {
-            AgentEvent::ToolStarted { record, .. } => self.exchange(|wire| {
-                if wire.running.is_some() {
-                    return Err(CLOSED);
+    // The driver calls the exact same services as local generation. A Tool
+    // receives no authority until the owner returns Enter for this one call.
+    async fn service(&self, agent: &Agent, command: Command) -> Result<Step> {
+        match self.exchange_call(agent, Request::Service(command)).await? {
+            Response::Step(step) => Ok(step),
+            _ => Err(UNEXPECTED),
+        }
+    }
+
+    // While an authored parent is suspended the same lane can validate
+    // and execute a selected child. No lock, second lane or ambient grant.
+    async fn exchange_call(&self, agent: &Agent, mut request: Request) -> Result<Response> {
+        // Suspended projections own no thread and receive exactly one
+        // correlated result. Abandoning the stream drops them all.
+        let mut suspended = std::collections::BTreeMap::new();
+        loop {
+            request = match self.exchange(|wire| wire.request(request))? {
+                reply @ (Response::Step(_) | Response::Read(_)) if suspended.is_empty() => {
+                    return Ok(reply)
                 }
-                wire.acknowledge(Request::Started(record.clone()))?;
-                wire.running = Some(Intent {
-                    id: record.call.id.clone(),
-                    name: record.call.name.clone(),
-                    used: false,
-                });
-                Ok(())
-            }),
-            AgentEvent::ToolFinished { record, .. } => self.exchange(|wire| {
-                match wire.running.take() {
-                    None if record.status == ToolStatus::Denied => (),
-                    Some(intent)
-                        if intent.id == record.call.id
-                            && intent.name == record.call.name
-                            && matches!(
-                                record.status,
-                                ToolStatus::Succeeded
-                                    | ToolStatus::Failed
-                                    | ToolStatus::Interrupted
-                            ) => {}
-                    _ => return Err(CLOSED),
+                Response::Check(call) => Request::Valid(agent.valid_call(&call)?),
+                Response::Resume { id, result } => {
+                    let (operation, task): (Operation, crate::ToolFuture<'_>) =
+                        suspended.remove(&id).ok_or(UNEXPECTED)?;
+                    operation.resume.send(result).map_err(|_| CLOSED)?;
+                    Request::Result(task.await.ok())
                 }
-                wire.acknowledge(Request::Finished(record.clone()))
-            }),
-            _ => Ok(()),
-        };
-        let request = Generate::text(&start.prompt).deliver(&mut callback);
-        Ok(agent
-            .generate(request, self.failed.cancelled(), |_| {})
-            .await?
-            .into_turn())
+                Response::Enter {
+                    parallel,
+                    call,
+                    identity,
+                    budget,
+                } => {
+                    if !parallel && !suspended.is_empty()
+                        || suspended.len() >= aw_agent_kernel::turn::MAX_READ_WAVE
+                    {
+                        return Err(UNEXPECTED);
+                    }
+                    let mut receiver = None;
+                    self.exchange(|wire| {
+                        if wire.running.is_some() {
+                            return Err(CLOSED);
+                        }
+                        wire.running = Some(Intent {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            used: false,
+                            wave: parallel.then(|| {
+                                let (send, recv) = tokio::sync::oneshot::channel();
+                                receiver = Some(recv);
+                                send
+                            }),
+                        });
+                        Ok(())
+                    })?;
+                    if let Some(receiver) = receiver {
+                        let call_id = call.id.clone();
+                        let mut task: crate::ToolFuture<'_> =
+                            Box::pin(agent.invoke_installed(call, *identity, budget));
+                        let mut operation = tokio::select! {
+                            biased;
+                            _ = &mut task => return Err(UNEXPECTED),
+                            yielded = receiver => yielded.map_err(|_| CLOSED)?,
+                        };
+                        self.exchange(|wire| wire.running.take().ok_or(CLOSED))?;
+                        let arguments = operation.arguments.take();
+                        if suspended
+                            .insert(call_id.clone(), (operation, task))
+                            .is_some()
+                        {
+                            return Err(UNEXPECTED);
+                        }
+                        Request::Effect { call_id, arguments }
+                    } else {
+                        let result = agent.invoke_installed(call, *identity, budget).await;
+                        self.exchange(|wire| wire.running.take().ok_or(CLOSED))?;
+                        Request::Result(result.ok())
+                    }
+                }
+                _ => return Err(UNEXPECTED),
+            }
+        }
     }
 }
 
+// There is no ambient account in a worker. Only the admitted generation
+// driver can request a model round through its private service.
 impl Provider for Guest {
-    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
-        intent.text(true)
-    }
-
-    fn invoke<'a>(
-        &'a self,
-        call: ModelCall<'a>,
-        output: &'a mut ModelOutput<'_>,
-    ) -> ModelFuture<'a> {
-        Box::pin(async move {
-            call.revalidate()?;
-            self.exchange(|wire| {
-                let Response::Model { text, meta, calls } = wire.request(Request::Model)? else {
-                    return Err(UNEXPECTED);
-                };
-                let reply = ModelReply::from_parts(meta, calls, None)?;
-                output.text(&text)?;
-                Ok(reply)
-            })
-        })
+    fn invoke<'a>(&'a self, _: ModelCall<'a>, _: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        Box::pin(async { Err(Error::Denied("no local provider in a Session worker")) })
     }
 }
 
@@ -286,6 +349,70 @@ struct Port {
 }
 
 impl EffectPort for Port {
+    fn read<'a>(
+        &'a self,
+        call_id: &'a str,
+        name: &'a str,
+        arguments: Value,
+    ) -> crate::JournalFuture<'a, crate::ToolOutput> {
+        Box::pin(async move {
+            let guest = self.guest.upgrade().ok_or(CLOSED)?;
+            let (agent, intent) = guest.exchange(|wire| {
+                let intent = wire.running.take().ok_or(CLOSED)?;
+                if intent.used || intent.id != call_id || intent.name != self.name {
+                    return Err(CLOSED);
+                }
+                Ok((wire.agent.upgrade().ok_or(CLOSED)?, intent))
+            })?;
+            let reply = guest
+                .exchange_call(
+                    &agent,
+                    Request::Read {
+                        parent: call_id.to_owned(),
+                        name: name.to_owned(),
+                        arguments,
+                    },
+                )
+                .await?;
+            guest.exchange(|wire| match reply {
+                Response::Read(output) if wire.running.is_none() => {
+                    wire.running = Some(intent);
+                    Ok(output)
+                }
+                _ => Err(UNEXPECTED),
+            })
+        })
+    }
+
+    fn request<'a>(
+        &'a self,
+        call_id: &'a str,
+        arguments: &'a Value,
+    ) -> crate::JournalFuture<'a, Value> {
+        Box::pin(async move {
+            let guest = self.guest.upgrade().ok_or(CLOSED)?;
+            let wave = guest.exchange(|wire| {
+                let intent = wire.running.as_mut().ok_or(CLOSED)?;
+                if intent.used || intent.id != call_id || intent.name != self.name {
+                    return Err(CLOSED);
+                }
+                let wave = intent.wave.take();
+                intent.used = wave.is_some();
+                Ok(wave)
+            })?;
+            let Some(wave) = wave else {
+                return self.call(call_id, arguments);
+            };
+            let (resume, reply) = tokio::sync::oneshot::channel();
+            wave.send(Operation {
+                arguments: arguments.clone(),
+                resume,
+            })
+            .map_err(|_| CLOSED)?;
+            reply.await.map_err(|_| CLOSED)
+        })
+    }
+
     fn call(&self, call_id: &str, arguments: &Value) -> Result<Value> {
         let guest = self.guest.upgrade().ok_or(CLOSED)?;
         guest.exchange(|wire| {

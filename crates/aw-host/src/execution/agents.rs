@@ -1,6 +1,6 @@
 //! One private process generation, one lane per bound Session. Only the broker
 //! sees stream IDs; the resident protocol and its owner ports stay single-flight.
-use super::{AgentKey, Child, GroupKey, Prepared, SandboxProfile, Scope, Worker, WorkerKind};
+use super::{AgentKey, Child, GroupKey, Prepared, SandboxProfile, Worker, WorkerKind};
 use aw_agent_core::{
     resident::{self, Channel, SessionExecutor, SessionWorker, WorkerImage},
     Agent, AgentExecutionBinding, CancellationToken, Error, JournalFuture, Result,
@@ -57,17 +57,10 @@ fn unpack(bytes: &mut Vec<u8>) -> Result<(u8, u64)> {
 }
 
 fn ready(count: u8, sandboxed: bool) -> [u8; 5] {
-    [b'A', b'G', 1, count, sandboxed as u8]
+    [b'A', b'G', 2, count, sandboxed as u8]
 }
 
 fn specification<'a>(prepared: &Prepared<'a>) -> Result<&'a Worker> {
-    if prepared
-        .routes()
-        .iter()
-        .any(|route| route.placement().scope() != Scope::WithAgent)
-    {
-        return Err(Error::Denied("Agent group requires co-located components"));
-    }
     prepared
         .worker()
         .ok_or(Error::Denied("missing Agent group worker"))
@@ -120,23 +113,14 @@ impl Group {
         #[cfg(target_os = "linux")]
         aw_platform::prepare_session_worker(command.as_std_mut());
         let lanes = worker.thread_count();
-        let mut child = timeout(IO_TIMEOUT, async {
-            let mut child = Process::spawn(command).await?;
-            child.send(&[lanes as u8]).await?;
-            if child.recv().await? != ready(lanes as u8, sandboxed) {
-                return Err(INVALID);
-            }
-            Ok(child)
-        })
-        .await
-        .map_err(|_| Error::Timeout)??;
         let (opens, streams) = mpsc::channel(lanes);
-        tokio::spawn(async move {
-            // Losing the broker drops every Stream (including queued opens)
-            // before waiting for process cleanup. No automatic replacement.
-            let _ = drive(&mut child, streams, lanes).await;
-            let _ = child.stop().await;
-        });
+        let bootstrap = super::broker::Bootstrap::Team(lanes, ready(lanes as u8, sandboxed).into());
+        super::broker::start(command, bootstrap, move |child| {
+            Box::pin(async move {
+                let _ = drive(child, streams, lanes).await;
+            })
+        })
+        .await?;
         Ok(Self {
             key: prepared.group().clone(),
             worker: worker.clone(),
@@ -152,6 +136,7 @@ impl Group {
         if agent.session_executor().is_some() {
             return Err(Error::Conflict("Agent already has a Session executor"));
         }
+        prepared.require_components(agent)?;
         let binding = prepared.session().binding();
         let mut members = self.members.lock().map_err(|_| LOST)?;
         if self.opens.is_closed() {
@@ -333,6 +318,22 @@ impl SessionWorker for Lease {
                     }
                 }
             }
+        })
+    }
+
+    fn retire(&mut self) -> JournalFuture<'_, ()> {
+        Box::pin(async move {
+            self.stopped.cancel();
+            if self.pipe.take().is_some() {
+                // The broker retains this slot through the member's CLOSED.
+                let _closed = timeout(IO_TIMEOUT, self.slot.lock())
+                    .await
+                    .map_err(|_| Error::Timeout)?;
+                if self.opens.is_closed() {
+                    return Err(LOST);
+                }
+            }
+            Ok(())
         })
     }
 

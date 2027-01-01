@@ -455,13 +455,17 @@ impl McpToolResult {
     }
 
     fn into_text_output(self, budget: usize) -> Result<ToolOutput> {
-        let blocks = self.content.into_iter().map(|block| match block {
-            ContentBlock::Text(text) => Ok(text.text),
-            _ => Err(Error::Denied(
-                "non-text MCP tool output requires explicit media handler",
-            )),
-        });
+        let blocks = self.content.into_iter().map(text_block);
         text_projection(blocks, self.structured_content, self.is_error, budget)
+    }
+}
+
+fn text_block(block: ContentBlock) -> Result<String> {
+    match block {
+        ContentBlock::Text(text) => Ok(text.text),
+        _ => Err(Error::Denied(
+            "non-text MCP tool output requires explicit media handler",
+        )),
     }
 }
 
@@ -719,57 +723,95 @@ impl ImportedTool for RemoteTool {
         Ok(())
     }
 }
+mod resident;
+pub use resident::WithMcpTools;
+
 impl Tool for RemoteTool {
+    fn worker_binding(&self) -> Option<aw_agent_core::resident::WorkerBinding> {
+        Some(aw_agent_core::resident::WorkerBinding {
+            implementation: resident::MCP.into(),
+            config: Value::Null,
+        })
+    }
+    fn worker_preflight(&self, _: &Value) -> Result<()> {
+        self.check_revision()
+    }
+    fn worker_effect<'a>(
+        &'a self,
+        ctx: ToolContext,
+        arguments: &'a Value,
+        request: &'a Value,
+    ) -> aw_agent_core::JournalFuture<'a, Value> {
+        Box::pin(async move {
+            if arguments != request {
+                return Err(Error::Denied("MCP operation changed"));
+            }
+            resident::reply(McpToolResult::try_from(
+                self.request(&ctx, arguments).await?,
+            )?)
+        })
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
     fn validate(&self, args: &Value) -> Result<()> {
         self.check_revision()?;
-        if !args.is_object()
-            || serde_json::to_vec(args)
-                .map_err(|_| Error::Protocol("invalid MCP arguments"))?
-                .len()
-                > MAX_TOOL_ARGUMENT_BYTES
-        {
-            return Err(Error::Limit("MCP arguments exceed bounded JSON object"));
-        }
-        if !self.validator.is_valid(args) {
-            return Err(Error::Denied(
-                "MCP arguments violate registered JSON Schema",
-            ));
-        }
-        Ok(())
+        validate_tool(&self.validator, args)
     }
     fn execute<'a>(&'a self, ctx: ToolContext, args: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
-            self.validate(args)?;
-            if ctx.cancellation.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let arguments = args
-                .as_object()
-                .cloned()
-                .ok_or(Error::Denied("invalid arguments"))?;
-            let params = CallToolRequestParams::new(self.remote.clone()).with_arguments(arguments);
-            let call = async {
-                self.conn
-                    .peer
-                    .lock()
-                    .await
-                    .call_tool_once(params)
-                    .await
-                    .map_err(|_| Error::Transport("MCP tool response/connection failed"))
-            };
-            let response = tokio::select! {
-                _ = ctx.cancellation.cancelled()=>return Err(Error::Cancelled),
-                outcome=tokio::time::timeout(TOOL_TIMEOUT,call)=>
-                    outcome.map_err(|_|Error::Timeout)??,
-            };
-            // Notifications during a remote call invalidate its cached
-            // descriptor, rather than silently applying it after the fact.
-            self.validate(args)?;
-            tool_output_from_response(response, ctx.result_budget_bytes)
+            tool_output_from_response(self.request(&ctx, args).await?, ctx.result_budget_bytes)
         })
+    }
+}
+
+fn validate_tool(validator: &jsonschema::Validator, args: &Value) -> Result<()> {
+    if !args.is_object()
+        || serde_json::to_vec(args)
+            .map_err(|_| Error::Protocol("invalid MCP arguments"))?
+            .len()
+            > MAX_TOOL_ARGUMENT_BYTES
+    {
+        return Err(Error::Limit("MCP arguments exceed bounded JSON object"));
+    }
+    if !validator.is_valid(args) {
+        return Err(Error::Denied(
+            "MCP arguments violate registered JSON Schema",
+        ));
+    }
+    Ok(())
+}
+
+impl RemoteTool {
+    async fn request(&self, ctx: &ToolContext, args: &Value) -> Result<CallToolResponse> {
+        self.validate(args)?;
+        if ctx.cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let arguments = args
+            .as_object()
+            .cloned()
+            .ok_or(Error::Denied("invalid arguments"))?;
+        let params = CallToolRequestParams::new(self.remote.clone()).with_arguments(arguments);
+        let call = async {
+            self.conn
+                .peer
+                .lock()
+                .await
+                .call_tool_once(params)
+                .await
+                .map_err(|_| Error::Transport("MCP tool response/connection failed"))
+        };
+        let response = tokio::select! {
+            _ = ctx.cancellation.cancelled()=>return Err(Error::Cancelled),
+            outcome=tokio::time::timeout(TOOL_TIMEOUT,call)=>
+                outcome.map_err(|_|Error::Timeout)??,
+        };
+        // Notifications during a remote call invalidate its cached
+        // descriptor, rather than silently applying it after the fact.
+        self.validate(args)?;
+        Ok(response)
     }
 }
 /// A host-selected, exact-URI text reader. Unlike resource advertisements,

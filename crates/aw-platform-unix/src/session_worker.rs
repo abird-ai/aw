@@ -78,7 +78,8 @@ pub fn confine_session_worker() -> io::Result<()> {
     set_flag(libc::PR_SET_DUMPABLE, 0)?;
     set_flag(libc::PR_SET_NO_NEW_PRIVS, 1)?;
     // Eight glibc arenas can reserve ~512 MiB before stacks and the AW image.
-    // CPU deadlines belong to the supervisor, not a warm worker's lifetime.
+    // Backstop for a stuck Compute image, in addition to per-call deadlines.
+    limit(libc::RLIMIT_CPU as _, 3600)?;
     limit(libc::RLIMIT_AS as _, 1024 * 1024 * 1024)?;
     install_filter()
 }

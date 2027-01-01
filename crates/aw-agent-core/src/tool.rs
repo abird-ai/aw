@@ -813,9 +813,27 @@ pub trait Tool: Any + Send + Sync {
         false
     }
 
+    /// Explicitly separate, preflightable Read deployment. Never inferred
+    /// from a missing factory or a failed Session launch.
+    fn read_component(&self) -> Option<&dyn crate::resident::ReadComponent> {
+        None
+    }
+
     /// Exact compiled-in factory, not authority to perform a host operation.
     fn worker_binding(&self) -> Option<crate::resident::WorkerBinding> {
         None
+    }
+
+    /// Installed implementation yields exactly one operation via
+    /// EffectPort::request before projecting its result.
+    fn worker_wave(&self) -> bool {
+        false
+    }
+
+    /// Additional live owner constraints (for example the installed Graph
+    /// catalog). No effects or dispatch during whole-batch validation.
+    fn worker_preflight(&self, _arguments: &Value) -> Result<()> {
+        Ok(())
     }
 
     /// Single-use capability port. Only entered for an acknowledged intent;
@@ -827,6 +845,21 @@ pub trait Tool: Any + Send + Sync {
         _request: &'a Value,
     ) -> crate::JournalFuture<'a, Value> {
         Box::pin(async { Err(Error::Denied("Tool has no worker capability port")) })
+    }
+
+    /// A journaled resident Write borrows the original dispatch. State
+    /// adapters may use its scoped CAS operations. A reviewed adapter must
+    /// consume its own exact approval; it cannot take this default path.
+    fn worker_write<'a>(
+        &'a self,
+        call: crate::NativeToolCall<'a>,
+        arguments: &'a Value,
+        request: &'a Value,
+    ) -> crate::JournalFuture<'a, Value> {
+        match call.into_unreviewed_context() {
+            Ok(ctx) => self.worker_effect(ctx, arguments, request),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
     }
 
     /// Enroll with `Some(self)` and refuse direct execution without the original call.
@@ -1256,6 +1289,7 @@ impl std::ops::Deref for RegisteredTool {
 /// Selected at whole-batch preflight. Only ordinary calls can enter a wave.
 #[derive(Clone)]
 pub(crate) enum NativeDispatch<'a> {
+    Component(Arc<dyn crate::resident::PreparedRead>),
     Ordinary,
     Reviewed(&'a dyn NativeToolApproval),
     Authored(Arc<AuthoredReadScope>),

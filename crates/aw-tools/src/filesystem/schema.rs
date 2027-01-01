@@ -112,7 +112,8 @@ pub const MAX_GREP_CONTEXT: usize = 128;
 
 /// Page policy for a model-facing result list. Reducing the maximum also
 /// narrows the omitted size; an explicit oversized request is never clamped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PageSize {
     pub default: usize,
     pub max: usize,
@@ -136,7 +137,8 @@ impl PageSize {
 
 /// Host-selected page sizes. Traversal, work, and rendered byte budgets
 /// remain independent; a valid page can still require continuation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PageLimits {
     pub ls: PageSize,
     pub find: PageSize,
@@ -187,7 +189,8 @@ impl PageLimits {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchemaCaps {
     pub text_write_bytes: usize,
     pub patch_bytes: usize,

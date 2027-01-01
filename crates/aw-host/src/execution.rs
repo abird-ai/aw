@@ -5,6 +5,8 @@
 #[cfg(feature = "worker")]
 pub mod agents;
 #[cfg(feature = "worker")]
+mod broker;
+#[cfg(feature = "worker")]
 pub mod components;
 #[cfg(feature = "process-handlers")]
 pub mod plugins;
@@ -622,6 +624,8 @@ pub struct AgentKey(Id);
 
 #[derive(Debug)]
 pub struct Resolved<'a> {
+    #[cfg(feature = "worker")]
+    installed: std::sync::OnceLock<aw_agent_core::tool::WeakToolBindingAuthority>,
     binding: &'a Binding,
     placement: &'a Placement,
     worker: Option<&'a Worker>,
@@ -629,6 +633,13 @@ pub struct Resolved<'a> {
 }
 
 impl<'a> Resolved<'a> {
+    #[cfg(feature = "worker")]
+    fn install(&self, owner: aw_agent_core::tool::WeakToolBindingAuthority) -> Result<()> {
+        self.installed
+            .set(owner)
+            .map_err(|_| Error::Conflict("component route already installed"))
+    }
+
     pub fn binding(&self) -> &'a Binding {
         self.binding
     }
@@ -672,6 +683,23 @@ pub struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
+    #[cfg(feature = "worker")]
+    fn require_components(&self, agent: &aw_agent_core::Agent) -> Result<()> {
+        let owner = agent.tool_binding_authority();
+        if self.routes().iter().any(|route| {
+            route.placement().scope() != Scope::WithAgent
+                && !route
+                    .installed
+                    .get()
+                    .is_some_and(|installed| installed.belongs_to(&owner))
+        }) {
+            return Err(Error::Denied(
+                "independent route was not installed on this Agent",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn session(&self) -> &'a Session {
         self.session
     }
@@ -1010,6 +1038,8 @@ impl Supervisor {
                 Route::PerCall(_) => None,
             };
             routes.push(Resolved {
+                #[cfg(feature = "worker")]
+                installed: Default::default(),
                 binding,
                 placement,
                 worker,

@@ -186,7 +186,9 @@ impl AgentTools<'_> {
                 "compute binding does not match the frozen image",
             ));
         }
-        self.bind(name, route.placement()).await
+        let bound = self.bind(name, route.placement()).await?;
+        route.install(bound.builder.tool_binding_authority().downgrade())?;
+        Ok(bound)
     }
 
     /// Host selection from the frozen image, never a model-supplied selector.
@@ -268,6 +270,12 @@ impl Tool for BoundTool {
         matches!(self.remote, Some(Remote::PerAgent(_)))
     }
 
+    fn read_component(&self) -> Option<&dyn resident::ReadComponent> {
+        self.remote
+            .as_ref()
+            .map(|_| self as &dyn resident::ReadComponent)
+    }
+
     fn worker_binding(&self) -> Option<resident::WorkerBinding> {
         if self.remote.is_some() {
             return None;
@@ -289,8 +297,72 @@ impl Tool for BoundTool {
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         match &self.remote {
             None => self.compute.execute(ctx, arguments),
-            Some(remote) => Box::pin(self.handoff(remote, ctx, arguments)),
+            Some(remote) => Box::pin(self.handoff(remote, ctx, arguments, None)),
         }
+    }
+}
+
+// One lease for validation (including revisions) and dispatch. A rejected
+// batch drops even a fresh process without ever invoking its callback.
+struct Prepared {
+    tool: BoundTool,
+    check: resident::Disclosure,
+    team: Team,
+}
+
+impl resident::ReadComponent for BoundTool {
+    fn prepare(
+        &self,
+        check: resident::Disclosure,
+    ) -> aw_agent_core::JournalFuture<'_, Arc<dyn resident::PreparedRead>> {
+        Box::pin(async move {
+            check.revalidate()?;
+            let team = match self.remote.as_ref().ok_or(INVALID)? {
+                Remote::PerAgent(team) | Remote::Shared(team) => team.clone(),
+                Remote::PerCall(deployment, worker) => deployment.launch(worker).await?,
+            };
+            Ok(Arc::new(Prepared {
+                tool: BoundTool {
+                    compute: self.compute.clone(),
+                    authority: self.authority.clone(),
+                    remote: None,
+                },
+                check,
+                team,
+            }) as Arc<dyn resident::PreparedRead>)
+        })
+    }
+}
+
+impl resident::PreparedRead for Prepared {
+    fn validate<'a>(&'a self, arguments: &'a Value) -> aw_agent_core::JournalFuture<'a, bool> {
+        Box::pin(async move {
+            let request = self.tool.compute.request(arguments, None)?;
+            let check = self.check.clone();
+            let reply = self
+                .team
+                .submit(&request, Some(Box::new(move || check.revalidate())))
+                .await?;
+            self.check.revalidate()?;
+            match reply.as_slice() {
+                [0] => Ok(false),
+                [1] => Ok(true),
+                _ => Err(INVALID),
+            }
+        })
+    }
+
+    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            self.tool
+                .handoff(
+                    &Remote::Shared(self.team.clone()),
+                    ctx,
+                    arguments,
+                    Some(&self.check),
+                )
+                .await
+        })
     }
 }
 
@@ -308,18 +380,24 @@ impl BoundTool {
         remote: &Remote,
         ctx: ToolContext,
         arguments: &Value,
+        prepared: Option<&resident::Disclosure>,
     ) -> Result<ToolOutput> {
         let budget = Self::budget(&ctx)?;
         // Keep the issuing Agent's live snapshot on this side of the queue.
         let authority = self.authority.upgrade()?;
         let binding = authority.permitted_binding(&ctx.actor, &self.compute.spec.name)?;
+        // Capture first, then recheck the disclosure: a revoke/regrant
+        // cannot replace the grant pinned during argument validation.
+        if let Some(check) = prepared {
+            check.revalidate()?;
+        }
         if binding.source != ctx.source
             || binding.effect != ctx.effect
             || binding.claim_route.is_some()
         {
             return Err(Error::Denied("compute Tool binding changed"));
         }
-        let request = self.compute.request(arguments, budget)?;
+        let request = self.compute.request(arguments, Some(budget))?;
         let recheck = || {
             ctx.authorize_peer_tool(&binding)?;
             authority.revalidate(&ctx.actor, &binding)
@@ -379,7 +457,7 @@ impl Compute {
         }
     }
 
-    fn request(&self, arguments: &Value, budget: usize) -> Result<Vec<u8>> {
+    fn request(&self, arguments: &Value, budget: Option<usize>) -> Result<Vec<u8>> {
         // Separate compact header so the original bounded, duplicate-safe object
         // reader sees exactly the argument bytes, with no extra nesting level.
         let mut bytes = bounded_json(&(self.target(), budget), MAX_HEADER).map_err(|_| INVALID)?;
@@ -428,20 +506,23 @@ impl Handler for WorkerImage {
             .take(MAX_HEADER + 1)
             .position(|&b| b == b'\n')
             .ok_or(INVALID)?;
-        let (target, budget): (Target<'_>, usize) =
+        let (target, budget): (Target<'_>, Option<usize>) =
             serde_json::from_slice(&request[..split]).map_err(|_| INVALID)?;
         let compute = self.installed(target.name)?;
         if compute.target() != target {
             return Err(Error::Denied("compute Tool pin or declaration changed"));
-        }
-        if !(MIN_TOOL_RESULT_BYTES..=MAX_TOOL_RESULT_BYTES).contains(&budget) {
-            return Err(INVALID);
         }
         let arguments = json::object(
             &request[split + 1..],
             MAX_TOOL_ARGUMENT_BYTES,
             json::MAX_DEPTH,
         )?;
+        let Some(budget) = budget else {
+            return Ok(vec![u8::from((compute.validate)(&arguments).is_ok())]);
+        };
+        if !(MIN_TOOL_RESULT_BYTES..=MAX_TOOL_RESULT_BYTES).contains(&budget) {
+            return Err(INVALID);
+        }
         (compute.validate)(&arguments)?;
         let output = (compute.run)(&arguments, budget)?;
         output.validate()?;

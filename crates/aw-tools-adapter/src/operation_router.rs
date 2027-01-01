@@ -487,6 +487,7 @@ pub(crate) struct RoutedTool {
     operation: OperationId,
     spec: ToolSpec,
     router: Route,
+    worker_route: std::sync::OnceLock<Option<std::sync::Weak<dyn OperationRouter>>>,
 }
 
 enum Route {
@@ -495,6 +496,21 @@ enum Route {
 }
 
 impl RoutedTool {
+    fn worker_router(&self) -> Result<Option<Arc<dyn OperationRouter>>> {
+        let route = match &self.router {
+            Route::Slot(slot) => slot.current()?,
+            Route::Fixed(router) => Some(router.clone()),
+        };
+        let pin = self
+            .worker_route
+            .get_or_init(|| route.as_ref().map(Arc::downgrade));
+        match (pin, &route) {
+            (Some(bound), Some(current)) if bound.ptr_eq(&Arc::downgrade(current)) => Ok(route),
+            (None, None) => Ok(route),
+            _ => Err(Error::Denied("Session worker operation route changed")),
+        }
+    }
+
     pub(super) fn declaration(&self) -> &ToolSpec {
         &self.spec
     }
@@ -521,6 +537,7 @@ impl RoutedTool {
             operation,
             spec,
             router,
+            worker_route: Default::default(),
         })
     }
 }
@@ -536,14 +553,18 @@ pub fn routed_host_tool(
 }
 
 impl Tool for RoutedTool {
+    fn worker_wave(&self) -> bool {
+        self.original.worker_wave()
+    }
+
     fn worker_binding(&self) -> Option<aw_agent_core::resident::WorkerBinding> {
-        let Route::Slot(slot) = &self.router else {
-            return None;
-        };
-        if slot.is_installed().ok()? {
-            return None;
-        }
+        self.worker_router().ok()?;
         self.original.worker_binding()
+    }
+
+    fn worker_preflight(&self, arguments: &Value) -> Result<()> {
+        self.worker_router()?;
+        self.original.worker_preflight(arguments)
     }
 
     fn worker_effect<'a>(
@@ -552,15 +573,21 @@ impl Tool for RoutedTool {
         arguments: &'a Value,
         request: &'a Value,
     ) -> aw_agent_core::JournalFuture<'a, Value> {
-        // A configured route owns dispatch. Never bypass it to reach the
-        // original ambient root, including after a live router replacement.
         Box::pin(async move {
-            match &self.router {
-                Route::Slot(slot) if !slot.is_installed()? => {
-                    self.original.worker_effect(ctx, arguments, request).await
-                }
-                _ => Err(Error::Denied("worker requires an unrouted capability")),
+            ctx.check_cancellation()?;
+            let Some(router) = self.worker_router()? else {
+                return self.original.worker_effect(ctx, arguments, request).await;
+            };
+            // Never bypass a configured router, even for a local site. Its
+            // original arguments and approval/effect journal remain canonical.
+            if self.operation == OperationId::Batch {
+                crate::job_host::require_graph_constructor(&ctx)?;
             }
+            self.original.validate(arguments)?;
+            let result = router
+                .execute(self.operation, ctx, arguments, self.original.clone())
+                .await?;
+            crate::resident::receipt(result)
         })
     }
 

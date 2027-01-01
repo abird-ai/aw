@@ -62,7 +62,7 @@ impl<'p> PreparedNativeRead<'p, '_> {
     }
 
     pub async fn invoke(self) -> Result<&'p ToolRecord> {
-        self.port.invoke(self.binding, self.arguments).await
+        self.port.invoke(self.binding, self.arguments, None).await
     }
 }
 
@@ -247,7 +247,23 @@ impl<'a> NativeReadPort<'a> {
         arguments: serde_json::Value,
     ) -> Result<&ToolRecord> {
         let binding = self.selected_binding(name)?;
-        self.invoke(binding, arguments).await
+        self.invoke(binding, arguments, None).await
+    }
+
+    pub(crate) fn call_worker<'p>(
+        &'p mut self,
+        worker: &'p mut resident::Residence,
+        name: &'p str,
+        arguments: serde_json::Value,
+    ) -> JournalFuture<'p, ToolOutput> {
+        Box::pin(async move {
+            let binding = self.selected_binding(name)?;
+            self.invoke(binding, arguments, Some(worker))
+                .await?
+                .output
+                .clone()
+                .ok_or(Error::Protocol("authored Read receipt has no output"))
+        })
     }
 
     /// Encode a typed request only for a live, selected Read binding. The
@@ -295,6 +311,7 @@ impl<'a> NativeReadPort<'a> {
         &mut self,
         binding: ToolBindingSnapshot,
         arguments: serde_json::Value,
+        mut worker: Option<&mut resident::Residence>,
     ) -> Result<&ToolRecord> {
         let name = binding.name.as_str();
         let registered = self
@@ -323,7 +340,29 @@ impl<'a> NativeReadPort<'a> {
         };
         let tool = &registered.tool;
         let argument_bytes = call.validated_argument_bytes()?;
-        tool.validate(&call.arguments)?;
+        let mut component = None;
+        if let Some(worker) = &mut worker {
+            let valid = if let Some(deployment) = tool.read_component() {
+                component = worker
+                    .prepare_read(
+                        deployment,
+                        &self.access.agent.binding_authority,
+                        &self.parent.actor,
+                        &call,
+                        self.access.gate,
+                    )
+                    .await?;
+                component.is_some()
+            } else {
+                worker.validate(&call).await?
+            };
+            if !valid {
+                return Err(Error::Denied("invalid authored Read arguments"));
+            }
+            tool.worker_preflight(&call.arguments)?;
+        } else {
+            tool.validate(&call.arguments)?;
+        }
         let ceiling = self
             .access
             .agent
@@ -392,7 +431,25 @@ impl<'a> NativeReadPort<'a> {
             let parent_cancel = self.parent.cancelled();
             tokio::pin!(parent_cancel);
             controlled(
-                tool.execute(context, &call.arguments),
+                async {
+                    if let Some(component) = component {
+                        return component.execute(context, &call.arguments).await;
+                    }
+                    match worker {
+                        Some(worker) => {
+                            worker
+                                .execute(
+                                    &self.access.agent.binding_authority,
+                                    tool.as_ref(),
+                                    context,
+                                    &call,
+                                    resident::Dispatch::Ordinary,
+                                )
+                                .await
+                        }
+                        None => tool.execute(context, &call.arguments).await,
+                    }
+                },
                 parent_cancel.as_mut(),
                 self.deadline,
             )

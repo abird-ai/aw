@@ -11,6 +11,9 @@ use aw_agent_kernel::{
 use futures_util::{stream::FuturesUnordered, StreamExt};
 
 mod authored_read;
+mod drive;
+mod services;
+pub(crate) use drive::Driver;
 mod native_write;
 mod round;
 mod tool_checkpoint;
@@ -433,7 +436,22 @@ impl ToolDisclosure<'_> {
             access.check_tool(&spec.name, None)?;
         }
         if let Some(grants) = self.grants {
-            agent.check_tool_grants(&access.identity.actor, self.specs, grants)?;
+            if access.round_tools.is_some() {
+                // An ordered subset only. Never recapture a revoked grant.
+                let mut pinned = grants.iter();
+                for spec in self.specs {
+                    let grant = pinned
+                        .find(|grant| grant.binding().name == spec.name)
+                        .ok_or(Error::Denied("outside captured Tool declarations"))?;
+                    agent.check_tool_grants(
+                        &access.identity.actor,
+                        std::slice::from_ref(spec),
+                        std::slice::from_ref(grant),
+                    )?;
+                }
+            } else {
+                agent.check_tool_grants(&access.identity.actor, self.specs, grants)?;
+            }
         }
         Ok(())
     }
@@ -670,32 +688,51 @@ impl Agent {
         self.executor.clone()
     }
 
+    /// Quiesce a retained Session before ending its controller. A lost or
+    /// abandoned generation remains fenced, even across successful cleanup.
+    pub async fn retire_session_worker(&mut self) -> Result<()> {
+        self.residence.shutdown().await
+    }
+
     pub fn residence_lost(&self) -> bool {
         self.residence.lost()
     }
 
-    pub(crate) fn worker_tool(&self, spec: &ToolSpec) -> Result<resident::WorkerTool> {
+    pub(crate) fn worker_tool(&self, spec: &ToolSpec) -> Result<Option<resident::WorkerTool>> {
         let registration = self
             .tools
             .get(&spec.name)
             .ok_or(Error::Denied("unregistered resident Tool"))?;
-        if !matches!(spec.effect, ToolEffect::Read | ToolEffect::Control)
-            || !registration.source.is_trusted_host()
-            || !matches!(
-                registration.native_dispatch()?,
-                tool::NativeDispatch::Ordinary
-            )
-            || self.tools.claim_route_of(&spec.name).is_some()
-        {
-            return Err(Error::Unavailable(
-                "unsupported Session worker Tool dispatch",
-            ));
+        // A factory is required even when a specialized owner port exists.
+        // Never transfer a live approval, authored scope or route to the guest.
+        let dispatch = registration.native_dispatch()?;
+        if registration.tool.read_component().is_some() {
+            if spec.effect != ToolEffect::Read
+                || !matches!(dispatch, tool::NativeDispatch::Ordinary)
+                || !registration.source.is_trusted_host()
+                || self.tools.claim_route_of(&spec.name).is_some()
+            {
+                return Err(Error::Denied("incompatible independent Read contract"));
+            }
+            return Ok(None);
         }
+        let source = &registration.source;
+        let mcp_source = if source.is_trusted_host() {
+            None
+        } else if source.kind == aw_agent_kernel::capability::SourceKind::Mcp
+            && spec.effect == ToolEffect::Unknown
+            && matches!(dispatch, tool::NativeDispatch::Ordinary)
+        {
+            Some((source.id.clone(), source.epoch))
+        } else {
+            return Err(Error::Unavailable("unsupported Session worker Tool source"));
+        };
         let binding = registration
             .tool
             .worker_binding()
             .ok_or_else(|| Error::Config(format!("{} has no Session worker factory", spec.name)))?;
-        Ok(resident::WorkerTool {
+        Ok(Some(resident::WorkerTool {
+            mcp_source,
             spec: spec.clone(),
             ceiling: self
                 .tools
@@ -703,7 +740,7 @@ impl Agent {
                 .ok_or(Error::Denied("missing resident Tool ceiling"))?,
             implementation: binding.implementation,
             config: binding.config,
-        })
+        }))
     }
 
     pub fn builder(provider: Arc<dyn Provider>, options: AgentOptions) -> AgentBuilder {
@@ -2607,7 +2644,7 @@ impl Agent {
         self.validate_frozen_execution(selected, step_gate)?;
         // Frozen execution uses the original registry reader, even if a caller
         // supplies matching metadata from a different ProviderAccounts instance.
-        let mut active_selection = self
+        let active_selection = self
             .frozen_harness
             .as_ref()
             .map_or_else(|| selected.clone(), |harness| harness.selection.clone());
@@ -2666,29 +2703,14 @@ impl Agent {
         };
         #[cfg(feature = "prompt-image")]
         let options = normalized.as_ref();
-        // Reject unsupported contracts before projection can run a host hook.
         if let Some(executor) = &self.executor {
             executor.check_binding(self.execution_binding())?;
             self.residence.check()?;
-            if !options.is_empty()
-                || self.round_policy.is_some()
-                || self.revision_policy.is_some()
-                || !self.turn_hooks().is_empty()
-                || self.turn_context_program().is_some()
-                || self
-                    .journal
-                    .as_ref()
-                    .is_some_and(|j| j.retry_tool_turn().is_some())
-            {
-                return Err(Error::Unavailable(
-                    "Session worker does not support this Turn contract",
-                ));
-            }
         }
-        let mut tool_checks = active_selection.preflight_turn_options(options)?;
-        let mut identity = active_selection.identity().clone();
-        let mut selection_reader = active_selection.reader()?;
-        let mut sink_reader = active_selection.reader()?;
+        let tool_checks = active_selection.preflight_turn_options(options)?;
+        let identity = active_selection.identity().clone();
+        let selection_reader = active_selection.reader()?;
+        let sink_reader = active_selection.reader()?;
         let deadline = Instant::now() + self.options.request_timeout;
         // The original causal owner also controls native/embedded execution.
         // Keep the caller's cancellation and the bound owner independent.
@@ -2705,7 +2727,7 @@ impl Agent {
         tokio::pin!(cancel);
         // The same turn machine is driven by std Agent and no_std+alloc
         // embedding hosts. Native async transport/journals are only host ports.
-        let mut machine = portable_step(TurnMachine::new(
+        let machine = portable_step(TurnMachine::new(
             id,
             portable_step(PortableLimits::new(
                 self.tool_policy.max_model_rounds,
@@ -2723,9 +2745,9 @@ impl Agent {
         );
         let ProviderProjection {
             mut messages,
-            mut specs,
-            mut round_tools,
-            mut tool_declarations,
+            specs,
+            round_tools,
+            tool_declarations,
             initial_context,
             context_capture,
             context_projection,
@@ -2749,18 +2771,20 @@ impl Agent {
         // Bind the exact offer before journal admission or a paid request.
         // Move the lease into this future: dropping an unfinished Turn cannot
         // leave a live capability channel available to a later invocation.
-        let mut residence = if let Some(executor) = &self.executor {
+        let residence = if let Some(executor) = &self.executor {
+            let registration = round_tools.as_ref().map(|round| round.installation(&specs));
+            let installed = registration.as_deref().unwrap_or(&specs);
             let retained = self.residence.take()?;
             let fresh = retained.is_none();
             let mut worker = if let Some(worker) = retained {
-                self.check_tool_grants(&identity.actor, &specs, worker.grants())?;
+                self.check_tool_grants(&identity.actor, installed, worker.grants())?;
                 worker
             } else {
-                let grants = self.capture_tool_grants(&identity.actor, &specs)?;
+                let grants = self.capture_tool_grants(&identity.actor, installed)?;
                 resident::Residence::new(executor.as_ref(), grants)
             };
             let prepared = controlled(
-                worker.prepare(self, &prompt, &specs, fresh, &self.tool_policy),
+                worker.prepare(self, &prompt, installed, fresh, &self.tool_policy),
                 cancel.as_mut(),
                 deadline,
             )
@@ -2813,7 +2837,10 @@ impl Agent {
             .map(|id| self.failed_tool_turn(id))
             .transpose()?;
         if let Some(prior) = prior {
-            if !project_tools || retry_grants.is_none() || prior.prompt != prompt {
+            if !project_tools
+                || (retry_grants.is_none() && residence.is_none())
+                || prior.prompt != prompt
+            {
                 return Err(Error::Denied("Tool retry lacks live disclosure authority"));
             }
             Self::append_tool_results(&mut messages, prior)?;
@@ -2829,7 +2856,7 @@ impl Agent {
         let mut original_callback = on_event;
         let mut held = Vec::<AgentEvent>::new();
         let sender = if guarded { None } else { self.events.clone() };
-        let mut on_event = |event: &AgentEvent| -> Result<()> {
+        let on_event = |event: &AgentEvent| -> Result<()> {
             if !guarded || matches!(event, AgentEvent::Started { .. }) {
                 return original_callback(event);
             }
@@ -2888,7 +2915,7 @@ impl Agent {
         } else {
             (source, false)
         };
-        let mut turn = Turn {
+        let turn = Turn {
             id,
             prompt: prompt.clone(),
             answer: String::new(),
@@ -2903,1662 +2930,60 @@ impl Agent {
             context_messages: vec![Message::text(id * 1024, Role::User, &prompt)],
             needs_reconciliation: false,
         };
-        let mut final_content = generation::Content::default();
-        let mut portable_trace = Vec::<PortableEvent>::new();
-        let mut provider_attempt_ordinal = 0u32;
-        let mut journaled_authority_segment: Option<crate::AuthoritySegment> = None;
-        let mut sources = Vec::new();
-        let mut note_input =
-            |index, gate: &dyn crate::control::AgentStepGate, segment: &crate::AuthoritySegment| {
-                let source = gate.input_source(id, segment).for_update(segment);
-                let actor = segment.evidence.as_ref().map(|e| e.actor.clone());
-                sources.push((index, source, actor));
-            };
-        let execution = async {
-            notify(
-                &self.events,
-                &mut on_event,
-                AgentEvent::Started {
-                    turn_id: id,
-                    profile: identity.account_id.clone(),
-                    model: identity.model.clone(),
-                },
-            )?;
-            'model_rounds: for round in 0..self.tool_policy.max_model_rounds {
-                if let Some(worker) = &mut residence {
-                    controlled(worker.model(), cancel.as_mut(), deadline).await?;
-                }
-                let mut refresh_offer = round > 0;
-                if let Some(gate) = step_gate {
-                    // Prior effects have already been factually receipted.
-                    // Cancelled here means a settled interrupted Turn, never
-                    // replay or a fabricated tool result.
-                    controlled(
-                        gate.checkpoint(id, round + 1, crate::control::AgentGatePoint::BeforeModel),
-                        cancel.as_mut(),
-                        deadline,
-                    )
-                    .await?;
-                    if let Some(update) = gate.take_authority_update(
-                        id,
-                        round + 1,
-                        crate::control::AgentGatePoint::BeforeModel,
-                    )? {
-                        if prior.is_some() {
-                            return Err(Error::Denied("cannot steer a saved Tool projection"));
-                        }
-                        update.segment.validate()?;
-                        if update.input.is_empty()
-                            || update.input.len() > crate::limits::MAX_PROMPT_BYTES
-                        {
-                            return Err(Error::Denied(
-                                "same-Turn authority-update input is invalid",
-                            ));
-                        }
-                        refresh_offer |= self.round_policy.is_some();
-                        note_input(turn.context_messages.len(), gate, &update.segment);
-                        let message = Message::text(
-                            id * 1024 + turn.context_messages.len() as u64,
-                            Role::User,
-                            update.input,
-                        );
-                        turn.context_messages.push(message.clone());
-                        messages.push(message);
-                    }
-                    if let Some(segment) = gate.authority_segment(id)? {
-                        segment.validate()?;
-                        if let Some(evidence) = segment.evidence.as_ref() {
-                            evidence.validate()?;
-                            match evidence.identity.as_ref() {
-                                Some(expected) if expected != &identity => {
-                                    if !options.is_empty() {
-                                        return Err(Error::Denied(
-                                            "Turn options require the admitted provider identity",
-                                        ));
-                                    }
-                                    self.require_unfrozen_harness()?;
-                                    let next = self.default_pool.select(
-                                        &expected.actor,
-                                        &expected.account_id,
-                                        &expected.model,
-                                    )?;
-                                    next.revalidate()?;
-                                    if next.identity() != expected {
-                                        return Err(Error::Denied(
-                                            "AuthoritySegment provider identity is no longer current",
-                                        ));
-                                    }
-                                    evidence.validate_identity(next.identity())?;
-                                    active_selection = next;
-                                    identity = expected.clone();
-                                    selection_reader = active_selection.reader()?;
-                                    sink_reader = active_selection.reader()?;
-
-                                    let projection_input = turn
-                                        .context_messages
-                                        .iter()
-                                        .rev()
-                                        .find(|message| message.role == Role::User)
-                                        .map(|message| message.content.clone())
-                                        .unwrap_or_else(|| prompt.clone());
-                                    tool_checks = active_selection.preflight_turn_options(options)?;
-                                    let rebuilt = self
-                                        .prepare_provider_projection(
-                                            &active_selection,
-                                            tool_checks,
-                                            &projection_input,
-                                            Some((&turn.context_messages, &initial_context)),
-                                            &machine,
-                                            step_gate,
-                                        )
-                                        .await?;
-                                    messages = rebuilt.messages;
-                                    specs = rebuilt.specs;
-                                    round_tools = rebuilt.round_tools;
-                                    tool_declarations = rebuilt.tool_declarations;
-                                    refresh_offer = false;
-                                }
-                                Some(_) => evidence.validate_identity(&identity)?,
-                                None if evidence.actor != identity.actor => {
-                                    return Err(Error::Denied(
-                                        "cross-participant AuthoritySegment lacks exact provider identity",
-                                    ));
-                                }
-                                None => evidence.validate_identity(&identity)?,
-                            }
-                        }
-                        if journaled_authority_segment.as_ref() != Some(&segment) {
-                            if let Some(journal) = &self.journal {
-                                journal
-                                    .append(
-                                        id,
-                                        JournalEntry::AuthoritySegmentStarted {
-                                            segment: segment.clone(),
-                                        },
-                                    )
-                                    .await?;
-                            }
-                            journaled_authority_segment = Some(segment);
-                        }
-                    }
-                }
-                if let (Some(tools), Some(policy)) = (&mut round_tools, self.round_policy.as_deref()) {
-                    // Admission prepared round one. Steering or a revoked grant can
-                    // invalidate that offer before the first model checkpoint.
-                    refresh_offer = refresh_offer || specs.iter().any(|spec| {
-                        !self.tools.allows_bound(
-                            &identity.actor, &self.tool_policy, &spec.name, step_gate,
-                        )
-                    });
-                    if refresh_offer
-                        && tools.narrow(self, policy, &machine, &identity, &mut specs, step_gate)?
-                    {
-                        tool_declarations =
-                            Self::declaration_evidence(&active_selection, tool_checks, &specs)?;
-                    }
-                }
-                if refresh_offer {
-                    // Even a denied proposal adds a call and result to history.
-                    tool_checks.check_input(&messages, &specs)?;
-                }
-                let current_round = self.round_policy.as_deref().map(|policy| {
-                    (policy, self.next_round(&machine, &identity, &specs))
-                });
-                portable_trace.push(portable_step(machine.begin_model())?);
-                debug_assert_eq!(machine.rounds(), round + 1);
-                selection_reader.revalidate()?;
-                validate_messages(&messages)?;
-                #[cfg(feature = "prompt-image")]
-                if options.has_input_parts() {
-                    options.projected_user_message(id, &messages)?;
-                }
-                // A model ROUND has one context, but can have more than one
-                // distinct journaled PROVIDER attempt only when an adapter
-                // positively attests no request was ever dispatched. Generic
-                // Transport/HTTP/Timeout/stream errors are never replayed.
-                let mut invocation_context = crate::InvocationContext {
-                    purpose: Default::default(),
-                    scope: match &self.journal {
-                        Some(j) => j.invocation_scope()?,
-                        None => None,
-                    },
-                    turn_id: id,
-                    ordinal: 0,
-                    identity: identity.clone(),
-                };
-                let access = TurnAccess {
-                    agent: self,
-                    identity: &identity,
-                    input: &prompt,
-                    turn_id: id,
-                    admitted: true,
-                    gate: step_gate,
-                    segment: journaled_authority_segment.as_ref(),
-                    capture: None,
-                    round_tools: round_tools.as_ref(),
-                };
-                let round_start = turn.answer.len();
-                let mut extra_used = 0u8;
-                let mut opening_refusal = None;
-                let (mut reply, content) = loop {
-                    if provider_attempt_ordinal >= crate::MAX_PROVIDER_ATTEMPTS_PER_TURN {
-                        return Err(Error::Limit(
-                            "bounded provider-attempt limit reached; no hidden retry",
-                        ));
-                    }
-                    provider_attempt_ordinal += 1;
-                    invocation_context.ordinal = provider_attempt_ordinal;
-                    let resident_grants = residence.as_deref().map(resident::Residence::grants);
-                    let grants = resident_grants.or(retry_grants.as_deref());
-                    let tool_disclosure = if let Some(prior) = prior {
-                        Some(access.retry_disclosure(
-                            invocation_context.scope.as_ref(), grants, &specs, &prior.tool_records,
-                        )?)
-                    } else if extra_used != 0 && !turn.tool_records.is_empty() {
-                        Some(access.retry_disclosure(
-                            invocation_context.scope.as_ref(),
-                            grants,
-                            &specs,
-                            &turn.tool_records,
-                        )?)
-                    } else if resident_grants.is_some() || (round_tools.is_some() && !specs.is_empty()) {
-                        Some(ToolDisclosure {
-                            access: &access,
-                            scope: invocation_context.scope.as_ref(),
-                            specs: &specs,
-                            grants: resident_grants,
-                        })
-                    } else {
-                        None
-                    };
-                    selection_reader.revalidate()?;
-                    if let Some(j) = &self.journal {
-                        if let Some(segment) = journaled_authority_segment.as_ref() {
-                            let identity_bytes = serde_json::to_vec(&identity).map_err(|_| {
-                                Error::Protocol("cannot encode provider admission identity")
-                            })?;
-                            let mut hash = Sha256::new();
-                            hash.update(b"aw-model-invocation-admission-v2\0");
-                            hash.update(id.to_be_bytes());
-                            hash.update(invocation_context.ordinal.to_be_bytes());
-                            hash.update(segment.ordinal.to_be_bytes());
-                            hash.update(segment.fingerprint);
-                            hash.update((identity_bytes.len() as u64).to_be_bytes());
-                            hash.update(identity_bytes);
-                            hash.update(tool_declarations.version.to_be_bytes());
-                            hash.update(tool_declarations.count.to_be_bytes());
-                            hash.update(tool_declarations.sha256);
-                            let admission = crate::ModelInvocationAdmission {
-                                ordinal: invocation_context.ordinal,
-                                invocation_id: format!("mi_{:x}", hash.finalize()),
-                                authority_segment: segment.ordinal,
-                                authority_fingerprint: segment.fingerprint,
-                                identity: identity.clone(),
-                                tool_declarations: Some(tool_declarations),
-                            };
-                            admission.validate()?;
-                            j.append(
-                                id,
-                                JournalEntry::ModelInvocationAdmitted { admission },
-                            )
-                            .await?;
-                        }
-                        // Recompute after the checkpoint and for every pre-dispatch
-                        // attempt. Never carry an opening proof across a steer.
-                        let projection = if let Some(prior) = prior {
-                            Some(self.tool_projection(&active_selection, &messages, &specs, prior)?)
-                        } else if project_tools && round != 0
-                            && access.retry_disclosure(invocation_context.scope.as_ref(),
-                                grants, &specs, &turn.tool_records).is_ok() {
-                            self.tool_projection(&active_selection, &messages, &specs, &turn).ok()
-                        } else if project_retry && turn.context_messages.len() == 1 {
-                            self.retry_projection_for_messages(&active_selection, &messages)
-                                .ok()
-                        } else {
-                            None
-                        };
-                        let mut start = InvocationStart::new(
-                            invocation_context.ordinal,
-                            identity.clone(),
-                            Some(tool_declarations),
-                        )?.with_retry_projection(projection);
-                        let refusal = opening_refusal.take();
-                        if refusal.is_some() {
-                            let prior = turn.invocations.last().ok_or(Error::Protocol(
-                                "opening retry lacks its settled refusal",
-                            ))?;
-                            start = start.after_opening_refusal(prior)?;
-                        }
-                        if let JournalAppend::DeferredByBudget(block) = j.start_invocation(id, start).await? {
-                            let Some(refusal) = refusal else {
-                                return Err(block);
-                            };
-                            // Settle the actual refusal; show both reasons.
-                            turn.error = Some(format!("{refusal}; {block}"));
-                            return Err(refusal);
-                        }
-                    }
-                    let remaining = answer_limit.saturating_sub(turn.answer.len());
-                    let mut sink = |text: &str| -> Result<()> {
-                        sink_reader.revalidate()?;
-                        turn.answer.push_str(text);
-                        if emit_deltas {
-                            notify(
-                                &sender,
-                                &mut on_event,
-                                AgentEvent::Delta { turn_id: id, text: text.into() },
-                            )?;
-                        }
-                        Ok(())
-                    };
-                    let mut output = ModelOutput::for_agent(&mut sink, options.output, remaining);
-                    let generated = controlled(
-                        async {
-                            access.check(&mut selection_reader).await?;
-                            let window = self.compaction_window(&active_selection)?;
-                            if let Some(disclosure) = &tool_disclosure {
-                                disclosure.revalidate()?;
-                            }
-                            let call = crate::ModelCall::admitted(
-                                crate::provider::AdmittedInvocation {
-                                    context: &invocation_context,
-                                    selected: &active_selection,
-                                    agent: self,
-                                    window,
-                                    tool_disclosure: tool_disclosure.as_ref(),
-                                },
-                                &messages,
-                                &specs,
-                                options,
-                            );
-                            active_selection.provider().invoke(call, &mut output).await
-                        },
-                        cancel.as_mut(),
-                        deadline,
-                    )
-                    .await;
-                    let (content, sink_fault) = output.finish();
-                    let undisbursed = matches!(generated, Err(Error::BeforeDispatch(_)))
-                        && content.is_empty()
-                        && sink_fault.is_none();
-                    let record = InvocationRecord {
-                        ordinal: invocation_context.ordinal,
-                        identity: identity.clone(),
-                        tool_declarations: Some(tool_declarations),
-                        meta: generated.as_ref().ok().map(crate::ModelReply::meta),
-                        outcome: if sink_fault.is_some() {
-                            "stream_rejected"
-                        } else if undisbursed {
-                            "not_dispatched"
-                        } else if generated.is_ok() {
-                            "response_received"
-                        } else {
-                            "failed_or_cancelled"
-                        }
-                        .into(),
-                        usage_verified: false,
-                    };
-                    turn.invocations.push(record.clone());
-                    if let Some(j) = &self.journal {
-                        j.append(
-                            id,
-                            JournalEntry::InvocationFinished {
-                                record: record.clone(),
-                            },
-                        )
-                        .await?;
-                    }
-                    let _ = notify(
-                        &sender,
-                        &mut on_event,
-                        AgentEvent::InvocationFinished {
-                            turn_id: id,
-                            record,
-                        },
-                    );
-                    if let Some(error) = sink_fault {
-                        return Err(error);
-                    }
-                    selection_reader.revalidate()?;
-                    if let Err(ref error) = generated {
-                        if prior.is_none() && self.options.retry.allow(
-                            error,
-                            !content.is_empty(),
-                            extra_used,
-                            provider_attempt_ordinal,
-                        ) {
-                            // The previous durable attempt has been fully
-                            // settled above; a fresh unique ordinal makes any
-                            // opted-in safe retry auditable, with no tool
-                            // replay, different account/model or silent cost.
-                            extra_used += 1;
-                            let ms = crate::retry::backoff_ms(
-                                self.options.retry.initial_delay_ms.into(), 60_000, extra_used.into(),
-                            );
-                            if ms != 0 {
-                                controlled(async {
-                                    tokio::time::sleep(Duration::from_millis(ms)).await;
-                                    Ok(())
-                                }, cancel.as_mut(), deadline).await?;
-                            }
-                            if Instant::now() >= deadline {
-                                return Err(Error::Timeout);
-                            }
-                            if undisbursed
-                                && round == 0
-                                && turn.context_messages.len() == 1
-                                && options.is_empty()
-                            {
-                                opening_refusal = generated.err();
-                            }
-                            continue;
-                        }
-                    }
-                    break (generated?, content);
-                };
-                turn.meta = Some(reply.meta());
-                let mut assistant = Message::text(
-                    id * 1024 + turn.context_messages.len() as u64,
-                    Role::Assistant,
-                    &turn.answer[round_start..],
-                );
-                assistant.tool_calls = reply.tool_calls().to_vec();
-                assistant.provider_context = reply.provider_context.take();
-                if let Some(j) = &self.journal {
-                    let mut recorded = assistant.clone();
-                    recorded.provider_context = None;
-                    j.append(id, JournalEntry::Assistant { message: recorded })
-                        .await?;
-                }
-                if let Some(worker) = &mut residence {
-                    controlled(worker.reply(&assistant, reply.meta()), cancel.as_mut(), deadline).await?;
-                }
-                if !matches!(reply.finish(), crate::Finish::Calls(_)) {
-                    let complete = matches!(reply.finish(), crate::Finish::Answer);
-                    #[cfg(feature = "structured-output")]
-                    if let Some(schema) = &options.output_schema {
-                        // Tool-round progress is outside the final JSON value.
-                        turn.answer.clone_from(&assistant.content);
-                        if complete {
-                            if let Err(error) = schema.parse_answer(&turn.answer) {
-                                turn.context_messages.push(assistant);
-                                return Err(error);
-                            }
-                        }
-                    }
-                    turn.context_messages.push(assistant);
-                    let accepted = complete && content.satisfies(options.output);
-                    if accepted {
-                        if let Some((policy, entry)) = current_round {
-                            entry.check(policy, Proposal::Final)?;
-                        }
-                        turn.outcome = Outcome::Completed;
-                    } else {
-                        turn.outcome = Outcome::Incomplete;
-                        turn.error = Some(match reply.finish() {
-                            crate::Finish::Refused if options.output_schema().is_some() => {
-                                "provider refused the requested structured answer"
-                            }
-                            crate::Finish::Refused => "provider refused the requested answer",
-                            crate::Finish::Incomplete => "provider returned an incomplete response",
-                            _ => "provider did not complete the requested answer",
-                        }.into());
-                    }
-                    if options.output.is_text() {
-                        portable_trace.push(portable_step(machine.complete_text(
-                            complete, !content.is_empty(),
-                        ))?);
-                    } else {
-                        portable_step(machine.complete_content(accepted))?;
-                    }
-                    if accepted {
-                        final_content = content;
-                    }
-                    return Ok::<(), Error>(());
-                }
-                if content.has_media() {
-                    return Err(Error::Protocol("media in a tool round cannot be replayed"));
-                }
-                if prior.is_some() {
-                    return Err(Error::Denied("saved Tool round permits an answer only; no Tool was run"));
-                }
-                let original = match reply.finish() {
-                    crate::Finish::Calls(calls) => calls,
-                    _ => return Err(Error::Protocol("expected a complete tool proposal")),
-                };
-                let calls = original.as_slice();
-                let proposals = calls
-                    .iter()
-                    .map(|call| ProposedCall {
-                        id: &call.id,
-                        name: &call.name,
-                    })
-                    .collect::<Vec<_>>();
-                let proposed_event = machine
-                    .propose_batch(&proposals, true)
-                    .map_err(|error| match error {
-                        aw_agent_kernel::turn::Error::Exhausted => Error::Limit(
-                            "tool-call budget exhausted; no calls from this round executed",
-                        ),
-                        aw_agent_kernel::turn::Error::DuplicateCall => {
-                            Error::Protocol("duplicate tool-call ID; no replay")
-                        }
-                        aw_agent_kernel::turn::Error::InvalidCall => Error::Protocol(
-                            "incomplete or invalid tool proposal; no calls executed",
-                        ),
-                        _ => Error::Protocol("portable tool batch admission rejected"),
-                    })?;
-                portable_trace.push(proposed_event);
-                // Preflight the ENTIRE batch before any effect. Reject the
-                // complete batch if one proposal is not permitted, malformed
-                // or vetoed. Every original ID gets its own *no-effect*
-                // denial record, so the model sees correctly paired errors
-                // without a partial mutation or fabricated ToolStarted.
-                let mut batch = Vec::new();
-                let mut denied = std::collections::BTreeMap::<String, &'static str>::new();
-                let mut revisions =
-                    std::collections::BTreeMap::<String, (ToolCall, ToolSource, ToolEffect)>::new();
-                // A mixed undeclared batch cannot expose any proposal to Tool
-                // callbacks or Hooks. The original denial path receipts every ID.
-                let all_declared = calls
-                    .iter()
-                    .all(|call| specs.iter().any(|spec| spec.name == call.name));
-                let worker_accepted = if let Some(worker) = &mut residence {
-                    controlled(worker.preflight(&calls[0]), cancel.as_mut(), deadline).await?
-                } else {
-                    true
-                };
-                let mut veto = match current_round {
-                    Some((policy, entry)) if all_declared => {
-                        entry.check(policy, Proposal::Calls(original)).err()
-                    }
-                    _ => None,
-                };
-                for call in calls {
-                    if veto.is_some() {
-                        break;
-                    }
-                    if !all_declared {
-                        if !specs.iter().any(|spec| spec.name == call.name) {
-                            denied.insert(call.id.clone(), "Tool was not declared for this provider invocation");
-                        }
-                        continue;
-                    }
-                    if !self.tools.allows_bound(
-                        &identity.actor,
-                        &self.tool_policy,
-                        &call.name,
-                        step_gate,
-                    ) {
-                        denied.insert(call.id.clone(), "not granted or source unavailable");
-                        continue;
-                    }
-                    let registered = self.tools.get(&call.name).ok_or(Error::Protocol(
-                        "registered tool disappeared before preflight",
-                    ))?;
-                    let tool = &registered.tool;
-                    let spec = &registered.spec;
-                    if !worker_accepted {
-                        // The guest reports the failing IDs in model order below.
-                        continue;
-                    }
-                    if residence.is_none() && tool.validate(&call.arguments).is_err() {
-                        denied.insert(call.id.clone(), INVALID_ARGUMENTS);
-                        continue;
-                    }
-                    let approval = controlled(
-                        access.dispatch(
-                            &mut selection_reader,
-                            Some(crate::tool::NativeToolDeclarations::Invocation(&specs)),
-                            HookEvent::ToolCall { call: call.clone(), spec: spec.clone() },
-                            None,
-                        ),
-                        cancel.as_mut(),
-                        deadline,
-                    )
-                    .await;
-                    let approved = match approval {
-                        Ok(event) => match event.tool_call() {
-                            Ok(call) => call,
-                            Err(_) => {
-                                denied.insert(call.id.clone(), "invalid hook proposal");
-                                continue;
-                            }
-                        },
-                        Err(Error::Cancelled) => return Err(Error::Cancelled),
-                        Err(Error::Storage(_)) => {
-                            return Err(Error::Storage(
-                                "tool hook failed after a durable storage operation",
-                            ))
-                        }
-                        Err(_) => {
-                            denied.insert(call.id.clone(), "tool pre-effect hook denied");
-                            continue;
-                        }
-                    };
-                    approved.validate_envelope()?;
-                    if approved.arguments != call.arguments {
-                        let source = self
-                            .tools
-                            .source_of(&call.name)
-                            .ok_or(Error::Denied("source disappeared before revision"))?;
-                        let permitted = self.revision_policy.as_ref().is_some_and(|policy| {
-                            crate::tool::check_revision_policy(
-                                policy.as_ref(),
-                                call,
-                                &approved,
-                                spec,
-                                source,
-                                &identity,
-                            )
-                            .is_ok()
-                        });
-                        if !permitted {
-                            denied
-                                .insert(call.id.clone(), "host did not approve argument revision");
-                            continue;
-                        }
-                        revisions.insert(
-                            call.id.clone(),
-                            (call.clone(), source.clone(), spec.effect.clone()),
-                        );
-                    }
-                    if (residence.is_none() && tool.validate(&approved.arguments).is_err())
-                        || !self.tools.allows_bound(
-                            &identity.actor,
-                            &self.tool_policy,
-                            &approved.name,
-                            step_gate,
-                        )
-                    {
-                        denied.insert(call.id.clone(), "grant/schema changed during tool hook");
-                        continue;
-                    }
-                    let dispatch = registered.native_dispatch()?;
-                    if let tool::NativeDispatch::Authored(scope) = &dispatch {
-                        if scope.validate_for(&self.binding_authority, &self.tools, &approved.name).is_err()
-                            || self.journal.is_none()
-                            || self.turn_hooks().iter().any(|hook| hook.wants_stage(HookStage::Tool))
-                        {
-                            denied.insert(call.id.clone(), "authored Read scope or journal/hook boundary unavailable");
-                            continue;
-                        }
-                    }
-                    batch.push((approved, tool, spec, dispatch));
-                }
-                // Only a fully authorized revision needs a second whole-group
-                // decision. Unchanged proposals borrow the provider batch above.
-                if denied.is_empty() && !revisions.is_empty() {
-                    if let Some((policy, entry)) = current_round {
-                        let effective = batch
-                            .iter()
-                            .map(|(call, ..)| call.clone())
-                            .collect::<Vec<_>>();
-                        veto = crate::CallBatch::try_from(effective)
-                            .and_then(|group| entry.check(policy, Proposal::Calls(&group)))
-                            .err();
-                    }
-                }
-                if !worker_accepted || veto.is_some() || !denied.is_empty() {
-                    portable_trace.push(portable_step(machine.reject_batch())?);
-                    // Assistant is an ORIGINAL immutable provider proposal.
-                    // A denial cannot rewrite or delete its tool-call IDs.
-                    messages.push(assistant.clone());
-                    turn.context_messages.push(assistant);
-                    for call in calls {
-                        let reason = denied.get(&call.id).copied();
-                        let mut output = denied_output(reason.unwrap_or("entire batch rejected before any effect"));
-                        if let Some(worker) = &mut residence {
-                            let reported = controlled(worker.denial(call), cancel.as_mut(), deadline).await?;
-                            // The worker only owns argument validation. Never copy
-                            // an arbitrary denial message into durable history.
-                            if reported != output {
-                                let invalid = denied_output(INVALID_ARGUMENTS);
-                                if !all_declared || reason.is_some() || reported != invalid {
-                                    return Err(Error::Protocol("resident Tool denial mismatch"));
-                                }
-                                output = invalid;
-                            }
-                        }
-                        let record = ToolRecord {
-                            authored: None,
-                            call: call.clone(),
-                            effect: self
-                                .tools
-                                .effect_of(&call.name)
-                                .cloned()
-                                .unwrap_or(ToolEffect::Unknown),
-                            execution_site: self.tool_policy.execution_site.clone(),
-                            status: ToolStatus::Denied,
-                            output: Some(output.clone()),
-                        };
-                        if let Some(j) = &self.journal {
-                            controlled(
-                                j.append(
-                                    id,
-                                    JournalEntry::ToolDenied {
-                                        record: record.clone(),
-                                    },
-                                ),
-                                cancel.as_mut(),
-                                deadline,
-                            )
-                            .await?;
-                        }
-                        if let Some(worker) = &mut residence {
-                            controlled(worker.receipted(), cancel.as_mut(), deadline).await?;
-                        }
-                        portable_trace.push(portable_step(machine.denial_recorded(&call.id))?);
-                        turn.tool_records.push(record.clone());
-                        let _ = notify(
-                            &sender,
-                            &mut on_event,
-                            AgentEvent::ToolFinished {
-                                turn_id: id,
-                                record,
-                            },
-                        );
-                        let message = tool_result_message(
-                            id * 1024 + turn.context_messages.len() as u64,
-                            call,
-                            &output,
-                        );
-                        turn.context_messages.push(message.clone());
-                        messages.push(message);
-                    }
-                    if let Some(error) = veto {
-                        return Err(error);
-                    }
-                    continue;
-                }
-                if let Some(gate) = step_gate {
-                    // This is the last safe point before any ToolRevised or
-                    // ToolStarted intent. A same-Turn steer may supersede the
-                    // provider's complete old proposal without executing it.
-                    controlled(
-                        gate.checkpoint(
-                            id,
-                            round + 1,
-                            crate::control::AgentGatePoint::BeforeToolBatch,
-                        ),
-                        cancel.as_mut(),
-                        deadline,
-                    )
-                    .await?;
-                    if let Some(update) = gate.take_authority_update(
-                        id,
-                        round + 1,
-                        crate::control::AgentGatePoint::BeforeToolBatch,
-                    )? {
-                        update.segment.validate()?;
-                        let current = gate
-                            .authority_segment(id)?
-                            .ok_or(Error::Conflict(
-                                "same-Turn authority update lost its current AuthoritySegment",
-                            ))?;
-                        if current != update.segment {
-                            return Err(Error::Conflict(
-                                "same-Turn authority-update segment changed before journal admission",
-                            ));
-                        }
-                        if journaled_authority_segment.as_ref() != Some(&current) {
-                            if let Some(journal) = &self.journal {
-                                journal
-                                    .append(
-                                        id,
-                                        JournalEntry::AuthoritySegmentStarted {
-                                            segment: current.clone(),
-                                        },
-                                    )
-                                    .await?;
-                            }
-                            journaled_authority_segment = Some(current);
-                        }
-
-                        portable_trace.push(portable_step(machine.reject_batch())?);
-                        messages.push(assistant.clone());
-                        turn.context_messages.push(assistant.clone());
-                        for call in calls {
-                            let output = ToolOutput::error(ToolRecord::SUPERSEDED);
-                            let record = ToolRecord {
-                                authored: None,
-                                call: call.clone(),
-                                effect: self
-                                    .tools
-                                    .effect_of(&call.name)
-                                    .cloned()
-                                    .unwrap_or(ToolEffect::Unknown),
-                                execution_site: self.tool_policy.execution_site.clone(),
-                                status: ToolStatus::Denied,
-                                output: Some(output.clone()),
-                            };
-                            if let Some(journal) = &self.journal {
-                                controlled(
-                                    journal.append(
-                                        id,
-                                        JournalEntry::ToolDenied {
-                                            record: record.clone(),
-                                        },
-                                    ),
-                                    cancel.as_mut(),
-                                    deadline,
-                                )
-                                .await?;
-                            }
-                            portable_trace
-                                .push(portable_step(machine.denial_recorded(&call.id))?);
-                            turn.tool_records.push(record.clone());
-                            let _ = notify(
-                                &sender,
-                                &mut on_event,
-                                AgentEvent::ToolFinished {
-                                    turn_id: id,
-                                    record,
-                                },
-                            );
-                            let result = tool_result_message(
-                                id * 1024 + turn.context_messages.len() as u64,
-                                call,
-                                &output,
-                            );
-                            turn.context_messages.push(result.clone());
-                            messages.push(result);
-                        }
-                        note_input(turn.context_messages.len(), gate, &update.segment);
-                        let steering = Message::text(
-                            id * 1024 + turn.context_messages.len() as u64,
-                            Role::User,
-                            update.input,
-                        );
-                        turn.context_messages.push(steering.clone());
-                        messages.push(steering);
-                        continue;
-                    }
-                }
-                // All revisions are authorized by an independent trusted
-                // host policy, and their exact original + revised proposals,
-                // source epoch and effect commit BEFORE tool batch admission.
-                // The provider-visible Assistant retains its original call.
-                for (effective, _, spec, _) in &batch {
-                    if let Some((original, source, effect)) = revisions.get(&effective.id) {
-                        selection_reader.revalidate()?;
-                        self.revalidate_tool_revision(
-                            RevisionEvidence {
-                                original,
-                                revised: effective,
-                                spec,
-                                source,
-                                effect,
-                            },
-                            &identity,
-                            step_gate,
-                        )?;
-                        if let Some(j) = &self.journal {
-                            controlled(
-                                j.append(
-                                    id,
-                                    JournalEntry::ToolRevised {
-                                        original: original.clone(),
-                                        revised: effective.clone(),
-                                        source_id: source.id.clone(),
-                                        source_kind: format!("{:?}", source.kind).to_lowercase(),
-                                        source_epoch: source.epoch,
-                                        effect: effect.clone(),
-                                    },
-                                ),
-                                cancel.as_mut(),
-                                deadline,
-                            )
-                            .await?;
-                        }
-                    }
-                }
-                let proposed_bytes = assistant.context_bytes();
-                // Reserve actual bounded capacity, rather than assuming every
-                // result will fill its absolute 128KiB output allowance.
-                // For large model-selected batches, apportion the available
-                // model and trace context evenly. Each result is subsequently
-                // truncated explicitly before it is journaled and disclosed.
-                let context_used = messages
-                    .iter()
-                    .map(Message::context_bytes)
-                    .sum::<usize>()
-                    .saturating_add(proposed_bytes);
-                let trace_used = turn
-                    .context_messages
-                    .iter()
-                    .map(Message::context_bytes)
-                    .sum::<usize>()
-                    .saturating_add(proposed_bytes);
-                let fair_tool_output_bytes = per_tool_result_fair_share(
-                    limits::MAX_CONTEXT_BYTES.saturating_sub(context_used),
-                    tool::MAX_TRACE_BYTES.saturating_sub(trace_used),
-                    batch.len(),
-                )?;
-                portable_trace.push(portable_step(machine.admit_batch())?);
-                messages.push(assistant.clone());
-                turn.context_messages.push(assistant);
-                // Consecutive host-classified exact Read effects can run in
-                // bounded waves. Write/Process/Unknown are hard barriers.
-                // No tokio::spawn: cancellation drops every in-flight future.
-                let mut cursor = 0;
-                while cursor < batch.len() {
-                    // A steering/interrupt boundary may arrive while the previous
-                    // effect was running. Never drop that effect: only after its
-                    // factual receipt is journaled may the authenticated boundary
-                    // supersede the still-unstarted suffix of this provider batch.
-                    if cursor > 0 {
-                        if let Some(gate) = step_gate {
-                            controlled(
-                                gate.checkpoint(
-                                    id,
-                                    round + 1,
-                                    crate::control::AgentGatePoint::BeforeToolBatch,
-                                ),
-                                cancel.as_mut(),
-                                deadline,
-                            )
-                            .await?;
-                            if let Some(update) = gate.take_authority_update(
-                                id,
-                                round + 1,
-                                crate::control::AgentGatePoint::BeforeToolBatch,
-                            )? {
-                                update.segment.validate()?;
-                                let current = gate
-                                    .authority_segment(id)?
-                                    .ok_or(Error::Conflict(
-                                        "same-Turn authority update lost its current AuthoritySegment",
-                                    ))?;
-                                if current != update.segment {
-                                    return Err(Error::Conflict(
-                                        "same-Turn authority-update segment changed before suffix denial",
-                                    ));
-                                }
-                                if journaled_authority_segment.as_ref() != Some(&current) {
-                                    if let Some(journal) = &self.journal {
-                                        journal
-                                            .append(
-                                                id,
-                                                JournalEntry::AuthoritySegmentStarted {
-                                                    segment: current.clone(),
-                                                },
-                                            )
-                                            .await?;
-                                    }
-                                    journaled_authority_segment = Some(current);
-                                }
-
-                                portable_trace
-                                    .push(portable_step(machine.reject_remaining())?);
-                                let reason = match update.segment.boundary {
-                                    crate::AuthorityBoundaryKind::Steer => "steer",
-                                    crate::AuthorityBoundaryKind::Interrupt => "interrupt",
-                                    crate::AuthorityBoundaryKind::Input => {
-                                        return Err(Error::Protocol(
-                                            "Input segment cannot supersede an active tool suffix",
-                                        ))
-                                    }
-                                };
-                                for (call, _, spec, _) in &batch[cursor..] {
-                                    let output = ToolOutput::error(format!(
-                                        "ERROR: denied before execution (superseded by authenticated same-Turn {reason})"
-                                    ));
-                                    let record = ToolRecord {
-                                        authored: None,
-                                        call: call.clone(),
-                                        effect: spec.effect.clone(),
-                                        execution_site: self.tool_policy.execution_site.clone(),
-                                        status: ToolStatus::Denied,
-                                        output: Some(output.clone()),
-                                    };
-                                    if let Some(journal) = &self.journal {
-                                        controlled(
-                                            journal.append(
-                                                id,
-                                                JournalEntry::ToolDenied {
-                                                    record: record.clone(),
-                                                },
-                                            ),
-                                            cancel.as_mut(),
-                                            deadline,
-                                        )
-                                        .await?;
-                                    }
-                                    portable_trace.push(portable_step(
-                                        machine.denial_recorded(&call.id),
-                                    )?);
-                                    turn.tool_records.push(record.clone());
-                                    let _ = notify(
-                                        &sender,
-                                        &mut on_event,
-                                        AgentEvent::ToolFinished {
-                                            turn_id: id,
-                                            record,
-                                        },
-                                    );
-                                    let result = tool_result_message(
-                                        id * 1024 + turn.context_messages.len() as u64,
-                                        call,
-                                        &output,
-                                    );
-                                    turn.context_messages.push(result.clone());
-                                    messages.push(result);
-                                }
-                                note_input(turn.context_messages.len(), gate, &update.segment);
-                                let steering = Message::text(
-                                    id * 1024 + turn.context_messages.len() as u64,
-                                    Role::User,
-                                    update.input,
-                                );
-                                turn.context_messages.push(steering.clone());
-                                messages.push(steering);
-                                continue 'model_rounds;
-                            }
-                        }
-                    }
-
-                    // Model parallel:true must be explicit on each safe read.
-                    // A sequential model choice becomes a wave barrier, but
-                    // retains its actual Read effect for journal/reconciliation.
-                    let effects = batch[cursor..]
-                        .iter()
-                        .map(|(call, _, spec, dispatch)| {
-                            if matches!(dispatch, tool::NativeDispatch::Ordinary) && spec.effect == ToolEffect::Read
-                                && call.arguments.get("parallel").and_then(|v| v.as_bool())
-                                    == Some(true)
-                            {
-                                PortableEffect::Read
-                            } else {
-                                PortableEffect::Unknown
-                            }
-                        });
-                    let read_size = aw_agent_kernel::turn::read_wave_len_iter(
-                        effects,
-                        if residence.is_some() { 1 } else { self.tool_policy.max_parallel_reads },
-                    );
-                    // Only an explicitly granted trusted Bash and the user's
-                    // opt-in can honor the model's parallel=true preference.
-                    // Adjacent commands marked false/omitted are barriers.
-                    let bash_size=if self.tool_policy.allow_parallel_bash {
-                        let pending=&batch[cursor..];
-                        let mut count=0usize;
-                        for (call,tool,spec,dispatch) in pending.iter()
-                            .take(self.tool_policy.max_parallel_bash){
-                            let candidate=matches!(dispatch, tool::NativeDispatch::Ordinary)
-                                && spec.effect==ToolEffect::Process
-                                &&matches!(call.name.as_str(),
-                                    "bash"|"pwsh"|"powershell")
-                                &&call.arguments.get("parallel")
-                                    .and_then(|v|v.as_bool())==Some(true)
-                                &&self.tools.source_of(&call.name).is_some_and(
-                                    |source|*source==ToolSource::trusted_host()
-                                );
-                            if !candidate || pending[..count].iter().any(
-                                |(earlier,_,_,_)|earlier.name!=call.name
-                                    ||!crate::tool::guarded_parallel_hint(
-                                        tool.as_ref(),
-                                        &earlier.arguments,&call.arguments
-                                    )
-                            ){
-                                break;
-                            }
-                            count+=1;
-                        }
-                        count
-                    }else{0};
-                    let wave = if read_size >= 2 {
-                        Some((WaveKind::Read, read_size))
-                    } else if bash_size >= 2 {
-                        Some((WaveKind::Bash, bash_size))
-                    } else {
-                        None
-                    };
-                    if let Some((wave_kind, wave_size)) = wave {
-                        portable_trace
-                            .push(portable_step(machine.begin_wave(wave_kind, wave_size))?);
-                        let wave_start = turn.tool_records.len();
-                        let wave = &batch[cursor..cursor + wave_size];
-
-                        // Durable per-tool intent records are appended strictly
-                        // in model proposal order before any wave effect starts.
-                        // If admission fails, close only acknowledged intents:
-                        // an append rejected by storage is not known committed.
-                        let mut acknowledged = 0;
-                        let launch = async {
-                            for (call, _, spec, _) in wave {
-                                selection_reader.revalidate()?;
-                                let index = turn.tool_records.len();
-                                let record = ToolRecord {
-                                    authored: None,
-                                    call: call.clone(),
-                                    effect: spec.effect.clone(),
-                                    execution_site: self.tool_policy.execution_site.clone(),
-                                    status: ToolStatus::Running,
-                                    output: None,
-                                };
-                                portable_trace.push(portable_step(machine.prepare_wave_intent(
-                                    &call.id,
-                                    portable_effect(&spec.effect),
-                                ))?);
-                                if let Some(j) = &self.journal {
-                                    controlled(
-                                        j.append(
-                                            id,
-                                            JournalEntry::ToolStarted {
-                                                record: record.clone(),
-                                                source: Some(crate::ToolSourceEvidence::from_source(
-                                                    self.tools.source_of(&call.name).ok_or(
-                                                        Error::Denied("Tool source missing before immutable intent"),
-                                                    )?,
-                                                )),
-                                            },
-                                        ),
-                                        cancel.as_mut(),
-                                        deadline,
-                                    )
-                                    .await?;
-                                }
-                                turn.tool_records.push(record);
-                                acknowledged += 1;
-                                portable_trace.push(portable_step(machine.wave_intent_recorded())?);
-                                notify(
-                                    &sender,
-                                    &mut on_event,
-                                    AgentEvent::ToolStarted {
-                                        turn_id: id,
-                                        record: turn.tool_records[index].clone(),
-                                    },
-                                )?;
-                            }
-                            // Both the source lease and exact current registry
-                            // grants are checked after all intents were flushed.
-                            access.check(&mut selection_reader).await?;
-                            for (call, _, spec, _) in wave {
-                                if let Some((original, source, effect)) = revisions.get(&call.id) {
-                                    self.revalidate_tool_revision(
-                                        RevisionEvidence {
-                                            original,
-                                            revised: call,
-                                            spec,
-                                            source,
-                                            effect,
-                                        },
-                                        &identity,
-                                        step_gate,
-                                    )?;
-                                }
-                            }
-                            let authorized = wave.iter().all(|(call, _, _, _)| {
-                                self.tools.allows_bound(
-                                    &identity.actor,
-                                    &self.tool_policy,
-                                    &call.name,
-                                    step_gate,
-                                )
-                            });
-                            portable_step(machine.start_wave(authorized))
-                        }
-                        .await;
-                        match launch {
-                            Ok(event) => portable_trace.push(event),
-                            Err(error) => {
-                                let closed = close_interrupted_reads(
-                                    self.journal.as_ref(),
-                                    &mut turn,
-                                    wave_start,
-                                    acknowledged,
-                                )
-                                .await?;
-                                for record in closed {
-                                    let _ = notify(
-                                        &sender,
-                                        &mut on_event,
-                                        AgentEvent::ToolFinished {
-                                            turn_id: id,
-                                            record,
-                                        },
-                                    );
-                                }
-                                return Err(error);
-                            }
-                        }
-
-                        let jobs = FuturesUnordered::new();
-                        for (ordinal, (call, tool, spec, _)) in wave.iter().enumerate() {
-                            let result_ceiling = self
-                                .tools
-                                .result_ceiling_of(&call.name)
-                                .ok_or(Error::Denied("tool result ceiling missing at dispatch"))?;
-                            let result_budget =
-                                per_tool_result_budget(fair_tool_output_bytes, result_ceiling)?;
-                            let token = CancellationToken::new();
-                            let guard = CancelOnDrop(token.clone());
-                            let access = &access;
-                            let registry = &self.tools;
-                            let policy = &self.tool_policy;
-                            let identity = access.identity;
-                            let selection = &active_selection;
-                            let scope = invocation_context.scope.clone();
-                            let execution_owner = self.execution_binding.clone();
-                            let execution_scope = self.execution_scope.clone();
-                            let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
-                                original, revised: call, spec, source, effect,
-                            });
-                            jobs.push(async move {
-                                // Each callback owns its lifetime, not the whole wave.
-                                let _guard = guard;
-                                let mut tool_reader = selection.reader()?;
-                                // No async task may rely just on the gate above:
-                                // each tool rechecks actor, site and source at
-                                // its actual dispatch, after journal flush.
-                                access.check(&mut tool_reader).await?;
-                                access.check_tool(&call.name, revision)?;
-                                let output = crate::cancellation::timeout_at(
-                                    deadline.min(Instant::now() + policy.timeout),
-                                    tool.execute(
-                                        ToolContext {
-                                            actor: identity.actor.clone(),
-                                            turn_id: id,
-                                            call_id: call.id.clone(),
-                                            source: registry
-                                                .source_of(&call.name)
-                                                .ok_or(Error::Denied("tool source missing at dispatch"))?
-                                                .clone(),
-                                            effect: registry
-                                                .effect_of(&call.name)
-                                                .ok_or(Error::Denied("tool effect missing at dispatch"))?
-                                                .clone(),
-                                            execution_site: policy.execution_site.clone(),
-                                            cancellation: token,
-                                            result_budget_bytes: result_budget,
-                                            identity: identity.clone(),
-                                            scope,
-                                            execution_owner,
-                                            execution_scope,
-                                            live_step_gate: step_gate.map(|gate| gate.shared_gate()).transpose()?,
-                                        },
-                                        &call.arguments,
-                                    ),
-                                )
-                                .await
-                                .map_err(|_| Error::Timeout)??;
-                                output.validate_with_limit(result_ceiling)?;
-                                Ok::<_, Error>((
-                                    ordinal,
-                                    output.bounded(result_budget)?,
-                                ))
-                            });
-                        }
-                        // FuturesUnordered polls concurrently without detached
-                        // workers. On failure, timeout or cancellation, dropping
-                        // this controlled future cancels all remaining reads.
-                        let wave_output = controlled(
-                            async move {
-                                let mut ready = vec![None::<ToolOutput>; wave_size];
-                                let mut jobs = jobs;
-                                while let Some(result) = jobs.next().await {
-                                    let (ordinal, output) = result?;
-                                    ready[ordinal] = Some(output);
-                                }
-                                Ok(ready)
-                            },
-                            cancel.as_mut(),
-                            deadline,
-                        )
-                        .await;
-                        let wave_output = match wave_output {
-                            Ok(outputs) => {
-                                // Revocation during an in-flight read cannot
-                                // leak stale content into the next model round.
-                                let check = async {
-                                    access.check(&mut selection_reader).await?;
-                                    for (call, _, spec, _) in wave {
-                                        if let Some((original, source, effect)) =
-                                            revisions.get(&call.id)
-                                        {
-                                            self.revalidate_tool_revision(
-                                                RevisionEvidence {
-                                                    original,
-                                                    revised: call,
-                                                    spec,
-                                                    source,
-                                                    effect,
-                                                },
-                                                &identity,
-                                                step_gate,
-                                            )?;
-                                        }
-                                    }
-                                    if wave.iter().any(|(call, _, _, _)| {
-                                        !self.tools.allows_bound(
-                                            &identity.actor,
-                                            &self.tool_policy,
-                                            &call.name,
-                                            step_gate,
-                                        )
-                                    }) {
-                                        return Err(Error::Denied(
-                                            "read wave source revoked during execution",
-                                        ));
-                                    }
-                                    Ok::<(), Error>(())
-                                }
-                                .await;
-                                check.map(|()| outputs)
-                            }
-                            failed => failed,
-                        };
-                        let outputs = match wave_output {
-                            Ok(outputs) => outputs,
-                            Err(error) => {
-                                // An entire failed wave is interrupted, with
-                                // every acknowledged intent closed in order.
-                                // The model sees NONE of its partial results.
-                                let closed = close_interrupted_reads(
-                                    self.journal.as_ref(),
-                                    &mut turn,
-                                    wave_start,
-                                    wave_size,
-                                )
-                                .await?;
-                                for record in closed {
-                                    let _ = notify(
-                                        &sender,
-                                        &mut on_event,
-                                        AgentEvent::ToolFinished {
-                                            turn_id: id,
-                                            record,
-                                        },
-                                    );
-                                }
-                                return Err(error);
-                            }
-                        };
-                        portable_trace.push(portable_step(machine.settle_wave())?);
-                        // First seal every factual effect result in the durable
-                        // journal in original order. A later hook veto or grant
-                        // revocation cannot erase receipts for completed reads.
-                        for (ordinal, output) in outputs.iter().enumerate() {
-                            let output = output
-                                .as_ref()
-                                .ok_or(Error::Protocol("missing completed read wave result"))?;
-                            let index = wave_start + ordinal;
-                            turn.tool_records[index].status = if output.is_error {
-                                ToolStatus::Failed
-                            } else {
-                                ToolStatus::Succeeded
-                            };
-                            turn.tool_records[index].output = Some(output.clone());
-                            if let Some(j) = &self.journal {
-                                controlled(
-                                    j.append(
-                                        id,
-                                        JournalEntry::ToolFinished {
-                                            record: turn.tool_records[index].clone(),
-                                        },
-                                    ),
-                                    cancel.as_mut(),
-                                    deadline,
-                                )
-                                .await?;
-                            }
-                            portable_trace.push(portable_step(machine.wave_receipt_recorded())?);
-                        }
-                        // Only after all receipts are persisted may ordered
-                        // post-tool hooks and model-visible outputs be exposed.
-                        // Revocation by a hook or connection invalidation blocks
-                        // publication, but never deletes truthful past receipts.
-                        for (ordinal, output) in outputs.into_iter().enumerate() {
-                            let output = output
-                                .ok_or(Error::Protocol("missing completed read wave result"))?;
-                            let (call, _, spec, _) = &wave[ordinal];
-                            let result_ceiling = self
-                                .tools
-                                .result_ceiling_of(&call.name)
-                                .ok_or(Error::Denied("tool result ceiling missing before publication"))?;
-                            let result_budget =
-                                per_tool_result_budget(fair_tool_output_bytes, result_ceiling)?;
-                            let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
-                                original, revised: call, spec, source, effect,
-                            });
-                            if let Some(revision) = revision {
-                                self.revalidate_tool_revision(revision, &identity, step_gate)?;
-                            }
-                            let index = wave_start + ordinal;
-                            let _ = notify(
-                                &sender,
-                                &mut on_event,
-                                AgentEvent::ToolFinished {
-                                    turn_id: id,
-                                    record: turn.tool_records[index].clone(),
-                                },
-                            );
-                            let public = controlled(
-                                access.project_result(&mut selection_reader, &specs, call, output, revision, result_budget),
-                                cancel.as_mut(), deadline,
-                            ).await?;
-                            let message = tool_result_message(
-                                id * 1024 + turn.context_messages.len() as u64,
-                                call,
-                                &public,
-                            );
-                            turn.context_messages.push(message.clone());
-                            messages.push(message);
-                        }
-                        cursor += wave_size;
-                        continue;
-                    }
-                    // Barrier or singleton path preserves the original
-                    // exact journal/tool events and portable E2 trace.
-                    let (call, tool, spec, dispatch) = batch[cursor].clone();
-                    let result_ceiling = self
-                        .tools
-                        .result_ceiling_of(&call.name)
-                        .ok_or(Error::Denied("tool result ceiling missing at dispatch"))?;
-                    let result_budget =
-                        per_tool_result_budget(fair_tool_output_bytes, result_ceiling)?;
-                    cursor += 1;
-                    selection_reader.revalidate()?; // account revocation also stops further paid/tool work
-                    let index = turn.tool_records.len();
-                    let record = ToolRecord {
-                        authored: None,
-                        call: call.clone(),
-                        effect: spec.effect.clone(),
-                        execution_site: self.tool_policy.execution_site.clone(),
-                        status: ToolStatus::Running,
-                        output: None,
-                    };
-                    let revision = revisions.get(&call.id).map(|(original, source, effect)| RevisionEvidence {
-                        original, revised: &call, spec, source, effect,
-                    });
-                    let reviewed = if let tool::NativeDispatch::Reviewed(approval) = dispatch {
-                        let grant = controlled(
-                            access.approve_native_call(approval, &mut selection_reader, &invocation_context, &call, revision),
-                            cancel.as_mut(), deadline,
-                        ).await?;
-                        Some((approval, grant))
-                    } else {
-                        None
-                    };
-                    // Tool intent cannot be executed or skipped out of order.
-                    portable_trace.push(portable_step(
-                        machine.prepare_tool(&call.id, portable_effect(&spec.effect)),
-                    )?);
-                    if let Some(j) = &self.journal {
-                        j.append(
-                            id,
-                            JournalEntry::ToolStarted {
-                                record: record.clone(),
-                                source: Some(crate::ToolSourceEvidence::from_source(
-                                    self.tools.source_of(&call.name).ok_or(
-                                        Error::Denied("Tool source missing before immutable intent"),
-                                    )?,
-                                )),
-                            },
-                        )
-                        .await?;
-                    }
-                    // An unacknowledged intent is not a factual Tool record.
-                    // An ambiguous journal failure still fences recovery:
-                    // the immutable journal and final projection must agree.
-                    turn.tool_records.push(record);
-                    portable_trace.push(portable_step(machine.intent_recorded())?);
-                    notify(
-                        &sender,
-                        &mut on_event,
-                        AgentEvent::ToolStarted {
-                            turn_id: id,
-                            record: turn.tool_records[index].clone(),
-                        },
-                    )?;
-                    let token = CancellationToken::new();
-                    let guard = CancelOnDrop(token.clone());
-                    let tool_deadline = deadline.min(Instant::now() + self.tool_policy.timeout);
-                    let mut result_budget = result_budget;
-                    let entry = async |reader: &mut SelectionReader| {
-                            // An acknowledged intent is not a grant to enter Tool code.
-                            access.check(reader).await?;
-                            access.check_tool(&call.name, revision)?;
-                            if let Some((_, grant)) = &reviewed {
-                                self.binding_authority.revalidate(&identity.actor, grant.binding())?;
-                            }
-                            portable_trace.push(portable_step(machine.start_effect(true))?);
-                            Ok::<ToolContext, Error>(ToolContext {
-                                    actor: identity.actor.clone(),
-                                    turn_id: id,
-                                    call_id: call.id.clone(),
-                                    source: self
-                                        .tools
-                                        .source_of(&call.name)
-                                        .ok_or(Error::Denied("tool source missing at dispatch"))?
-                                        .clone(),
-                                    effect: self
-                                        .tools
-                                        .effect_of(&call.name)
-                                        .ok_or(Error::Denied("tool effect missing at dispatch"))?
-                                        .clone(),
-                                    execution_site: self.tool_policy.execution_site.clone(),
-                                    cancellation: token,
-                                    result_budget_bytes: result_budget,
-                                    identity: identity.clone(),
-                                    scope: invocation_context.scope.clone(),
-                                    execution_owner: self.execution_binding.clone(),
-                                    execution_scope: self.execution_scope.clone(),
-                                    live_step_gate: step_gate.map(|gate| gate.shared_gate()).transpose()?,
-                                })
-                    };
-                    let output = if let tool::NativeDispatch::Authored(scope) = &dispatch {
-                        match controlled(entry(&mut selection_reader), cancel.as_mut(), tool_deadline).await {
-                            Ok(context) => {
-                                let mut read = NativeReadPort::new(
-                                    &access, scope, &call, context.clone(), &mut selection_reader,
-                                    &mut machine,
-                                    &mut portable_trace, &mut turn.tool_records, &sender, &mut on_event,
-                                    tool_deadline, result_budget,
-                                )?;
-                                let output = controlled(
-                                    tool.execute_with_read(context, &call.arguments, &mut read),
-                                    cancel.as_mut(), tool_deadline,
-                                ).await;
-                                // Callback authority ends before draining a durable child receipt.
-                                guard.0.cancel();
-                                let (output, budget) = read.finish(output).await?;
-                                result_budget = budget;
-                                output
-                            }
-                            Err(error) => Err(error),
-                        }
-                    } else {
-                        controlled(async {
-                            let context = entry(&mut selection_reader).await?;
-                            if let Some(worker) = &mut residence {
-                                worker.execute(&self.binding_authority, tool.as_ref(), context, &call).await
-                            } else if reviewed.is_some() || (context.effect == ToolEffect::Write
-                                && self.frozen_harness.as_ref().is_none_or(|h| h.toolset.is_some())
-                                && self.journal.is_some() && context.source.is_trusted_host()
-                                && self.tools.claim_route_of(&call.name).is_none())
-                            {
-                                let port = NativeToolCall {
-                                    context, access: &access, reader: &mut selection_reader,
-                                    call: &call, revision, deadline: tool_deadline,
-                                    approved: reviewed.as_ref().map(|(_, grant)| (tool.as_ref(), grant)),
-                                };
-                                if let Some((approval, _)) = &reviewed {
-                                    approval.execute_approved(port, &call.arguments).await
-                                } else {
-                                    tool.execute_write(port, &call.arguments).await
-                                }
-                            } else {
-                                tool.execute(context, &call.arguments).await
-                            }
-                        }, cancel.as_mut(), tool_deadline).await
-                    };
-                    drop(guard);
-                    match output {
-                        Ok(output) => {
-                            output.validate_with_limit(result_ceiling)?;
-                            let output = output.bounded(result_budget)?;
-                            portable_trace.push(portable_step(machine.settle_effect())?);
-                            turn.tool_records[index].status = if output.is_error {
-                                ToolStatus::Failed
-                            } else {
-                                ToolStatus::Succeeded
-                            };
-                            turn.tool_records[index].output = Some(output.clone());
-                            if let Some(j) = &self.journal {
-                                j.append(
-                                    id,
-                                    JournalEntry::ToolFinished {
-                                        record: turn.tool_records[index].clone(),
-                                    },
-                                )
-                                .await?;
-                            }
-                            portable_trace.push(portable_step(machine.receipt_recorded())?);
-                            if let Some(worker) = &mut residence {
-                                controlled(worker.receipted(), cancel.as_mut(), deadline).await?;
-                            }
-                            let _ = notify(
-                                &sender,
-                                &mut on_event,
-                                AgentEvent::ToolFinished {
-                                    turn_id: id,
-                                    record: turn.tool_records[index].clone(),
-                                },
-                            );
-                            let public = controlled(
-                                access.project_result(&mut selection_reader, &specs, &call, output, revision, result_budget),
-                                cancel.as_mut(), deadline,
-                            ).await?;
-                            let message = tool_result_message(
-                                id * 1024 + turn.context_messages.len() as u64,
-                                &call,
-                                &public,
-                            );
-                            turn.context_messages.push(message.clone());
-                            messages.push(message);
-                        }
-                        Err(e) => {
-                            turn.tool_records[index].status = ToolStatus::Interrupted;
-                            if let Some(j) = &self.journal {
-                                j.append(
-                                    id,
-                                    JournalEntry::ToolFinished {
-                                        record: turn.tool_records[index].clone(),
-                                    },
-                                )
-                                .await?;
-                            }
-                            let _ = notify(
-                                &sender,
-                                &mut on_event,
-                                AgentEvent::ToolFinished {
-                                    turn_id: id,
-                                    record: turn.tool_records[index].clone(),
-                                },
-                            );
-                            return Err(e);
-                        }
-                    }
-                }
-                if turn
-                    .context_messages
-                    .iter()
-                    .map(Message::context_bytes)
-                    .sum::<usize>()
-                    > tool::MAX_TRACE_BYTES
-                {
-                    return Err(Error::Limit("tool trace budget reached"));
-                }
-                if !turn.answer.is_empty() {
-                    if turn.answer.len() + 2 > answer_limit {
-                        return Err(Error::Limit("response text limit reached"));
-                    }
-                    turn.answer.push_str("\n\n");
-                    if emit_deltas {
-                        notify(
-                            &sender,
-                            &mut on_event,
-                            AgentEvent::Delta {
-                                turn_id: id,
-                                text: "\n\n".into(),
-                            },
-                        )?;
-                    }
-                }
-            }
-            Err(Error::Limit(
-                "model/tool loop limit reached; no automatic continuation",
-            ))
-        }
-        .await;
-        let execution = match (execution, &mut residence) {
-            (Ok(()), Some(worker)) => {
-                controlled(worker.finish(&turn), cancel.as_mut(), deadline).await
-            }
-            (result, _) => result,
+        let final_content = generation::Content::default();
+        let portable_trace = Vec::<PortableEvent>::new();
+        let provider_attempt_ordinal = 0u32;
+        let journaled_authority_segment: Option<crate::AuthoritySegment> = None;
+        let sources = Vec::new();
+        let mut ports = services::Services {
+            agent: self,
+            id,
+            prompt,
+            step_gate,
+            options,
+            prior,
+            deadline,
+            emit_deltas,
+            answer_limit,
+            on_event,
+            sender,
+            active_selection,
+            identity,
+            selection_reader,
+            sink_reader,
+            journaled_authority_segment,
+            tool_checks,
+            tool_declarations,
+            messages,
+            specs,
+            initial_context,
+            round_tools,
+            project_retry,
+            project_tools,
+            retry_grants,
+            turn,
+            final_content,
+            sources,
+            machine,
+            portable_trace,
+            provider_attempt_ordinal,
+            residence,
+            proposal: None,
+            admitted: None,
         };
+        let execution = ports.serve(cancel.as_mut()).await;
+        let services::Services {
+            mut turn,
+            final_content,
+            mut portable_trace,
+            mut machine,
+            sources,
+            active_selection,
+            messages,
+            specs,
+            residence,
+            ..
+        } = ports;
         let residence_lost = stopped
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled);

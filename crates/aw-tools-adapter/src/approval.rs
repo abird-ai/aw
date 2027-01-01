@@ -123,6 +123,12 @@ impl ReviewedTool {
     }
 }
 
+fn write_base(ctx: &ToolContext) -> aw_agent_core::Result<Option<(u64, [u8; 32])>> {
+    RESPONDER
+        .try_with(|responder| responder.take_write_base(ctx))
+        .map_err(|_| Error::Denied("native write review unavailable"))?
+}
+
 impl NativeToolApproval for ReviewedTool {
     fn approve<'a>(
         &'a self,
@@ -162,9 +168,7 @@ impl NativeToolApproval for ReviewedTool {
             match &self.tool {
                 Reviewed::Bash(tool, _) => tool.execute(context, arguments).await,
                 Reviewed::Write(tool) => {
-                    let base = RESPONDER
-                        .try_with(|responder| responder.take_write_base(&context))
-                        .map_err(|_| Error::Denied("native write review unavailable"))??;
+                    let base = write_base(&context)?;
                     tool.execute_with_base(context, arguments, base).await
                 }
             }
@@ -173,6 +177,34 @@ impl NativeToolApproval for ReviewedTool {
 }
 
 impl Tool for ReviewedTool {
+    fn worker_binding(&self) -> Option<aw_agent_core::resident::WorkerBinding> {
+        self.tool.tool().worker_binding()
+    }
+
+    fn worker_preflight(&self, arguments: &Value) -> aw_agent_core::Result<()> {
+        self.validate(arguments)
+    }
+
+    fn worker_write<'a>(
+        &'a self,
+        call: NativeToolCall<'a>,
+        arguments: &'a Value,
+        request: &'a Value,
+    ) -> JournalFuture<'a, Value> {
+        Box::pin(async move {
+            let context = call.into_approved_context(self, arguments)?;
+            self.require_local(&context.execution_site)?;
+            context.check_cancellation()?;
+            match &self.tool {
+                Reviewed::Bash(tool, _) => tool.worker_effect(context, arguments, request).await,
+                Reviewed::Write(tool) => {
+                    let base = write_base(&context)?;
+                    tool.publish(context, arguments, request, base).await
+                }
+            }
+        })
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }

@@ -331,8 +331,11 @@ impl aw_agent_core::Tool for FilesystemTool {
         direct_request(self.tool, arguments, self.limits).map(drop)
     }
 
+    fn worker_wave(&self) -> bool {
+        true
+    }
+
     fn worker_binding(&self) -> Option<aw_agent_core::resident::WorkerBinding> {
-        self.root.as_ref()?;
         resident::binding(self.tool, self.limits)
     }
 
@@ -344,11 +347,10 @@ impl aw_agent_core::Tool for FilesystemTool {
     ) -> aw_agent_core::JournalFuture<'a, Value> {
         Box::pin(async move {
             let source = aw_agent_core::ToolSource::trusted_host();
-            if request != arguments
-                || self.tool.action() != Action::Read
-                || ctx.effect != ToolEffect::Read
-                || ctx.source != source
-            {
+            if self.tool.action() != Action::Read {
+                return self.publish(ctx, arguments, request, None).await;
+            }
+            if request != arguments || ctx.effect != ToolEffect::Read || ctx.source != source {
                 return Err(Error::Denied("unapproved native read request"));
             }
             ctx.check_cancellation()?;
@@ -382,6 +384,27 @@ impl aw_agent_core::Tool for FilesystemTool {
 }
 
 impl FilesystemTool {
+    pub(super) async fn publish(
+        &self,
+        ctx: ToolContext,
+        arguments: &Value,
+        request: &Value,
+        reviewed: Option<(u64, [u8; 32])>,
+    ) -> Result<Value> {
+        if arguments != request
+            || self.tool.action() == Action::Read
+            || ctx.effect != ToolEffect::Write
+            || ctx.source != aw_agent_core::ToolSource::trusted_host()
+        {
+            return Err(Error::Denied("unapproved native publication"));
+        }
+        ctx.check_cancellation()?;
+        if let Some(gate) = &ctx.live_step_gate {
+            gate.allow_tool(self.tool.name(), &ctx.source, &ctx.effect)?;
+        }
+        resident::receipt(self.execute_with_base(ctx, arguments, reviewed).await?)
+    }
+
     pub(super) fn execute_with_base<'a>(
         &'a self,
         ctx: ToolContext,

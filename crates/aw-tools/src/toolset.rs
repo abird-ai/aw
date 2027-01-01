@@ -29,7 +29,8 @@ impl Default for GrepProfile {
 use crate::budget::RawPageBytes;
 
 /// Limits for compact Job interfaces; a host may choose stricter defaults.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobProfile {
     pub get_tail_default: usize,
     pub get_tail_max: usize,

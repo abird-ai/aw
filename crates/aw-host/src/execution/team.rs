@@ -11,12 +11,10 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
 };
 use tokio::{
     process::Command,
     sync::{mpsc, oneshot},
-    time::timeout,
 };
 
 /// Trusted, finite compute only. Install the implementation in the worker image;
@@ -74,7 +72,9 @@ impl Team {
         let lanes = worker.thread_count();
         let sandboxed = match worker.kind() {
             WorkerKind::Threaded => {
+                let permit = super::broker::reserve(lanes)?;
                 let queue = threads(lanes, move |call: Call| {
+                    let _capacity = &permit;
                     if let Some(call) = call.admit() {
                         let _ = call.reply.send(compute(&*handler, &call.request));
                     }
@@ -109,33 +109,18 @@ impl Team {
             return Err(Error::Unavailable("component sandbox requires Linux"));
         }
 
-        let mut child = Process::spawn(cmd).await?;
-        let bootstrap = async {
-            child.send(&[lanes as u8]).await?;
-            if child.recv().await? != ready(lanes, sandboxed) {
-                return Err(INVALID);
-            }
-            Ok(())
-        };
-        if let Err(error) = timeout(Duration::from_secs(10), bootstrap)
-            .await
-            .unwrap_or(Err(Error::Timeout))
-        {
-            child.stop().await?;
-            return Err(error);
-        }
-
         let (queue, calls) = mpsc::channel(lanes);
         let (shutdown, closed) = oneshot::channel();
-        tokio::spawn(async move {
-            // Dropping the receiver and pending replies fails every remaining
-            // waiter before cleanup. Never replay on a new generation.
-            tokio::select! {
-                _ = closed => {}
-                _ = drive(&mut child, calls, lanes) => {}
-            }
-            let _ = child.stop().await;
-        });
+        let bootstrap = super::broker::Bootstrap::Team(lanes, ready(lanes, sandboxed).into());
+        super::broker::start(cmd, bootstrap, move |child| {
+            Box::pin(async move {
+                tokio::select! {
+                    _ = closed => {}
+                    _ = drive(child, calls, lanes) => {}
+                }
+            })
+        })
+        .await?;
         Ok(Self {
             queue,
             _shutdown: Some(Arc::new(shutdown)),
@@ -170,7 +155,7 @@ impl Team {
 }
 
 fn ready(lanes: usize, sandboxed: bool) -> [u8; 4] {
-    [b'R', 1, sandboxed as u8, lanes as u8]
+    [b'R', 2, sandboxed as u8, lanes as u8]
 }
 
 fn take_id(frame: &mut Vec<u8>) -> Result<u64> {
@@ -291,7 +276,10 @@ pub fn serve(sandboxed: bool, handler: Arc<dyn Handler>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::Notify;
+    use tokio::{
+        sync::Notify,
+        time::{timeout, Duration},
+    };
 
     struct Gate {
         entered: Notify,
