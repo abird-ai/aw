@@ -17,6 +17,7 @@ native-ui = ["dep:aw-ui-extension"]
 routing = ["dep:aw-routing"]
 
 [dependencies]
+aw-control = { version = "=0.17.0", path = "../aw-control", default-features = false, features = ["json"] }
 aw-resources = { path = "../aw-resources", version = "=0.17.0" }
 chrono = { version = "=0.4.45", default-features = false }
 aw-tools = { version = "=0.17.0", path = "../aw-tools", default-features = false, features = ["prompt-image"], optional = true }

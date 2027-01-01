@@ -2,26 +2,10 @@
 
 use core::num::NonZeroUsize;
 
-/// Exact compact JSON size without allocating an encoded copy.
+/// Exact compact JSON size, keeping the Tools overflow error distinct.
 pub fn json_len(value: &(impl serde::Serialize + ?Sized)) -> serde_json::Result<usize> {
-    #[derive(Default)]
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(buf.len())
-                .ok_or_else(|| std::io::Error::other("JSON size overflow"))?;
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count::default();
-    serde_json::to_writer(&mut count, value)?;
-    Ok(count.0)
+    aw_control::json::size_within(value, usize::MAX)?
+        .ok_or_else(|| serde_json::Error::io(std::io::Error::other("JSON size overflow")))
 }
 
 /// Raw payload bytes requested from a retained page.

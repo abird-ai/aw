@@ -213,6 +213,7 @@ name = "aw-agent-core"
 version = "0.17.0"
 dependencies = [
  "aw-agent-kernel",
+ "aw-control",
  "aw-embedded-example",
  "aw-resources",
  "aw-routing",

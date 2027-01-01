@@ -2,8 +2,13 @@
 //!
 //! The default crate has no dependencies. The opt-in `wire` feature adds
 //! transport-neutral JSON value types, with no Store, runtime, or transport.
-#[cfg(feature = "wire")]
+#[cfg(feature = "json")]
 mod bounded_json;
+/// Compact JSON sizing and encoding, independent of the wire protocol.
+#[cfg(feature = "json")]
+pub mod json {
+    pub use super::bounded_json::{size, size_within, to_vec};
+}
 #[cfg(feature = "wire")]
 pub use bounded_json::encoded_size as bounded_json_size;
 #[cfg(feature = "schema")]
