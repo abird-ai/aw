@@ -1,4 +1,5 @@
 mod delegated;
+mod worker;
 
 use super::*;
 use aw_agent_core::input_history::RestoredInputs;
@@ -1279,6 +1280,7 @@ impl SessionHandle {
         &self,
         input: TurnAdmission,
         bindings: TurnAdmissionBindings,
+        worker: Option<Arc<worker::WorkerTurn>>,
     ) -> Result<AdmittedInputSource> {
         let start = input.start();
         let source =
@@ -1784,7 +1786,20 @@ impl SessionHandle {
         ))?;
         let next = branch_in(&tx, &self.session, &b.id)?;
         crate::agent_owner::changed(&tx, agent)?;
-        db(tx.commit())?;
+        if let Some(worker) = worker {
+            worker.commit_begin(
+                tx,
+                &b,
+                writer.writer_epoch,
+                start,
+                identity_json,
+                run,
+                node,
+                receipt,
+            )?;
+        } else {
+            db(tx.commit())?;
+        }
         self.store.signal_event_wake();
         if let Some(proof) = queue_execution {
             proof.committed();
@@ -2585,7 +2600,7 @@ impl SessionHandle {
             // it records already-attempted work, not permission for another action.
             // The result/attempt fact commits before the branch attachment CAS so a
             // crash cannot erase a paid provider result.
-            persist_finish_in(&tx, &run, turn, false, failure, updates)?;
+            persist_finish_in(&tx, &run, turn, None, failure, updates)?;
             crate::agent_owner::changed(
                 &tx,
                 crate::agent_owner::AgentKey::new(&self.session, &cursor.id),
@@ -3047,8 +3062,9 @@ impl TurnJournal for SessionHandle {
             if input.retry_projection().is_some() && !this.wants_retry_projection() {
                 return Err(Error::Denied("opening comparison requires its retry owner"));
             }
+            let worker = worker::WorkerTurn::current(&this, input.start().turn_id)?;
             let bindings = this.take_turn_bindings()?;
-            tokio::task::spawn_blocking(move || this.begin_sync(input, bindings))
+            tokio::task::spawn_blocking(move || this.begin_sync(input, bindings, worker))
                 .await
                 .map_err(|_| Error::Storage("journal worker failed"))?
         })
@@ -3568,14 +3584,21 @@ pub(crate) fn native_control_editor_in(
     Ok(editor)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    OwnerRestart,
+    WorkerLoss,
+}
+
 fn persist_finish_in(
     c: &Connection,
     run: &str,
     mut turn: Turn,
-    recovered: bool,
+    recovery: Option<Recovery>,
     failure: Option<aw_agent_core::retry::FailureEvidence>,
     updates: &[InputUpdate],
 ) -> Result<()> {
+    let recovered = recovery.is_some();
     super::types::validate_turn(&turn)?;
     let (session,branch,prompt_node,identity,possible,operation,attempt_no,source_head,source_revision):(String,String,String,String,i64,String,u32,String,u64)=db(c.query_row("SELECT session_id,branch_id,prompt_node,identity_json,possible_effect,operation_id,attempt_no,produced_from_head,produced_from_revision FROM runs WHERE id=?1 AND status='running'",[run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))))?;
     let who: aw_agent_core::InvocationIdentity = decode(&identity)?;
@@ -3839,6 +3862,7 @@ fn persist_finish_in(
             failure.is_some_and(|e| e.temporary())
         };
         let auto_retry = autonomous
+            && recovery != Some(Recovery::WorkerLoss)
             && (saved_tools || (original_step && (refused || policy.retry_unknown)))
             && remaining
             && !has_turn_options
@@ -3862,7 +3886,9 @@ fn persist_finish_in(
             "llm_unknown"
         };
         let severity = if inspect { "blocking" } else { "warning" };
-        let message = if uncertain_effect {
+        let message = if recovery == Some(Recovery::WorkerLoss) && uncertain_effect {
+            "The worker stopped after an external effect may have begun. Inspect and reconcile tool effects."
+        } else if uncertain_effect {
             "The process stopped after an external effect may have begun. Inspect and reconcile tool effects."
         } else if inspect {
             "The execution root requires inspection before retrying this operation."
@@ -3892,6 +3918,8 @@ fn persist_finish_in(
             "Usage may have occurred. No retry fits the original operation's elapsed time limit."
         } else if schedule {
             "Usage may have occurred. The autonomous retry policy has scheduled a new attempt."
+        } else if recovery == Some(Recovery::WorkerLoss) {
+            "The worker stopped. Usage may have occurred. No automatic retry is scheduled."
         } else if autonomous {
             "Usage may have occurred. No automatic retry is scheduled."
         } else if failure.is_some() {
@@ -4250,6 +4278,59 @@ fn web_receipt_row(
     .transpose()
 }
 
+/// Only the caller can establish loss of the original execution owner.
+/// Both paths project the same immutable intent, result and usage receipts.
+fn interrupt_run_in(
+    c: &Connection,
+    run: &str,
+    session: &str,
+    turn_id: u64,
+    prompt_node: &str,
+    identity: &str,
+    possible: bool,
+    recovery: Recovery,
+) -> Result<()> {
+    let identity: InvocationIdentity = decode(identity)?;
+    let prompt = node_in(c, session, prompt_node)?.payload["prompt"]
+        .as_str()
+        .ok_or(Error::Storage("missing admitted prompt"))?
+        .to_owned();
+    let original = original_run_receipts(c, run)?;
+    let reason = match recovery {
+        Recovery::OwnerRestart => {
+            "owner stopped before final settlement; recorded intent recovered, no action replayed"
+        }
+        Recovery::WorkerLoss => {
+            "worker lost before final settlement; recorded intent recovered, no action replayed"
+        }
+    };
+    let turn = Turn {
+        id: turn_id,
+        prompt,
+        answer: original.assistant_text,
+        model: identity.model,
+        profile: identity.account_id,
+        outcome: Outcome::Failed,
+        meta: None,
+        error: Some(reason.into()),
+        actor: Some(identity.actor.clone()),
+        tool_records: original.tool_records,
+        invocations: original.invocations,
+        context_messages: Vec::new(),
+        needs_reconciliation: possible,
+    };
+    persist_finish_in(c, run, turn, Some(recovery), None, &[])?;
+    attach_settled_run(c, run)?;
+    audit(
+        c,
+        session,
+        &identity.actor,
+        "run.recovered",
+        serde_json::json!({"run_id":run,"effects_unknown":possible}),
+    )?;
+    Ok(())
+}
+
 impl SessionStore {
     /// Run only after exclusive process ownership is acquired. Reconstruction
     /// never calls a model/tool, never guesses a successful result, and preserves
@@ -4312,23 +4393,15 @@ impl SessionStore {
             db(rows.collect::<rusqlite::Result<Vec<_>>>())?
         };
         for (run, session, branch, turn_id, prompt_node, identity, possible) in runs {
-            let identity: aw_agent_core::InvocationIdentity = decode(&identity)?;
-            let prompt = node_in(&tx, &session, &prompt_node)?.payload["prompt"]
-                .as_str()
-                .ok_or(Error::Storage("missing admitted prompt"))?
-                .to_owned();
-            let original = original_run_receipts(&tx, &run)?;
-            let turn=Turn{id:turn_id,prompt,answer:original.assistant_text,model:identity.model.clone(),profile:identity.account_id.clone(),outcome:Outcome::Failed,
-                meta:None,error:Some("owner stopped before final settlement; recorded intent recovered, no action replayed".into()),actor:Some(identity.actor.clone()),tool_records:original.tool_records,
-                invocations:original.invocations,context_messages:Vec::new(),needs_reconciliation:possible!=0};
-            persist_finish_in(&tx, &run, turn, true, None, &[])?;
-            attach_settled_run(&tx, &run)?;
-            audit(
+            interrupt_run_in(
                 &tx,
+                &run,
                 &session,
-                &identity.actor,
-                "run.recovered",
-                serde_json::json!({"run_id":run,"effects_unknown":possible!=0}),
+                turn_id,
+                &prompt_node,
+                &identity,
+                possible != 0,
+                Recovery::OwnerRestart,
             )?;
             changed_agents.insert((session, branch));
         }

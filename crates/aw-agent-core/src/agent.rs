@@ -346,6 +346,8 @@ impl AgentBuilder {
         let binding_authority = self.binding_authority.clone();
         binding_authority.publish(&tools, &self.tool_policy)?;
         Ok(Agent {
+            executor: None,
+            residence: resident::Slot::Idle,
             compaction: Default::default(),
             conversation: Arc::new(Conversation::new(self.options.system_prompt.clone())?),
             provider,
@@ -413,7 +415,7 @@ pub(crate) struct ToolDisclosure<'a> {
     access: &'a TurnAccess<'a>,
     scope: Option<&'a InvocationScope>,
     specs: &'a [ToolSpec],
-    retry_grants: Option<&'a [tool::CapturedToolGrant]>,
+    grants: Option<&'a [tool::CapturedToolGrant]>,
 }
 
 impl ToolDisclosure<'_> {
@@ -430,14 +432,8 @@ impl ToolDisclosure<'_> {
         for spec in self.specs {
             access.check_tool(&spec.name, None)?;
         }
-        if let Some(grants) = self.retry_grants {
-            for grant in grants {
-                grant.with_revalidated_binding(
-                    &agent.binding_authority,
-                    &access.identity.actor,
-                    || Ok(()),
-                )?;
-            }
+        if let Some(grants) = self.grants {
+            agent.check_tool_grants(&access.identity.actor, self.specs, grants)?;
         }
         Ok(())
     }
@@ -452,15 +448,6 @@ impl TurnAccess<'_> {
         records: &[ToolRecord],
     ) -> Result<ToolDisclosure<'a>> {
         let grants = grants.ok_or(Error::Denied("missing original Tool grants for retry"))?;
-        // Registration pins the immutable schema. A rebuilt projection must
-        // still declare exactly those registrations in their original order.
-        if specs.len() != grants.len()
-            || specs.iter().zip(grants).any(|(spec, grant)| {
-                spec.name != grant.binding().name || spec.effect != grant.binding().effect
-            })
-        {
-            return Err(Error::Denied("post-Tool retry declarations changed"));
-        }
         // A parent declaration does not cover an authored child's result.
         if records.iter().any(|record| {
             record.authored.is_some() || !specs.iter().any(|spec| spec.name == record.call.name)
@@ -471,7 +458,7 @@ impl TurnAccess<'_> {
             access: self,
             scope,
             specs,
-            retry_grants: Some(grants),
+            grants: Some(grants),
         };
         disclosure.revalidate()?;
         Ok(disclosure)
@@ -643,6 +630,8 @@ enum DefaultAccount {
 }
 
 pub struct Agent {
+    executor: Option<Arc<dyn resident::SessionExecutor>>,
+    residence: resident::Slot,
     pub(crate) compaction: crate::compaction::live::Live,
     conversation: Arc<Conversation>,
     provider: Arc<dyn Provider>,
@@ -671,6 +660,52 @@ pub struct Agent {
     last_portable_trace: Vec<PortableEvent>,
 }
 impl Agent {
+    /// Configure subsequent Turns. Never copy a live lease into another Agent.
+    pub fn set_session_executor(&mut self, executor: Option<Arc<dyn resident::SessionExecutor>>) {
+        self.residence = resident::Slot::Idle;
+        self.executor = executor;
+    }
+
+    pub fn session_executor(&self) -> Option<Arc<dyn resident::SessionExecutor>> {
+        self.executor.clone()
+    }
+
+    pub fn residence_lost(&self) -> bool {
+        self.residence.lost()
+    }
+
+    pub(crate) fn worker_tool(&self, spec: &ToolSpec) -> Result<resident::WorkerTool> {
+        let registration = self
+            .tools
+            .get(&spec.name)
+            .ok_or(Error::Denied("unregistered resident Tool"))?;
+        if !matches!(spec.effect, ToolEffect::Read | ToolEffect::Control)
+            || !registration.source.is_trusted_host()
+            || !matches!(
+                registration.native_dispatch()?,
+                tool::NativeDispatch::Ordinary
+            )
+            || self.tools.claim_route_of(&spec.name).is_some()
+        {
+            return Err(Error::Unavailable(
+                "unsupported Session worker Tool dispatch",
+            ));
+        }
+        let binding = registration
+            .tool
+            .worker_binding()
+            .ok_or_else(|| Error::Config(format!("{} has no Session worker factory", spec.name)))?;
+        Ok(resident::WorkerTool {
+            spec: spec.clone(),
+            ceiling: self
+                .tools
+                .result_ceiling_of(&spec.name)
+                .ok_or(Error::Denied("missing resident Tool ceiling"))?,
+            implementation: binding.implementation,
+            config: binding.config,
+        })
+    }
+
     pub fn builder(provider: Arc<dyn Provider>, options: AgentOptions) -> AgentBuilder {
         AgentBuilder {
             provider,
@@ -1183,6 +1218,14 @@ impl Agent {
     /// The current model, ToolPolicy resource snapshot and shared runtime lifecycles
     /// remain host configuration; no selected component identity or harness evidence is inherited.
     pub fn fresh_execution_identity(&self) -> Result<Self> {
+        if self
+            .tools
+            .tools
+            .values()
+            .any(|entry| entry.tool.agent_private())
+        {
+            return Err(Error::Denied("private Tool requires a fresh Agent binding"));
+        }
         self.options.validate()?;
         self.tool_policy.validate()?;
         crate::extension::validate_hooks(&self.hooks)?;
@@ -1191,6 +1234,8 @@ impl Agent {
             self.validate_context_program(program.as_ref())?;
         }
         Ok(Self {
+            executor: self.executor.clone(),
+            residence: resident::Slot::Idle,
             compaction: Default::default(),
             conversation: Arc::new(Conversation::new(self.options.system_prompt.clone())?),
             provider: self.provider.clone(),
@@ -1656,6 +1701,7 @@ impl Agent {
             ));
         }
         self.compaction.clear()?;
+        self.residence.retire();
         Arc::make_mut(&mut self.conversation).clear();
         self.last_portable_trace.clear();
         Ok(())
@@ -2041,6 +2087,11 @@ impl Agent {
                 .input_history()
                 .inherited(self.turns(), restored.turns());
         }
+        if matches!(self.residence, resident::Slot::Ready(_))
+            && (replaced || needs_reconciliation || !self.conversation.same_history(&restored))
+        {
+            self.residence.retire();
+        }
         self.conversation = Arc::new(restored);
         self.last_portable_trace.clear();
         self.needs_reconciliation = needs_reconciliation;
@@ -2080,7 +2131,7 @@ impl Agent {
         Ok(())
     }
     pub fn retryable_prompt(&self) -> Option<&str> {
-        if self.needs_reconciliation() {
+        if self.needs_reconciliation() || self.residence_lost() {
             None
         } else {
             self.conversation.retryable_prompt()
@@ -2519,6 +2570,27 @@ impl Agent {
             .collect()
     }
 
+    // Registration pins the schema. Rebuilt offers must still declare the
+    // same registrations in order, under their original authority generation.
+    fn check_tool_grants(
+        &self,
+        actor: &PrincipalId,
+        specs: &[ToolSpec],
+        grants: &[tool::CapturedToolGrant],
+    ) -> Result<()> {
+        if specs.len() != grants.len() {
+            return Err(Error::Denied("captured Tool declarations changed"));
+        }
+        for (spec, grant) in specs.iter().zip(grants) {
+            if spec.name != grant.binding().name || spec.effect != grant.binding().effect {
+                return Err(Error::Denied("captured Tool declarations changed"));
+            }
+            grant.require_registration(&self.tools)?;
+            grant.with_revalidated_binding(&self.binding_authority, actor, || Ok(()))?;
+        }
+        Ok(())
+    }
+
     async fn generate_inner<C, F>(
         &mut self,
         selected: &ProviderSelection,
@@ -2594,6 +2666,25 @@ impl Agent {
         };
         #[cfg(feature = "prompt-image")]
         let options = normalized.as_ref();
+        // Reject unsupported contracts before projection can run a host hook.
+        if let Some(executor) = &self.executor {
+            executor.check_binding(self.execution_binding())?;
+            self.residence.check()?;
+            if !options.is_empty()
+                || self.round_policy.is_some()
+                || self.revision_policy.is_some()
+                || !self.turn_hooks().is_empty()
+                || self.turn_context_program().is_some()
+                || self
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| j.retry_tool_turn().is_some())
+            {
+                return Err(Error::Unavailable(
+                    "Session worker does not support this Turn contract",
+                ));
+            }
+        }
         let mut tool_checks = active_selection.preflight_turn_options(options)?;
         let mut identity = active_selection.identity().clone();
         let mut selection_reader = active_selection.reader()?;
@@ -2655,6 +2746,43 @@ impl Agent {
             Some(j) => j.requires_output_gate().await?,
             None => false,
         };
+        // Bind the exact offer before journal admission or a paid request.
+        // Move the lease into this future: dropping an unfinished Turn cannot
+        // leave a live capability channel available to a later invocation.
+        let mut residence = if let Some(executor) = &self.executor {
+            let retained = self.residence.take()?;
+            let fresh = retained.is_none();
+            let mut worker = if let Some(worker) = retained {
+                self.check_tool_grants(&identity.actor, &specs, worker.grants())?;
+                worker
+            } else {
+                let grants = self.capture_tool_grants(&identity.actor, &specs)?;
+                resident::Residence::new(executor.as_ref(), grants)
+            };
+            let prepared = controlled(
+                worker.prepare(self, &prompt, &specs, fresh, &self.tool_policy),
+                cancel.as_mut(),
+                deadline,
+            )
+            .await;
+            if let Err(error) = prepared {
+                if !fresh {
+                    self.residence.settle(worker, false);
+                }
+                return Err(error);
+            }
+            Some(worker)
+        } else {
+            None
+        };
+        let stopped = residence.as_deref().map(resident::Residence::stopped);
+        let worker_cancel = stopped.as_ref().map(CancellationToken::cancelled);
+        tokio::pin!(worker_cancel);
+        let cancel = crate::cancellation::cancelled_with(
+            cancel.as_mut(),
+            worker_cancel.as_mut().as_pin_mut(),
+        );
+        tokio::pin!(cancel);
         let capture = self
             .journal
             .as_ref()
@@ -2665,13 +2793,19 @@ impl Agent {
             && context_projection.is_none();
         let project_tools = capture && Self::checkpoint_tools(&specs);
         // Missing retry evidence only disables post-Tool redispatch.
-        let retry_grants = if !specs.is_empty()
+        let retry_grants = if residence.is_none()
+            && !specs.is_empty()
             && (project_tools || self.options.retry.pre_dispatch_retries != 0)
         {
             self.capture_tool_grants(&identity.actor, &specs).ok()
         } else {
             None
         };
+        // Keep the Agent fenced if admission, paid work or settlement is
+        // abandoned. Only a rejected admission or a settled Turn clears it.
+        if residence.is_some() {
+            self.residence = resident::Slot::Fenced;
+        }
         let prior = self
             .journal
             .as_ref()
@@ -2741,6 +2875,12 @@ impl Agent {
             match journal.begin(admission).await {
                 Ok(admitted) => (admitted.0, project_retry),
                 Err(e) => {
+                    if !stopped
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        self.residence = resident::Slot::Idle;
+                    }
                     self.persistence_fault = matches!(e, Error::Storage(_));
                     return Err(e);
                 }
@@ -2785,6 +2925,9 @@ impl Agent {
                 },
             )?;
             'model_rounds: for round in 0..self.tool_policy.max_model_rounds {
+                if let Some(worker) = &mut residence {
+                    controlled(worker.model(), cancel.as_mut(), deadline).await?;
+                }
                 let mut refresh_offer = round > 0;
                 if let Some(gate) = step_gate {
                     // Prior effects have already been factually receipted.
@@ -2965,23 +3108,25 @@ impl Agent {
                     }
                     provider_attempt_ordinal += 1;
                     invocation_context.ordinal = provider_attempt_ordinal;
+                    let resident_grants = residence.as_deref().map(resident::Residence::grants);
+                    let grants = resident_grants.or(retry_grants.as_deref());
                     let tool_disclosure = if let Some(prior) = prior {
                         Some(access.retry_disclosure(
-                            invocation_context.scope.as_ref(), retry_grants.as_deref(), &specs, &prior.tool_records,
+                            invocation_context.scope.as_ref(), grants, &specs, &prior.tool_records,
                         )?)
                     } else if extra_used != 0 && !turn.tool_records.is_empty() {
                         Some(access.retry_disclosure(
                             invocation_context.scope.as_ref(),
-                            retry_grants.as_deref(),
+                            grants,
                             &specs,
                             &turn.tool_records,
                         )?)
-                    } else if round_tools.is_some() && !specs.is_empty() {
+                    } else if resident_grants.is_some() || (round_tools.is_some() && !specs.is_empty()) {
                         Some(ToolDisclosure {
                             access: &access,
                             scope: invocation_context.scope.as_ref(),
                             specs: &specs,
-                            retry_grants: None,
+                            grants: resident_grants,
                         })
                     } else {
                         None
@@ -3024,7 +3169,7 @@ impl Agent {
                             Some(self.tool_projection(&active_selection, &messages, &specs, prior)?)
                         } else if project_tools && round != 0
                             && access.retry_disclosure(invocation_context.scope.as_ref(),
-                                retry_grants.as_deref(), &specs, &turn.tool_records).is_ok() {
+                                grants, &specs, &turn.tool_records).is_ok() {
                             self.tool_projection(&active_selection, &messages, &specs, &turn).ok()
                         } else if project_retry && turn.context_messages.len() == 1 {
                             self.retry_projection_for_messages(&active_selection, &messages)
@@ -3185,6 +3330,9 @@ impl Agent {
                     j.append(id, JournalEntry::Assistant { message: recorded })
                         .await?;
                 }
+                if let Some(worker) = &mut residence {
+                    controlled(worker.reply(&assistant, reply.meta()), cancel.as_mut(), deadline).await?;
+                }
                 if !matches!(reply.finish(), crate::Finish::Calls(_)) {
                     let complete = matches!(reply.finish(), crate::Finish::Answer);
                     #[cfg(feature = "structured-output")]
@@ -3275,6 +3423,11 @@ impl Agent {
                 let all_declared = calls
                     .iter()
                     .all(|call| specs.iter().any(|spec| spec.name == call.name));
+                let worker_accepted = if let Some(worker) = &mut residence {
+                    controlled(worker.preflight(&calls[0]), cancel.as_mut(), deadline).await?
+                } else {
+                    true
+                };
                 let mut veto = match current_round {
                     Some((policy, entry)) if all_declared => {
                         entry.check(policy, Proposal::Calls(original)).err()
@@ -3305,8 +3458,12 @@ impl Agent {
                     ))?;
                     let tool = &registered.tool;
                     let spec = &registered.spec;
-                    if tool.validate(&call.arguments).is_err() {
-                        denied.insert(call.id.clone(), "invalid proposed tool arguments");
+                    if !worker_accepted {
+                        // The guest reports the failing IDs in model order below.
+                        continue;
+                    }
+                    if residence.is_none() && tool.validate(&call.arguments).is_err() {
+                        denied.insert(call.id.clone(), INVALID_ARGUMENTS);
                         continue;
                     }
                     let approval = controlled(
@@ -3366,7 +3523,7 @@ impl Agent {
                             (call.clone(), source.clone(), spec.effect.clone()),
                         );
                     }
-                    if tool.validate(&approved.arguments).is_err()
+                    if (residence.is_none() && tool.validate(&approved.arguments).is_err())
                         || !self.tools.allows_bound(
                             &identity.actor,
                             &self.tool_policy,
@@ -3402,19 +3559,27 @@ impl Agent {
                             .err();
                     }
                 }
-                if veto.is_some() || !denied.is_empty() {
+                if !worker_accepted || veto.is_some() || !denied.is_empty() {
                     portable_trace.push(portable_step(machine.reject_batch())?);
                     // Assistant is an ORIGINAL immutable provider proposal.
                     // A denial cannot rewrite or delete its tool-call IDs.
                     messages.push(assistant.clone());
                     turn.context_messages.push(assistant);
                     for call in calls {
-                        let reason = denied
-                            .get(&call.id)
-                            .copied()
-                            .unwrap_or("entire batch rejected before any effect");
-                        let output =
-                            ToolOutput::error(format!("ERROR: denied before execution ({reason})"));
+                        let reason = denied.get(&call.id).copied();
+                        let mut output = denied_output(reason.unwrap_or("entire batch rejected before any effect"));
+                        if let Some(worker) = &mut residence {
+                            let reported = controlled(worker.denial(call), cancel.as_mut(), deadline).await?;
+                            // The worker only owns argument validation. Never copy
+                            // an arbitrary denial message into durable history.
+                            if reported != output {
+                                let invalid = denied_output(INVALID_ARGUMENTS);
+                                if !all_declared || reason.is_some() || reported != invalid {
+                                    return Err(Error::Protocol("resident Tool denial mismatch"));
+                                }
+                                output = invalid;
+                            }
+                        }
                         let record = ToolRecord {
                             authored: None,
                             call: call.clone(),
@@ -3439,6 +3604,9 @@ impl Agent {
                                 deadline,
                             )
                             .await?;
+                        }
+                        if let Some(worker) = &mut residence {
+                            controlled(worker.receipted(), cancel.as_mut(), deadline).await?;
                         }
                         portable_trace.push(portable_step(machine.denial_recorded(&call.id))?);
                         turn.tool_records.push(record.clone());
@@ -3767,7 +3935,7 @@ impl Agent {
                         });
                     let read_size = aw_agent_kernel::turn::read_wave_len_iter(
                         effects,
-                        self.tool_policy.max_parallel_reads,
+                        if residence.is_some() { 1 } else { self.tool_policy.max_parallel_reads },
                     );
                     // Only an explicitly granted trusted Bash and the user's
                     // opt-in can honor the model's parallel=true preference.
@@ -4264,7 +4432,9 @@ impl Agent {
                     } else {
                         controlled(async {
                             let context = entry(&mut selection_reader).await?;
-                            if reviewed.is_some() || (context.effect == ToolEffect::Write
+                            if let Some(worker) = &mut residence {
+                                worker.execute(&self.binding_authority, tool.as_ref(), context, &call).await
+                            } else if reviewed.is_some() || (context.effect == ToolEffect::Write
                                 && self.frozen_harness.as_ref().is_none_or(|h| h.toolset.is_some())
                                 && self.journal.is_some() && context.source.is_trusted_host()
                                 && self.tools.claim_route_of(&call.name).is_none())
@@ -4306,6 +4476,9 @@ impl Agent {
                                 .await?;
                             }
                             portable_trace.push(portable_step(machine.receipt_recorded())?);
+                            if let Some(worker) = &mut residence {
+                                controlled(worker.receipted(), cancel.as_mut(), deadline).await?;
+                            }
                             let _ = notify(
                                 &sender,
                                 &mut on_event,
@@ -4380,6 +4553,27 @@ impl Agent {
             ))
         }
         .await;
+        let execution = match (execution, &mut residence) {
+            (Ok(()), Some(worker)) => {
+                controlled(worker.finish(&turn), cancel.as_mut(), deadline).await
+            }
+            (result, _) => result,
+        };
+        let residence_lost = stopped
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled);
+        // Never reinterpret a lost generation as a retryable provider timeout.
+        let execution = match execution {
+            Err(error)
+                if residence_lost
+                    && !matches!(error, Error::Storage(_) | Error::StorageDetail(_)) =>
+            {
+                Err(Error::Unavailable(
+                    "Session worker lost; no automatic replay",
+                ))
+            }
+            other => other,
+        };
         let failure = execution
             .as_ref()
             .err()
@@ -4474,9 +4668,18 @@ impl Agent {
         let AgentEvent::Finished { turn } = finished else {
             unreachable!()
         };
+        if let Some(worker) = residence {
+            self.residence.settle(worker, turn.can_advance_queue());
+        }
         Ok(Generation::new(turn, final_content))
     }
 }
+const INVALID_ARGUMENTS: &str = "invalid proposed tool arguments";
+
+fn denied_output(reason: &str) -> ToolOutput {
+    ToolOutput::error(format!("ERROR: denied before execution ({reason})"))
+}
+
 /// Mark and journal every *acknowledged* read intent interrupted, in model
 /// order. Called for failure before wave launch and cancellation/tool failure.
 /// Never synthesize an effect result or retry an old read.

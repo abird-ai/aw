@@ -16,7 +16,7 @@ pub enum Role {
     Assistant,
     Tool,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub id: u64,
     pub role: Role,
@@ -91,7 +91,7 @@ impl Message {
         Ok(bytes)
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InvocationRecord {
     pub ordinal: u32,
     pub identity: crate::InvocationIdentity,
@@ -152,7 +152,7 @@ pub enum Outcome {
     Incomplete,
     Failed,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
     pub id: u64,
     pub prompt: String,
@@ -433,6 +433,17 @@ impl Conversation {
         }
         Ok(())
     }
+    // Only the state restored by a resident, not host-only input attribution.
+    // A checkpoint, context edit or compaction need not consume a Turn ID.
+    pub(crate) fn same_history(&self, other: &Self) -> bool {
+        self.next_id == other.next_id
+            && self.compacted_through == other.compacted_through
+            && self.summary == other.summary
+            && self.summary_provenance_sha256 == other.summary_provenance_sha256
+            && self.context_blocks == other.context_blocks
+            && self.turns == other.turns
+    }
+
     pub fn history_state(&self, needs_reconciliation: bool) -> crate::HistoryState {
         crate::HistoryState {
             version: 2,
@@ -783,6 +794,16 @@ mod tests {
         assert_eq!(m.len(), 4);
         assert_eq!(m[1].content, "one");
         assert_eq!(m[2].content, "hello");
+
+        let mut checkpoint = c.history_state(false);
+        let restore = |state: &crate::HistoryState| {
+            Conversation::from_history("system".into(), state).unwrap()
+        };
+        assert!(c.same_history(&restore(&checkpoint)));
+        checkpoint.summary = Some("edited context".into());
+        let edited = restore(&checkpoint);
+        assert_eq!(edited.next_turn_id(), c.next_turn_id());
+        assert!(!c.same_history(&edited));
     }
     #[tokio::test]
     async fn failed_text_is_recorded_not_reused() {

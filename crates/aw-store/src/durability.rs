@@ -291,6 +291,50 @@ struct ScheduledAttempt {
     due: i64,
 }
 
+// A worker ticket proves the exact Run under the original writer lock. A
+// participant may have paid for it, so the journal owner is not its selector.
+pub(crate) fn cancel_worker_retry_in(c: &Connection, run: &str) -> Result<bool> {
+    let operation: Option<String> = db(c
+        .query_row(
+            "SELECT o.id FROM runs r
+         JOIN llm_operations o ON o.id=r.operation_id AND o.session_id=r.session_id
+         JOIN retry_schedules s ON s.operation_id=o.id AND s.next_attempt_no=r.attempt_no+1
+         WHERE r.id=?1 AND r.status='failed' AND o.state='retry_scheduled'
+           AND s.state IN ('scheduled','claimed')",
+            [run],
+            |row| row.get(0),
+        )
+        .optional())?;
+    let Some(operation) = operation else {
+        return Ok(false);
+    };
+    cancel_schedule_in(c, &operation)?;
+    Ok(true)
+}
+
+// Caller selected the pending attempt in the same write transaction.
+fn cancel_schedule_in(c: &Connection, operation: &str) -> Result<()> {
+    if db(c.execute(
+        "UPDATE retry_schedules SET state='cancelled',generation=generation+1,
+        claimed_by_client=NULL,claim_generation=NULL,updated_at=?2
+        WHERE operation_id=?1 AND generation<9223372036854775807",
+        params![operation, now()],
+    ))? != 1
+    {
+        return Err(Error::Limit("retry generation exhausted"));
+    }
+    db(c.execute(
+        "UPDATE llm_operations SET state='interrupted' WHERE id=?1",
+        [operation],
+    ))?;
+    db(c.execute(
+        "UPDATE recovery_hints SET state='dismissed',resolved_at=?2
+        WHERE operation_id=?1 AND kind='retry_scheduled' AND state='open'",
+        params![operation, now()],
+    ))?;
+    Ok(())
+}
+
 // The same Turn can be inspected or stopped until the next attempt is admitted.
 fn scheduled_attempt_in(
     c: &Connection,
@@ -2486,24 +2530,7 @@ impl SessionStore {
         };
         let key = crate::agent_owner::AgentKey::new(session, branch);
         let ScheduledAttempt { operation, .. } = scheduled_attempt_in(&tx, actor, key, turn)?;
-        if db(tx.execute(
-            "UPDATE retry_schedules SET state='cancelled',generation=generation+1,
-            claimed_by_client=NULL,claim_generation=NULL,updated_at=?2
-            WHERE operation_id=?1 AND generation<9223372036854775807",
-            params![operation, now()],
-        ))? != 1
-        {
-            return Err(Error::Limit("retry generation exhausted"));
-        }
-        db(tx.execute(
-            "UPDATE llm_operations SET state='interrupted' WHERE id=?1",
-            [&operation],
-        ))?;
-        db(tx.execute(
-            "UPDATE recovery_hints SET state='dismissed',resolved_at=?2
-            WHERE operation_id=?1 AND kind='retry_scheduled' AND state='open'",
-            params![operation, now()],
-        ))?;
+        cancel_schedule_in(&tx, &operation)?;
         crate::agent_owner::changed(&tx, key)?;
         self.commit_and_wake(tx)
     }

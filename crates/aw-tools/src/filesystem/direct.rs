@@ -533,7 +533,7 @@ fn discovery_page<B: SecuredFilesystem + ExplicitPathBackend>(
     options: discovery::Options<'_>,
     cancelled: &dyn Fn() -> bool,
     observed: Option<&mut Option<FileFact>>,
-) -> Result<Output, Error<B::Error>> {
+) -> Result<ReadWindow, Error<B::Error>> {
     let model = request::model_root(options.path);
     let resolved = if model.is_empty() {
         None
@@ -557,11 +557,7 @@ fn discovery_page<B: SecuredFilesystem + ExplicitPathBackend>(
     if let Some(slot) = observed {
         *slot = Some(FileFact::Listed(resolved.unwrap_or_default()));
     }
-    Ok(Output::query(
-        page.content,
-        page.next_offset.is_some(),
-        page.progress.incomplete(),
-    ))
+    Ok(ReadWindow::Discovery(page))
 }
 
 fn grep_backend_path<B: SecuredFilesystem + ExplicitPathBackend>(
@@ -632,6 +628,281 @@ pub enum FileFact {
     },
 }
 
+/// A single, bounded backend response. No resolved path or execution authority.
+pub enum ReadWindow {
+    Discovery(discovery::Page),
+    Grep(search::GrepPage),
+    Text(crate::read::Page),
+    Binary {
+        bytes: Vec<u8>,
+        total: u64,
+        truncated: bool,
+    },
+}
+
+/// Split a canonical read at the secured backend boundary. The capability
+/// owner and the renderer can prepare this independently from the same call.
+pub struct ReadPlan {
+    input: ReadInput,
+    result_bytes: usize,
+}
+
+enum ReadInput {
+    Ls(request::Ls),
+    Find(request::Find),
+    Grep(request::Grep, GrepLimits),
+    Text {
+        path: String,
+        request: crate::read::PageRequest,
+    },
+    Binary {
+        path: String,
+        format: BinaryFormat,
+        offset: u64,
+        limit: usize,
+        media_bytes: usize,
+        result_bytes: usize,
+    },
+}
+
+fn checked_limits<E>(limits: Limits, tool: super::schema::Tool) -> Result<Limits, Error<E>> {
+    limits.validate_for(tool).map_err(|error| match error {
+        Error::Invalid(reason) => Error::Invalid(reason),
+        Error::Limit(reason) => Error::Limit(reason),
+        _ => unreachable!("limit validation has no backend"),
+    })
+}
+
+impl ReadPlan {
+    pub fn new<E>(request: Request, limits: Limits) -> Result<Self, Error<E>> {
+        let limits = checked_limits(limits, request.tool())?;
+        Self::from_kind(request.into_kind(), limits)
+    }
+
+    fn from_kind<E>(kind: RequestKind, limits: Limits) -> Result<Self, Error<E>> {
+        let input = match kind {
+            RequestKind::Ls(args) => ReadInput::Ls(args),
+            RequestKind::Find(args) => ReadInput::Find(args),
+            RequestKind::Grep(args) => ReadInput::Grep(args, limits.grep_limits()),
+            RequestKind::Read(args) => ReadInput::Text {
+                path: args.path,
+                request: crate::read::PageRequest {
+                    line: args.line,
+                    lines: args.lines,
+                    byte: args.byte,
+                    cap: limits.read_data_bytes,
+                    numbered: args.numbered,
+                },
+            },
+            RequestKind::Bread(args) => {
+                let max = args.format.read_limit(limits.request.schema);
+                let limit = args
+                    .limit
+                    .unwrap_or_else(|| limits.binary_default_window.min(max));
+                if limit > max {
+                    return Err(Error::Limit("binary read limit exceeds configured ceiling"));
+                }
+                ReadInput::Binary {
+                    path: args.path,
+                    format: args.format,
+                    offset: args.offset,
+                    limit,
+                    media_bytes: limits.request.schema.binary_read_bytes,
+                    result_bytes: limits.binary_result_bytes,
+                }
+            }
+            _ => return Err(Error::Invalid("expected a filesystem read".into())),
+        };
+        Ok(Self {
+            input,
+            result_bytes: limits.result_bytes,
+        })
+    }
+
+    pub fn window_bytes(&self) -> usize {
+        match &self.input {
+            ReadInput::Text { request, .. } => request.cap,
+            ReadInput::Binary { limit, .. } => *limit,
+            ReadInput::Ls(_) | ReadInput::Find(_) | ReadInput::Grep(..) => self.result_bytes,
+        }
+    }
+
+    pub fn load<B>(
+        &self,
+        backend: &B,
+        cancelled: &dyn Fn() -> bool,
+        observed: Option<&mut Option<FileFact>>,
+    ) -> Result<ReadWindow, Error<B::Error>>
+    where
+        B: SecuredFilesystem + ExplicitPathBackend,
+    {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        match &self.input {
+            ReadInput::Ls(args) => {
+                let filter = Filter::compile(None, None, Kind::Any, None, None, None)
+                    .map_err(|reason| Error::Invalid(reason.into()))?;
+                discovery_page(
+                    backend,
+                    discovery::Options {
+                        backend_path: None,
+                        path: &args.path,
+                        depth: 1,
+                        hidden: args.hidden,
+                        gitignore: args.gitignore,
+                        filter: &filter,
+                        sort: args.sort,
+                        meta: &args.meta,
+                        offset: args.offset,
+                        limit: args.limit,
+                        basenames: true,
+                        output_bytes: self.result_bytes,
+                    },
+                    cancelled,
+                    observed,
+                )
+            }
+            ReadInput::Find(args) => {
+                let filter = args
+                    .filter()
+                    .map_err(|reason| Error::Invalid(reason.into()))?;
+                discovery_page(
+                    backend,
+                    discovery::Options {
+                        backend_path: None,
+                        path: &args.path,
+                        depth: args.depth.unwrap_or(MAX_WALK_DEPTH),
+                        hidden: args.hidden,
+                        gitignore: args.gitignore,
+                        filter: &filter,
+                        sort: args.sort,
+                        meta: &args.meta,
+                        offset: args.offset,
+                        limit: args.limit,
+                        basenames: false,
+                        output_bytes: self.result_bytes,
+                    },
+                    cancelled,
+                    None,
+                )
+            }
+            ReadInput::Grep(args, limits) => {
+                let options = args.options(*limits);
+                let backend_path = grep_backend_path(backend, options.path)?;
+                let page = search::grep(
+                    backend,
+                    GrepOptions {
+                        backend_path: Some(&backend_path),
+                        ..options
+                    },
+                    cancelled,
+                )
+                .map_err(grep_error)?;
+                Ok(ReadWindow::Grep(page))
+            }
+            ReadInput::Text { path, request } => {
+                let path = backend
+                    .resolve_content_path(path, false)
+                    .map_err(Error::Backend)?;
+                let page = backend
+                    .read_page(&path, *request, cancelled)
+                    .map_err(Error::Backend)?;
+                if let Some(slot) = observed.filter(|_| !page.io_fault) {
+                    *slot = Some(FileFact::Read(path));
+                }
+                Ok(ReadWindow::Text(page))
+            }
+            ReadInput::Binary {
+                path,
+                offset,
+                limit,
+                ..
+            } => {
+                let path = backend
+                    .resolve_content_path(path, false)
+                    .map_err(Error::Backend)?;
+                let (bytes, total, truncated) = backend
+                    .read_binary_window(&path, *offset, *limit, cancelled)
+                    .map_err(Error::Backend)?;
+                Ok(ReadWindow::Binary {
+                    bytes,
+                    total,
+                    truncated,
+                })
+            }
+        }
+    }
+
+    pub fn project<E>(self, window: ReadWindow) -> Result<Output, Error<E>> {
+        let result_bytes = self.result_bytes;
+        let query = |content: String, next: Option<usize>, incomplete, offset: usize, limit| {
+            if content.len() > result_bytes
+                || next.is_some_and(|n| n <= offset || n - offset > limit)
+            {
+                return Err(Error::Invalid("unexpected query page".into()));
+            }
+            Ok(Output::query(content, next.is_some(), incomplete))
+        };
+        match (self.input, window) {
+            (
+                ReadInput::Ls(request::Ls { offset, limit, .. })
+                | ReadInput::Find(request::Find { offset, limit, .. }),
+                ReadWindow::Discovery(page),
+            ) => query(
+                page.content,
+                page.next_offset,
+                page.progress.incomplete(),
+                offset,
+                limit,
+            ),
+            (ReadInput::Grep(args, _), ReadWindow::Grep(page)) => query(
+                page.content,
+                page.next_offset,
+                page.incomplete.any(),
+                args.offset,
+                args.limit,
+            ),
+            (ReadInput::Text { request, .. }, ReadWindow::Text(page))
+                if page.data.len() <= request.cap =>
+            {
+                Ok(Output::read(page, request.numbered))
+            }
+            (
+                ReadInput::Binary {
+                    path,
+                    format,
+                    offset,
+                    limit,
+                    media_bytes,
+                    result_bytes,
+                },
+                ReadWindow::Binary {
+                    bytes,
+                    total,
+                    truncated,
+                },
+            ) if bytes.len() <= limit => {
+                if format != BinaryFormat::Mcp {
+                    return fit_encoded_window(&path, &bytes, format, offset, total, result_bytes);
+                }
+                if truncated {
+                    return Err(Error::Limit(
+                        "format=mcp complete object exceeds configured read ceiling; use base64/hex byte windows",
+                    ));
+                }
+                let packet = MediaPacket::from_complete_bytes_with_limit(bytes, media_bytes)
+                    .map_err(|_| Error::Invalid("unsupported or oversized typed media".into()))?;
+                Ok(Output::new(
+                    Body::Media { path, packet },
+                    Status::new(Primary::Ok),
+                ))
+            }
+            _ => Err(Error::Invalid("unexpected read window".into())),
+        }
+    }
+}
+
 pub fn execute_observed<B>(
     backend: &B,
     request: Request,
@@ -650,103 +921,19 @@ where
     if reviewed.is_some() && request.tool() != super::schema::Tool::Write {
         return Err(Error::Invalid("review requires a text write".into()));
     }
-    let limits = limits
-        .validate_for(request.tool())
-        .map_err(|error| match error {
-            Error::Invalid(reason) => Error::Invalid(reason),
-            Error::Limit(reason) => Error::Limit(reason),
-            _ => unreachable!("limit validation has no backend"),
-        })?;
+    let limits = checked_limits(limits, request.tool())?;
     if cancelled() {
         return Err(Error::Cancelled);
     }
     match request.into_kind() {
-        RequestKind::Ls(args) => {
-            let filter = Filter::compile(None, None, Kind::Any, None, None, None)
-                .map_err(|reason| Error::Invalid(reason.into()))?;
-            discovery_page(
-                backend,
-                discovery::Options {
-                    backend_path: None,
-                    path: &args.path,
-                    depth: 1,
-                    hidden: args.hidden,
-                    gitignore: args.gitignore,
-                    filter: &filter,
-                    sort: args.sort,
-                    meta: &args.meta,
-                    offset: args.offset,
-                    limit: args.limit,
-                    basenames: true,
-                    output_bytes: limits.result_bytes,
-                },
-                cancelled,
-                observed,
-            )
-        }
-        RequestKind::Find(args) => {
-            let filter = args
-                .filter()
-                .map_err(|reason| Error::Invalid(reason.into()))?;
-            discovery_page(
-                backend,
-                discovery::Options {
-                    backend_path: None,
-                    path: &args.path,
-                    depth: args.depth.unwrap_or(MAX_WALK_DEPTH),
-                    hidden: args.hidden,
-                    gitignore: args.gitignore,
-                    filter: &filter,
-                    sort: args.sort,
-                    meta: &args.meta,
-                    offset: args.offset,
-                    limit: args.limit,
-                    basenames: false,
-                    output_bytes: limits.result_bytes,
-                },
-                cancelled,
-                None,
-            )
-        }
-        RequestKind::Grep(args) => {
-            let options = args.options(limits.grep_limits());
-            let backend_path = grep_backend_path(backend, options.path)?;
-            let page = search::grep(
-                backend,
-                GrepOptions {
-                    backend_path: Some(&backend_path),
-                    ..options
-                },
-                cancelled,
-            )
-            .map_err(grep_error)?;
-            Ok(Output::query(
-                page.content,
-                page.next_offset.is_some(),
-                page.incomplete.any(),
-            ))
-        }
-        RequestKind::Read(args) => {
-            let path = backend
-                .resolve_content_path(&args.path, false)
-                .map_err(Error::Backend)?;
-            let page = backend
-                .read_page(
-                    &path,
-                    crate::read::PageRequest {
-                        line: args.line,
-                        lines: args.lines,
-                        byte: args.byte,
-                        cap: limits.read_data_bytes,
-                        numbered: args.numbered,
-                    },
-                    cancelled,
-                )
-                .map_err(Error::Backend)?;
-            if let Some(slot) = observed.filter(|_| !page.io_fault) {
-                *slot = Some(FileFact::Read(path));
-            }
-            Ok(Output::read(page, args.numbered))
+        kind @ (RequestKind::Ls(_)
+        | RequestKind::Find(_)
+        | RequestKind::Grep(_)
+        | RequestKind::Read(_)
+        | RequestKind::Bread(_)) => {
+            let plan = ReadPlan::from_kind(kind, limits)?;
+            let window = plan.load(backend, cancelled, observed)?;
+            plan.project(window)
         }
         RequestKind::Write(args) => {
             let path = backend
@@ -830,49 +1017,6 @@ where
                     ))
                 }
                 Err(error) => operation_result::<B::Error>(Err(error)),
-            }
-        }
-        RequestKind::Bread(args) => {
-            let path = backend
-                .resolve_content_path(&args.path, false)
-                .map_err(Error::Backend)?;
-            let format_max = args.format.read_limit(limits.request.schema);
-            let limit = args
-                .limit
-                .unwrap_or_else(|| limits.binary_default_window.min(format_max));
-            if args.format == BinaryFormat::Mcp {
-                let (bytes, _, truncated) = backend
-                    .read_binary_window(&path, 0, limit, cancelled)
-                    .map_err(Error::Backend)?;
-                if truncated {
-                    return Err(Error::Limit(
-                        "format=mcp complete object exceeds configured read ceiling; use base64/hex byte windows",
-                    ));
-                }
-                let packet = MediaPacket::from_complete_bytes_with_limit(
-                    bytes,
-                    limits.request.schema.binary_read_bytes,
-                )
-                .map_err(|_| Error::Invalid("unsupported or oversized typed media".into()))?;
-                Ok(Output::new(
-                    Body::Media {
-                        path: args.path,
-                        packet,
-                    },
-                    Status::new(Primary::Ok),
-                ))
-            } else {
-                let (data, total, _) = backend
-                    .read_binary_window(&path, args.offset, limit, cancelled)
-                    .map_err(Error::Backend)?;
-                fit_encoded_window(
-                    &args.path,
-                    &data,
-                    args.format,
-                    args.offset,
-                    total,
-                    limits.binary_result_bytes,
-                )
             }
         }
         RequestKind::Bwrite(args) => {

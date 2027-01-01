@@ -41,6 +41,7 @@ use tokio::{
 
 mod launch;
 pub use launch::Launch;
+pub mod worker;
 
 pub const CAPTURE_HEAD: usize = 48 * 1024;
 pub const CAPTURE_TAIL: usize = 64 * 1024;

@@ -1,7 +1,7 @@
 //! Native filesystem tools over an explicit ambient or source capability.
 //! No ambient-root fallback, policy decisions or additional tool registry.
-use super::{platform_error, LocalToolLimits};
-use aw_agent_core::{Error, Result, ToolContext, ToolFuture, ToolOutput, ToolSpec};
+use super::{platform_error, resident, LocalToolLimits};
+use aw_agent_core::{Error, Result, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolSpec};
 use aw_platform::scoped_fs::ScopedError;
 use aw_tools::filesystem::{
     access::Action,
@@ -116,7 +116,7 @@ impl FileObserver {
 
 /// Transport-neutral canonical DL-150 schemas come from aw-tools;
 /// AW maps their access requirement into the original Agent effect type.
-fn core_spec(tool: Tool, limits: LocalToolLimits) -> ToolSpec {
+pub(super) fn core_spec(tool: Tool, limits: LocalToolLimits) -> ToolSpec {
     let core = aw_tools::toolset::Toolset::describe_filesystem_with_pages(
         tool,
         limits.schema,
@@ -146,7 +146,11 @@ pub(crate) fn parse_request(tool: Tool, value: &Value, limits: LocalToolLimits) 
 
 // Only direct reads carry an AW scheduler hint. Graph arguments go straight
 // to the shared parser; no metadata is stripped from a sealed node.
-fn direct_request(tool: Tool, value: &Value, limits: LocalToolLimits) -> Result<Request> {
+pub(super) fn direct_request(
+    tool: Tool,
+    value: &Value,
+    limits: LocalToolLimits,
+) -> Result<Request> {
     if let (true, Value::Object(args)) = (limits.schema.allows_parallel_hint(tool), value) {
         if let Some(hint) = args.get("parallel") {
             if !hint.is_boolean() {
@@ -259,19 +263,37 @@ pub(crate) fn direct_error(error: direct::Error<ScopedError>) -> Error {
 
 /// Translate a bounded, known user error to an ordinary tool result. An
 /// interrupted/uncertain mutator remains a journal-visible execution failure.
-fn tool_failure(outcome: Result<ToolOutput>, mutating: bool) -> Result<ToolOutput> {
-    match outcome {
-        Err(Error::Denied(reason)) | Err(Error::Limit(reason)) => {
-            Ok(ToolOutput::error(format!("fail {reason}")))
-        }
-        Err(Error::Io(_)) if mutating => Err(Error::Protocol(
+pub(super) fn failure_reason(error: Error, mutating: bool) -> Result<&'static str> {
+    match error {
+        Error::Denied(reason) | Error::Limit(reason) => Ok(reason),
+        Error::Io(_) if mutating => Err(Error::Protocol(
             "unknown commit; do not retry; inspect workspace",
         )),
-        Err(Error::Io(_)) => Ok(ToolOutput::error(
-            "fail file unavailable under the granted root",
-        )),
-        other => other,
+        Error::Io(_) => Ok("file unavailable under the granted root"),
+        other => Err(other),
     }
+}
+
+fn tool_failure(outcome: Result<ToolOutput>, mutating: bool) -> Result<ToolOutput> {
+    match outcome {
+        Ok(output) => Ok(output),
+        Err(error) => {
+            let reason = failure_reason(error, mutating)?;
+            Ok(ToolOutput::error(format!("fail {reason}")))
+        }
+    }
+}
+
+pub(super) fn project_output(
+    result: std::result::Result<direct::Output, direct::Error<ScopedError>>,
+    result_bytes: usize,
+    mutating: bool,
+) -> Result<ToolOutput> {
+    let projected = match result {
+        Ok(output) => direct_output(output, result_bytes),
+        Err(error) => Err(direct_error(error)),
+    };
+    tool_failure(projected, mutating)
 }
 
 /// A routed declaration has no ambient capability. Only its OperationRouter
@@ -309,6 +331,51 @@ impl aw_agent_core::Tool for FilesystemTool {
         direct_request(self.tool, arguments, self.limits).map(drop)
     }
 
+    fn worker_binding(&self) -> Option<aw_agent_core::resident::WorkerBinding> {
+        self.root.as_ref()?;
+        resident::binding(self.tool, self.limits)
+    }
+
+    fn worker_effect<'a>(
+        &'a self,
+        ctx: ToolContext,
+        arguments: &'a Value,
+        request: &'a Value,
+    ) -> aw_agent_core::JournalFuture<'a, Value> {
+        Box::pin(async move {
+            let source = aw_agent_core::ToolSource::trusted_host();
+            if request != arguments
+                || self.tool.action() != Action::Read
+                || ctx.effect != ToolEffect::Read
+                || ctx.source != source
+            {
+                return Err(Error::Denied("unapproved native read request"));
+            }
+            ctx.check_cancellation()?;
+            self.limits
+                .validate_for_core_tools(&[self.tool], false, false)?;
+            let gate = ctx.live_step_gate.clone();
+            // Only the admitted arguments and the owner's budgets select the window.
+            self.run_ambient(
+                ctx,
+                arguments,
+                move |prepared, root, cancelled, observed| {
+                    let name = prepared.request.tool().name();
+                    let (plan, _) = prepared.read_plan()?;
+                    if let Some(gate) = gate {
+                        gate.allow_tool(name, &source, &ToolEffect::Read)?;
+                    }
+                    let window = plan.load(root, cancelled, observed).map_err(direct_error);
+                    if cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    resident::encode_window(window)
+                },
+            )
+            .await
+        })
+    }
+
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         self.execute_with_base(ctx, arguments, None)
     }
@@ -321,35 +388,64 @@ impl FilesystemTool {
         arguments: &'a Value,
         reviewed: Option<(u64, [u8; 32])>,
     ) -> ToolFuture<'a> {
-        Box::pin(async move {
-            let root = self.root.as_ref().ok_or(Error::Denied(
-                "native tool requires its installed host route",
-            ))?;
-            let prepared = PreparedNativeRequest::new(self.tool, arguments, self.limits, &ctx)?;
-            let observer = FileObserver::current();
-            let call = observer.call(&ctx, root.as_ref());
-            let observe = call.is_some();
-            let (output, fact) = root
-                .worker(&ctx)?
-                .run_blocking(ctx, move |root, cancelled| {
-                    let mut fact = None;
-                    let output = prepared.execute_with_base(
-                        root.as_ref(),
-                        reviewed,
-                        cancelled,
-                        observe.then_some(&mut fact),
-                    )?;
-                    Ok((output, fact))
-                })
-                .await
-                .map_err(|_| {
-                    Error::Protocol("canonical filesystem worker failed; inspect workspace")
-                })??;
-            if let (Some(call), Some(fact)) = (call, fact.filter(|_| !output.is_error)) {
-                observer.emit(call, fact);
-            }
-            Ok(output)
-        })
+        Box::pin(self.run_ambient(
+            ctx,
+            arguments,
+            move |prepared, root, cancelled, mut observed| {
+                let output = prepared.execute_with_base(
+                    root,
+                    reviewed,
+                    cancelled,
+                    observed.as_deref_mut(),
+                )?;
+                if let Some(slot) = observed.filter(|_| output.is_error) {
+                    *slot = None;
+                }
+                Ok(output)
+            },
+        ))
+    }
+
+    async fn run_ambient<T: Send + 'static>(
+        &self,
+        ctx: ToolContext,
+        arguments: &Value,
+        run: impl FnOnce(
+                PreparedNativeRequest,
+                &aw_platform::scoped_fs::Root,
+                &dyn Fn() -> bool,
+                Option<&mut Option<direct::FileFact>>,
+            ) -> Result<T>
+            + Send
+            + 'static,
+    ) -> Result<T> {
+        let root = self.root.as_ref().ok_or(Error::Denied(
+            "native tool requires its installed host route",
+        ))?;
+        let prepared = PreparedNativeRequest::new(self.tool, arguments, self.limits, &ctx)?;
+        let observer = FileObserver::current();
+        let call = observer.call(&ctx, root.as_ref());
+        let observe = call.is_some();
+        let (output, fact) = root
+            .worker(&ctx)?
+            .run_blocking(ctx, move |root, cancelled| {
+                let mut fact = None;
+                let output = run(
+                    prepared,
+                    root.as_ref(),
+                    cancelled,
+                    observe.then_some(&mut fact),
+                )?;
+                Ok((output, fact))
+            })
+            .await
+            .map_err(|_| {
+                Error::Protocol("canonical filesystem worker failed; inspect workspace")
+            })??;
+        if let (Some(call), Some(fact)) = (call, fact) {
+            observer.emit(call, fact);
+        }
+        Ok(output)
     }
 }
 
@@ -418,6 +514,11 @@ impl PreparedNativeRequest {
         let result_bytes = ctx.result_budget(limits.native_result_bytes(tool))?;
         let limits = direct_limits(limits, result_bytes, &request);
         Ok(Self { request, limits })
+    }
+
+    pub(super) fn read_plan(self) -> Result<(direct::ReadPlan, usize)> {
+        let plan = direct::ReadPlan::new(self.request, self.limits).map_err(direct_error)?;
+        Ok((plan, self.limits.result_bytes))
     }
 
     /// The original Job's sealed semantic result budget, not its outer
@@ -492,10 +593,6 @@ impl PreparedNativeRequest {
             cancelled,
             observed,
         );
-        let projected = match result {
-            Ok(output) => direct_output(output, self.limits.result_bytes),
-            Err(error) => Err(direct_error(error)),
-        };
-        tool_failure(projected, mutating)
+        project_output(result, self.limits.result_bytes, mutating)
     }
 }

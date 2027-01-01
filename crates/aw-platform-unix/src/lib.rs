@@ -33,6 +33,10 @@ pub use process_projection::{
 pub use process_projection::{install_command_observer, observer_binding};
 pub mod pty_poll;
 pub use aw_tools_fs_unix::scoped_fs;
+#[cfg(target_os = "linux")]
+mod session_worker;
+#[cfg(target_os = "linux")]
+pub use session_worker::{confine_session_worker, prepare_session_worker};
 
 pub const FAMILY: &str = "unix";
 

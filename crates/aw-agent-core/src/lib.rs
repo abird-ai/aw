@@ -41,6 +41,7 @@ pub mod provider;
 /// Hosted immutable publication with explicitly owned concurrent readers.
 pub mod publication;
 mod registry;
+pub mod resident;
 pub mod retry;
 #[cfg(feature = "routing")]
 pub mod routing;

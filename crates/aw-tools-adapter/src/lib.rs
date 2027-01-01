@@ -35,6 +35,7 @@ pub mod media_port;
 pub mod native_filesystem;
 pub mod process;
 pub mod question;
+pub mod resident;
 mod shell;
 pub mod wait;
 #[cfg(target_os = "linux")]

@@ -12055,6 +12055,49 @@ async fn provider_credit_pause_keeps_unknown_spend_and_interactive_guidance() ->
 
 #[cfg(unix)]
 #[tokio::test]
+async fn worker_loss_after_finish_disarms_only_its_own_retry() -> Result<()> {
+    let temp = Temp::new();
+    let store = SessionStore::open(&temp.0)?;
+    let mut agent = Agent::builder(
+        Arc::new(Rejected::BeforeDispatch),
+        AgentOptions::new("fixture", "m"),
+    )
+    .build()?;
+    let actor = agent.actor().clone();
+    let (session, branch) = store.create(&actor, "worker", binding())?;
+    let (view, handle) = store.activate(&actor, &session.id, &branch.id)?;
+    let handle = handle.with_retry_policy(autonomous_retry_policy())?;
+    agent.load_history(view.history, Some(Arc::new(handle.clone())))?;
+    let ticket = handle.worker_turn(agent.next_turn_id(), None)?;
+    let first = ticket
+        .scope(agent.prompt("lost", pending(), |_| Ok(())))
+        .await?;
+    assert_eq!(first.outcome, Outcome::Failed);
+    let wait = handle.pending_retries(2)?.remove(0);
+    assert_eq!(wait.turn, first.id);
+    let other = agent.prompt("independent", pending(), |_| Ok(())).await?;
+    assert_eq!(handle.pending_retries(2)?.len(), 2);
+    let claim = handle
+        .claim_pending_retry(first.id, "worker-test", wait.due_at)?
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            ticket.settle_after_loss()?,
+            Some(aw_store::TurnStatus::Failed)
+        );
+        let pending = handle.pending_retries(2)?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].turn, other.id);
+    }
+    assert!(matches!(
+        store.abandon_retry_claim(&actor, &claim),
+        Err(Error::Conflict(_))
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn retry_settlement_honors_server_wait_and_holds_payment_and_stop() -> Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let temp = Temp::new();

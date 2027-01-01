@@ -613,7 +613,7 @@ async fn check_handler_model_release(
     data: &serde_json::Value,
 ) {
     use aw_agent_core::{
-        AccountDescriptor, Message, ModelCall, ModelFuture, ModelOutput, Provider, ProviderAccounts,
+        AccountDescriptor, ModelCall, ModelFuture, ModelOutput, Provider, ProviderAccounts,
     };
     struct NoInference;
     impl Provider for NoInference {

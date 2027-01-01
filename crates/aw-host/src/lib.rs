@@ -41,6 +41,7 @@ struct ResolvedDefinition {
     digest: String,
 }
 
+pub mod execution;
 #[cfg(feature = "harness")]
 pub mod harness;
 #[cfg(feature = "harness")]

@@ -378,6 +378,8 @@ impl AgentSessionController {
             .runtime
             .lock()
             .map_err(|_| Error::Storage("Actor runtime lock poisoned"))?;
+        // A replacement Runtime can reuse every public key, including a claimed Turn ID.
+        self.require_incarnation(&guard)?;
         f(&mut guard)
     }
     fn changed(&self) {
@@ -393,6 +395,45 @@ impl AgentSessionController {
             Ok(())
         })
     }
+
+    /// Owner only: this Actor's own residence was lost, not an external callback.
+    /// Pass the exact claimed Turn, or None only when idle. Revocation is local:
+    /// never wait for a durable writer or turn uncertainty into a receipt.
+    pub fn fence_lost_residence(&self, claimed_turn: Option<u64>) -> Result<()> {
+        self.with_runtime(|runtime| {
+            if let Some(turn) = claimed_turn {
+                let state = runtime
+                    .actor(&self.principal, self.actor, self.writer_epoch)?
+                    .state;
+                if state.terminal() && state != ActorState::Unknown {
+                    return Err(Error::Conflict("Actor already terminated"));
+                }
+                // Validate the exact claim before fencing; a dropped driver may
+                // already have marked it uncertain. Never remove or requeue it.
+                runtime.finish_claim(
+                    &self.principal,
+                    self.actor,
+                    self.writer_epoch,
+                    turn,
+                    false,
+                )?;
+            } else if runtime
+                .active_input(&self.principal, self.actor, self.writer_epoch)?
+                .is_some()
+            {
+                return Err(Error::Conflict("residence loss requires the claimed Turn"));
+            }
+            runtime.record_state(
+                &self.principal,
+                self.actor,
+                self.writer_epoch,
+                ActorState::Unknown,
+            )
+        })?;
+        self.changed();
+        Ok(())
+    }
+
     fn active_envelope<'r>(
         &self,
         runtime: &'r HostRuntime,
@@ -587,6 +628,7 @@ impl AgentSessionController {
         let evidence = evidence.into();
         self.verify_writer_fence()?;
         let result = self.with_runtime(|runtime| {
+            self.active_envelope(runtime)?;
             runtime.admit_authority_update_committed(
                 crate::runtime::AuthorityUpdateRequest {
                     principal: &self.principal,
@@ -938,7 +980,8 @@ impl AgentSessionController {
             return Ok(None);
         };
         let mut guard = ClaimGuard {
-            controller: self.clone(),
+            controller: self,
+            agent,
             turn_id,
             armed: true,
         };
@@ -950,7 +993,7 @@ impl AgentSessionController {
                 evidence.validate_identity(selected.identity())?;
             }
             (Some(selected), None) => {
-                let binding = agent.default_identity()?;
+                let binding = guard.agent.default_identity()?;
                 if selected.identity() != &binding {
                     return Err(Error::Denied(
                         "selected provider differs from legacy bound Agent identity",
@@ -968,6 +1011,7 @@ impl AgentSessionController {
         // The first checkpoint can already consume a steer. Bind the original
         // Input to the claim, never to whichever segment is current later.
         let source = self.input_source(turn_id, &claimed.authority_segment);
+        self.with_runtime(|runtime| guard.require_current(runtime))?;
         // No Runtime mutex is held during provider, tools, hooks or journal
         // awaits. Concurrent authenticated send/cancel/freeze/resume can run.
         let combined_cancel = async {
@@ -980,7 +1024,8 @@ impl AgentSessionController {
                 claimed.cancellation.cancelled().await;
             }
         };
-        let result = agent
+        let result = guard
+            .agent
             .prompt_with_step_gate(
                 selected,
                 (claimed.message.payload, source),
@@ -989,10 +1034,18 @@ impl AgentSessionController {
                 self,
             )
             .await;
+        let lost = guard.fence_if_lost()?;
         match result {
-            Ok(turn) if turn.id == turn_id => {
+            Ok(mut turn) if turn.id == turn_id => {
                 self.verify_writer_fence()?;
+                if lost {
+                    // Preserve the settled result and usage, not permission to
+                    // advance the queue or settle the uncertain Actor claim.
+                    turn.needs_reconciliation = true;
+                    return Ok(Some(turn));
+                }
                 self.with_runtime(|r| {
+                    guard.require_current(r)?;
                     r.finish_claim(
                         &self.principal,
                         self.actor,
@@ -1094,9 +1147,7 @@ impl AgentStepGate for AgentSessionController {
         }
         self.verify_writer_fence()?;
         self.with_runtime(|runtime| {
-            let budget = runtime
-                .envelope(&self.principal, self.actor, self.writer_epoch)?
-                .budget();
+            let budget = self.active_envelope(runtime)?.budget();
             if budget.max_children > limits.max_children || budget.max_depth > limits.max_depth {
                 return Err(Error::Denied(
                     "Actor Envelope exceeds frozen harness child/depth ceilings",
@@ -1140,17 +1191,7 @@ impl AgentStepGate for AgentSessionController {
         source: &crate::ToolSource,
         effect: &crate::ToolEffect,
     ) -> Result<()> {
-        self.verify_writer_fence()?;
-        self.with_runtime(|r| {
-            let env = r.envelope(&self.principal, self.actor, self.writer_epoch)?;
-            if crate::tool::envelope_permits_tool(env, name, source, effect) {
-                Ok(())
-            } else {
-                Err(Error::Denied(
-                    "Actor Envelope revoked or lacks exact tool authority",
-                ))
-            }
-        })
+        self.with_authorized_tool_commit(name, source, effect, &mut || Ok(()))
     }
     fn with_authorized_tool_commit(
         &self,
@@ -1163,7 +1204,7 @@ impl AgentStepGate for AgentSessionController {
         // The same Actor runtime mutex guards Envelope updates and Actor
         // release. Commit is synchronous and must not re-enter this controller.
         self.with_runtime(|runtime| {
-            let env = runtime.envelope(&self.principal, self.actor, self.writer_epoch)?;
+            let env = self.active_envelope(runtime)?;
             if !crate::tool::envelope_permits_tool(env, name, source, effect) {
                 return Err(Error::Denied(
                     "Actor Envelope revoked or lacks exact tool authority",
@@ -1180,15 +1221,16 @@ impl AgentStepGate for AgentSessionController {
     ) -> Result<()> {
         self.verify_writer_fence()?;
         self.with_runtime(|runtime| {
-            let env = runtime.envelope(&self.principal, self.actor, self.writer_epoch)?;
+            let env = self.active_envelope(runtime)?;
             if bindings.is_empty()
                 || bindings.iter().any(|binding| {
-                    !crate::tool::envelope_permits_tool(
-                        env,
-                        &binding.name,
-                        &binding.source,
-                        &binding.effect,
-                    )
+                    env.site() != binding.execution_site
+                        || !crate::tool::envelope_permits_tool(
+                            env,
+                            &binding.name,
+                            &binding.source,
+                            &binding.effect,
+                        )
                 })
             {
                 return Err(Error::Denied(
@@ -1235,14 +1277,40 @@ impl AgentStepGate for AgentSessionController {
         })
     }
 }
-struct ClaimGuard {
-    controller: AgentSessionController,
+struct ClaimGuard<'a> {
+    controller: &'a AgentSessionController,
+    agent: &'a mut Agent,
     turn_id: u64,
     armed: bool,
 }
-impl Drop for ClaimGuard {
+impl ClaimGuard<'_> {
+    fn fence_if_lost(&mut self) -> Result<bool> {
+        if !self.agent.residence_lost() {
+            return Ok(false);
+        }
+        self.controller.fence_lost_residence(Some(self.turn_id))?;
+        self.armed = false; // The exact claim is already retained as uncertain.
+        Ok(true)
+    }
+
+    // Check after host verification and again under the completion lock. A
+    // late factual Turn cannot settle a claim fenced during generation.
+    fn require_current(&self, runtime: &HostRuntime) -> Result<()> {
+        let c = self.controller;
+        if !runtime.has_active_turn(&c.principal, c.actor, c.writer_epoch, self.turn_id)?
+            || runtime
+                .actor(&c.principal, c.actor, c.writer_epoch)?
+                .state
+                .terminal()
+        {
+            return Err(Error::Conflict("Actor lost its current Turn claim"));
+        }
+        Ok(())
+    }
+}
+impl Drop for ClaimGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed && !matches!(self.fence_if_lost(), Ok(true)) {
             // The future may have been dropped during an in-flight paid call.
             // No receipt can be invented in Drop; retain Unknown for inspection.
             let _ = self.controller.with_runtime(|r| {
@@ -1343,6 +1411,9 @@ mod tests {
         let actor = runtime
             .bind_agent(&principal(), binding, None, spec, "root")
             .unwrap();
+        runtime
+            .record_state(&principal(), actor, epoch, ActorState::Running)
+            .unwrap();
         let shared = Arc::new(Mutex::new(runtime));
         (
             AgentSessionController::new(shared, principal(), actor, epoch).unwrap(),
@@ -1389,6 +1460,59 @@ mod tests {
     }
 
     #[test]
+    fn lost_or_replaced_actor_cannot_launch_or_commit_with_a_matching_envelope() {
+        let (controller, actor) = runtime_with_scope(false);
+        let gate = controller.shared_gate().unwrap();
+        let binding = ToolBindingSnapshot {
+            name: "count".into(),
+            registry_revision: 1,
+            authority_revision: 1,
+            source: crate::ToolSource::trusted_host(),
+            effect: ToolEffect::Read,
+            claim_route: None,
+            execution_site: "local".into(),
+        };
+        let denied = |gate: &dyn AgentStepGate| {
+            let mut illegal = || panic!("inactive Actor committed an effect");
+            assert!(gate
+                .allow_tool(&binding.name, &binding.source, &binding.effect)
+                .is_err());
+            assert!(gate
+                .with_authorized_tool_commit(
+                    &binding.name,
+                    &binding.source,
+                    &binding.effect,
+                    &mut illegal,
+                )
+                .is_err());
+            assert!(gate
+                .with_authorized_tool_commits(&[&binding], &mut illegal)
+                .is_err());
+        };
+        gate.with_authorized_tool_commits(&[&binding], &mut || Ok(()))
+            .unwrap();
+        controller.fence_lost_residence(None).unwrap();
+        denied(gate.as_ref());
+
+        let (replacement, same_key) = runtime_with_scope(false);
+        assert_eq!(actor, same_key);
+        std::mem::swap(
+            &mut *controller.runtime.lock().unwrap(),
+            &mut *replacement.runtime.lock().unwrap(),
+        );
+        denied(gate.as_ref());
+        assert!(controller.fence_lost_residence(None).is_err());
+        let current =
+            AgentSessionController::new(controller.runtime.clone(), principal(), actor, None)
+                .unwrap();
+        current.verify_current_binding().unwrap();
+        current
+            .with_runtime(|r| r.record_state(&principal(), actor, None, ActorState::Settled))
+            .unwrap();
+        denied(&current);
+    }
+
+    #[test]
     fn actor_runtime_release_serializes_with_exact_control_commit() {
         use aw_agent_kernel::actor::ActorState;
         use std::sync::mpsc;
@@ -1412,7 +1536,6 @@ mod tests {
                         committed_for_release.load(Ordering::SeqCst),
                         "Actor release cannot enter the runtime before authorized commit"
                     );
-                    runtime.record_state(&principal(), actor, None, ActorState::Running)?;
                     runtime.record_state(&principal(), actor, None, ActorState::Settled)?;
                     runtime.release(&principal(), actor, None)?;
                     released_for_release.store(true, Ordering::SeqCst);
@@ -2099,6 +2222,41 @@ mod tests {
             .is_none());
         assert_eq!(events.lock().unwrap().len(), 7);
     }
+    #[tokio::test]
+    async fn lost_residence_preserves_claim_and_pending_input_despite_late_success() {
+        let (ctrl, actor) = runtime_with_scope(false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut agent = Agent::builder(
+            Arc::new(EchoProvider(calls.clone())),
+            crate::AgentOptions::new("p", "m"),
+        )
+        .build()
+        .unwrap();
+        ctrl.send(input(actor, 1, 0, "paid"), 1).unwrap();
+        ctrl.send(input(actor, 2, 0, "pending"), 1).unwrap();
+        let result = ctrl
+            .run_once(&mut agent, |event| {
+                if let AgentEvent::Finished { turn } = event {
+                    assert!(ctrl.fence_lost_residence(None).is_err());
+                    assert!(ctrl.fence_lost_residence(Some(turn.id + 1)).is_err());
+                    ctrl.verify_current_binding().unwrap();
+                    ctrl.fence_lost_residence(Some(turn.id)).unwrap();
+                    assert!(ctrl.authority_segment(turn.id).is_err());
+                }
+                Ok(())
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(agent.turns()[0].answer, "paid");
+        assert_eq!(ctrl.active().unwrap().unwrap().id, 1);
+        ctrl.discard_after_inspection(&mut agent, "inspected original result")
+            .await
+            .unwrap();
+        assert!(ctrl.run_once(&mut agent, |_| Ok(())).await.is_err());
+        assert_eq!(ctrl.pending().unwrap(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn dropped_runner_marks_claim_unknown_and_never_replays() {
         let (ctrl, actor) = runtime_with_scope(false);

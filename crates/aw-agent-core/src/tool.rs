@@ -807,6 +807,28 @@ pub(crate) fn same_tool(registered: &dyn Tool, candidate: &dyn Any) -> bool {
 }
 
 pub trait Tool: Any + Send + Sync {
+    /// This registration owns resources private to one Agent incarnation.
+    /// A fresh Agent must bind its own instance instead of cloning the registry.
+    fn agent_private(&self) -> bool {
+        false
+    }
+
+    /// Exact compiled-in factory, not authority to perform a host operation.
+    fn worker_binding(&self) -> Option<crate::resident::WorkerBinding> {
+        None
+    }
+
+    /// Single-use capability port. Only entered for an acknowledged intent;
+    /// `arguments` are the owner's original proposal, never the port payload.
+    fn worker_effect<'a>(
+        &'a self,
+        _ctx: ToolContext,
+        _arguments: &'a Value,
+        _request: &'a Value,
+    ) -> crate::JournalFuture<'a, Value> {
+        Box::pin(async { Err(Error::Denied("Tool has no worker capability port")) })
+    }
+
     /// Enroll with `Some(self)` and refuse direct execution without the original call.
     fn native_approval(&self) -> Option<&dyn NativeToolApproval> {
         None

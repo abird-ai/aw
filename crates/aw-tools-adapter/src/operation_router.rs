@@ -536,6 +536,34 @@ pub fn routed_host_tool(
 }
 
 impl Tool for RoutedTool {
+    fn worker_binding(&self) -> Option<aw_agent_core::resident::WorkerBinding> {
+        let Route::Slot(slot) = &self.router else {
+            return None;
+        };
+        if slot.is_installed().ok()? {
+            return None;
+        }
+        self.original.worker_binding()
+    }
+
+    fn worker_effect<'a>(
+        &'a self,
+        ctx: ToolContext,
+        arguments: &'a Value,
+        request: &'a Value,
+    ) -> aw_agent_core::JournalFuture<'a, Value> {
+        // A configured route owns dispatch. Never bypass it to reach the
+        // original ambient root, including after a live router replacement.
+        Box::pin(async move {
+            match &self.router {
+                Route::Slot(slot) if !slot.is_installed()? => {
+                    self.original.worker_effect(ctx, arguments, request).await
+                }
+                _ => Err(Error::Denied("worker requires an unrouted capability")),
+            }
+        })
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }

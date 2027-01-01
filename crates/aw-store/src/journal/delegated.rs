@@ -1,10 +1,10 @@
 //! A child Turn uses its original Session journal and charges its delegation root.
-use super::{InvocationFunding, JournalEntry, Result, SessionHandle, TurnJournal};
+use super::{InvocationFunding, JournalEntry, Result, SessionHandle};
 
 impl SessionHandle {
     /// Bind the budget on the original journal so every admission, disclosure,
     /// retry and authored intent retains the same owner and authority checks.
-    pub fn with_delegation_budget(mut self, root_id: String) -> impl TurnJournal {
+    pub fn with_delegation_budget(mut self, root_id: String) -> Self {
         self.delegation_root = Some(root_id.into());
         self
     }

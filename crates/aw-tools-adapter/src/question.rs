@@ -1,13 +1,15 @@
 //! Human input for the current Turn. The original ToolRecord publishes the question and its call ID.
 use aw_agent_core::{
-    Error, Result, Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolRecord, ToolSource,
-    ToolSpec, ToolStatus,
+    resident::{EffectPort, WorkerBinding, WorkerTool},
+    Error, JournalFuture, Result, Tool, ToolContext, ToolEffect, ToolFuture, ToolOutput,
+    ToolRecord, ToolSource, ToolSpec, ToolStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 pub const ASK_USER: &str = "ask_user";
+pub(crate) const WORKER: &str = "aw.question.v1";
 const MAX_QUESTION_BYTES: usize = 2048;
 const MAX_OPTIONS: usize = 8;
 const MAX_OPTION_BYTES: usize = 128;
@@ -113,9 +115,63 @@ fn receipt(call_id: &str, answered: bool) -> String {
     json!({"status": status, "call_id": call_id}).to_string()
 }
 
+fn requires_answer(ctx: &ToolContext, arguments: &Value) -> Result<bool> {
+    ctx.check_cancellation()?;
+    if ctx.actor != ctx.identity.actor
+        || ctx.source != ToolSource::trusted_host()
+        || ctx.effect != ToolEffect::Control
+    {
+        return Err(Error::Denied("ask_user requires its native host grant"));
+    }
+    Ok(UserQuestion::parse(arguments)?.wait_for.is_some())
+}
+
+async fn respond(ctx: &ToolContext, required: bool) -> Result<()> {
+    if !required {
+        return Ok(());
+    }
+    let responder = RESPONDER
+        .try_with(Arc::clone)
+        .map_err(|_| Error::Unavailable("required question needs a responder for this Turn"))?;
+    tokio::select! {
+        biased;
+        () = ctx.cancelled() => return Err(Error::Cancelled),
+        result = responder.wait(ctx) => result?,
+    }
+    ctx.check_cancellation()
+}
+
 pub struct AskUser;
 
 impl Tool for AskUser {
+    fn worker_binding(&self) -> Option<WorkerBinding> {
+        Some(WorkerBinding {
+            implementation: WORKER.into(),
+            config: Value::Null,
+        })
+    }
+
+    fn worker_effect<'a>(
+        &'a self,
+        ctx: ToolContext,
+        arguments: &'a Value,
+        request: &'a Value,
+    ) -> JournalFuture<'a, Value> {
+        Box::pin(async move {
+            if request != arguments {
+                return Err(Error::Denied("ask_user request differs from admitted call"));
+            }
+            let required = requires_answer(&ctx, arguments)?;
+            if let Some(gate) = &ctx.live_step_gate {
+                gate.allow_tool(ASK_USER, &ctx.source, &ctx.effect)?;
+                ctx.check_cancellation()?;
+            }
+            respond(&ctx, required).await?;
+            // Only acknowledge acceptance. The answer remains a same-Turn input.
+            Ok(Value::Null)
+        })
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: ASK_USER.into(),
@@ -144,22 +200,45 @@ impl Tool for AskUser {
 
     fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
+            let required = requires_answer(&ctx, arguments)?;
+            respond(&ctx, required).await?;
+            Ok(ToolOutput::text(receipt(&ctx.call_id, required)))
+        })
+    }
+}
+
+pub(crate) fn worker(definition: &WorkerTool, port: Arc<dyn EffectPort>) -> Result<Arc<dyn Tool>> {
+    if definition.implementation != WORKER
+        || !definition.config.is_null()
+        || definition.spec.name != ASK_USER
+        || definition.spec.effect != ToolEffect::Control
+        || definition.ceiling != AskUser.result_ceiling_bytes()
+    {
+        return Err(Error::Denied("invalid ask_user worker binding"));
+    }
+    Ok(Arc::new(WorkerQuestion { port }))
+}
+
+struct WorkerQuestion {
+    port: Arc<dyn EffectPort>,
+}
+
+impl Tool for WorkerQuestion {
+    fn spec(&self) -> ToolSpec {
+        AskUser.spec()
+    }
+
+    fn validate(&self, arguments: &Value) -> Result<()> {
+        AskUser.validate(arguments)
+    }
+
+    fn execute<'a>(&'a self, ctx: ToolContext, arguments: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let required = requires_answer(&ctx, arguments)?;
+            if !self.port.call(&ctx.call_id, arguments)?.is_null() {
+                return Err(Error::Protocol("invalid ask_user acknowledgement"));
+            }
             ctx.check_cancellation()?;
-            if ctx.source != ToolSource::trusted_host() || ctx.effect != ToolEffect::Control {
-                return Err(Error::Denied("ask_user requires its native host grant"));
-            }
-            let required = UserQuestion::parse(arguments)?.wait_for.is_some();
-            if required {
-                let responder = RESPONDER.try_with(Arc::clone).map_err(|_| {
-                    Error::Unavailable("required question needs a responder for this Turn")
-                })?;
-                tokio::select! {
-                    biased;
-                    () = ctx.cancelled() => return Err(Error::Cancelled),
-                    result = responder.wait(&ctx) => result?,
-                }
-                ctx.check_cancellation()?;
-            }
             Ok(ToolOutput::text(receipt(&ctx.call_id, required)))
         })
     }

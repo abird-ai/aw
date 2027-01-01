@@ -431,6 +431,7 @@ dependencies = [
  "aw-git",
  "aw-platform",
  "aw-policy",
+ "aw-process",
  "aw-session",
  "aw-store",
  "aw-store-api",

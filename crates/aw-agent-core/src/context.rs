@@ -74,7 +74,7 @@ pub enum InvocationPurpose {
 /// Ordered insertion before the indexed attempt; index == turns.len() means
 /// after all currently restored attempts. Failed attempts retain their index
 /// for display but do not become successful provider context.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextBlock {
     pub before_turn: usize,
