@@ -472,6 +472,25 @@ impl Io {
         Ok(())
     }
 
+    // A parked UI release has not committed. The peer owes silence until
+    // our response; EOF, unsolicited output or leader loss revokes the wait.
+    // Do not apply this race to already-admitted journalled operations.
+    #[cfg(feature = "native-ui")]
+    async fn interrupted(&mut self) -> Result<std::convert::Infallible> {
+        let mut changes = aw_process::ChildChanges::subscribe()?;
+        while self.accepts_request()? {
+            tokio::select! {
+                biased;
+                changed = changes.changed() => changed?,
+                bytes = self.reader.fill_buf() => return match bytes? {
+                    [] => Err(Error::Transport("extension response stream closed")),
+                    _ => Err(Error::Protocol("unsolicited extension output")),
+                },
+            }
+        }
+        Err(Error::Transport("extension exited during host interaction"))
+    }
+
     // Probe once under the I/O lock, between top-level requests only. The
     // protocol reader has no concurrent waiter. Never consume idle output
     // as the reply to a request we have not yet written.

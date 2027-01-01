@@ -119,6 +119,44 @@ async fn action_interaction_matches_the_host_prompt_and_consumes_one_reply(
         notice.invoke(call(), input("Ready")).await?,
         Err(Fault::PermissionDenied)
     );
+    // The TypeScript peer dies while the surface is still parked. Its
+    // single release cannot resume, and an unrelated installation stays live.
+    let parked = ExtensionRegistry::new();
+    let opts = Options {
+        abi: Some(3),
+        processes: vec![format!("probe={}", std::env::var("AW_NODE").unwrap())],
+        pins: vec!["probe=v1".into()],
+        child_args: vec![
+            concat!(
+                "probe=",
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/process-extension-ts/sdk.test.mjs"
+            )
+            .into(),
+            "probe=parked-ui".into(),
+        ],
+        ..Default::default()
+    };
+    let request = install_process_actions(&parked, 0, &opts).await?;
+    let child = parked.snapshot()?.action(&request[0])?;
+    let released = Interaction::Notify {
+        text: "Ready",
+        receipt: Box::pin(async {
+            displays += 1;
+            std::future::pending().await
+        }),
+    };
+    assert!(matches!(
+        child
+            .invoke_with_ui(&actor, call(), input("Ready"), released)
+            .await,
+        Err(Error::Transport(_))
+    ));
+    assert_eq!(displays, 2);
+    assert!(!child.is_available());
+    assert!(notice.is_available());
+    assert!(child.invoke(call(), input("Ready")).await.is_err());
+
     let invalid = Interaction::Select {
         prompt,
         choices: &choices,

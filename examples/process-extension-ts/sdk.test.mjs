@@ -123,6 +123,19 @@ if (process.argv[2] === "plain-child") {
   }
   if (process.argv.includes("--reverse")) members.reverse();
   await serveMembers({ name: "scribe", revision: "restart", members });
+} else if (process.argv[2] === "parked-ui") {
+  await serveTextActions({
+    name: "probe",
+    revision: "v1",
+    actions: [{
+      id: "request", revision: "v1", contract_version: 1, requested_ports: ["ui"],
+      run(text, ctx) {
+        const outstanding = ctx.ui.notify(text);
+        setTimeout(() => process.exit(0), 100); // No port or Action reply.
+        return outstanding;
+      },
+    }],
+  });
 } else if (process.argv[2] === "stop-probe") {
   let attempt = 0;
   await serveTextActions({

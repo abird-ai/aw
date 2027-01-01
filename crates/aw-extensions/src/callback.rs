@@ -435,7 +435,11 @@ impl Callback {
                 PortCall::UiNotify { .. }
                 | PortCall::UiConfirm { .. }
                 | PortCall::UiSelect { .. } => {
-                    super::interaction::reply(ui.take(), request.id, call).await?
+                    tokio::select! {
+                        biased;
+                        lost = io.interrupted() => match lost? {},
+                        result = super::interaction::reply(ui.take(), request.id, call) => result?,
+                    }
                 }
                 #[cfg(feature = "store-events")]
                 PortCall::EventsPublish {
