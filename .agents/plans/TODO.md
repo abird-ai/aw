@@ -2,16 +2,16 @@
 
 ## Active
 
-- [~] P1 provider-contracts-2026-12-20 — @pvl — finite ordered media in memory and typed codec evidence; extended operations open — [TODO](provider-contracts-2026-12-20/TODO.md)
+- [~] P1 provider-contracts-2026-12-20 — @pvl — finite interleaved media in memory and typed codec evidence; extended operations open — [TODO](provider-contracts-2026-12-20/TODO.md)
 - [~] P1 shared-agent-apis — @pvl — private server Sessions published; optional [resource domains](shared-agent-apis/RESOURCES.md) verified locally on A1; exchange/erasure holds remain — [TODO](shared-agent-apis/TODO.md)
-- [!] P1 session-workspace-ux — @pvl — foreground waits, file and descendant inspection checked; owner review, wider journeys and authority contracts open — [TODO](session-workspace-ux/TODO.md)
-- [~] P1 harness-trial-foundations-2026-12-20 — @pvl — **A1: L5 daily build verified; real use open.** A2 offline trials passed. Preserve the daily build — [TODO](harness-trial-foundations-2026-12-20/TODO.md)
+- [!] P1 session-workspace-ux — @pvl — local Graph conditions, foreground waits and file inspection checked; owner review, wider journeys and authority contracts open — [TODO](session-workspace-ux/TODO.md)
+- [~] P1 harness-trial-foundations-2026-12-20 — @pvl — **A1: Full installed on A1 and L5; real use open.** A2 offline trials passed. Preserve the daily build — [TODO](harness-trial-foundations-2026-12-20/TODO.md)
 - [~] P1 harness2-parity-2026-12-20 — @pvl — **B offline H1–H5 passed.** Native catalog only; H6 gated separately. Pi host integration remains independent — [TODO](harness2-parity-2026-12-20/TODO.md)
-- [~] P1 release-readiness — @pvl — 0.17.0 hosted CI, five builds and Linux x86_64 upgrade passed; [other native hosts and distribution](release-readiness/TODO.md) open
+- [~] P1 release-readiness — @pvl — 0.17.0 v80 candidate passed CI, five builds and Linux x86_64 upgrade; v81 not qualified; [other native hosts and distribution](release-readiness/TODO.md) open
 - [!] P1 017-shared-runtime-convergence-2026-11-18 — @pvl — shared AW fixes published; Dotlink pinned locally, consumer publication and native checks open — [TODO](017-shared-runtime-convergence-2026-11-18/TODO.md)
 - [~] P1 dl200-unified-jobs-agent-events-2026-11-20 — @pvl — R6 approved local scope qualified (43/43); reuse existing owners. Strong launcher, production and release gates separate — [TODO](dl200-unified-jobs-agent-events-2026-11-20/TODO.md)
-- [!] P2 restored-state-authority — @pvl — local owner inspection resumed; independent human, clone fencing and external evidence required before activation — [details](restored-state-authority/TODO.md)
-- [~] P2 workspace-views — @pvl — [details](workspace-views/TODO.md)
+- [!] P2 restored-state-authority — @pvl — offline Tool evidence checked; independent human, clone fencing and external evidence required before activation — [details](restored-state-authority/TODO.md)
+- [~] P2 workspace-views — @pvl — receiver-bound release checked locally; remote custody and native platforms open — [details](workspace-views/TODO.md)
 
 ## Icebox
 

@@ -179,11 +179,31 @@ builds don't change it. Rebuild explicitly to update it, including after
 a clean. Existing owners keep running their previous executable until
 reopened. The exports affect only this shell.
 
+If you already installed a Full copy, use its absolute path instead.
+For example, to keep [v81 State](STATE.md) separate from earlier builds:
+
+```sh
+export AW_BIN="$HOME/.local/bin/aw"
+export PATH="$HOME/.local/bin:$PATH"
+export AW_BASH="$(command -v bash)" AW_GIT="$(command -v git)"
+case ${XDG_STATE_HOME:-} in
+  /*) export AW_STATE_DIR="$XDG_STATE_HOME/abird/aw/daily-v81" ;;
+  *)  export AW_STATE_DIR="${HOME:?}/.local/state/abird/aw/daily-v81" ;;
+esac
+```
+
+Use an empty private directory for the first launch, then the same
+directory to reopen work. Never point v81 at an older Store.
 In the intended project, use `aw w` for the terminal workspace or
 `aw web --web-mode paired --web-listen 127.0.0.1:0` for the standalone
 browser. Pick the repository, model and permissions before sending.
 The paired Agent with per-write and command approvals below is a
 different launch, not an implicit grant from browsing.
+
+After a clean terminal exit, keep the same State and project directory.
+`aw --session-resume` selects the most recently updated accessible Session
+there. Use `aw --session-id ID` when you need a specific one. Review the
+Session and model before sending another prompt.
 
 **Try it offline first.** From the AW checkout with Python 3, Bash, Git,
 Node, Xvfb and Chrome:
@@ -231,8 +251,8 @@ A shell command can write files independently of native write approval.
 ```bash
 export AW_BASH="$(type -P bash)" AW_GIT="$(type -P git)"
 case ${XDG_STATE_HOME:-} in
-  /*) state=$XDG_STATE_HOME/abird/aw/daily ;;
-  *)  state=${HOME:?}/.local/state/abird/aw/daily ;;
+  /*) state=$XDG_STATE_HOME/abird/aw/daily-v81 ;;
+  *)  state=${HOME:?}/.local/state/abird/aw/daily-v81 ;;
 esac
 run=${XDG_RUNTIME_DIR:?}/abird/aw/daily
 (umask 077; mkdir -p "$run" "$state")

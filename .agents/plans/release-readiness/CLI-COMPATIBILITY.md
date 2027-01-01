@@ -15,6 +15,13 @@ before upgrading; the same package version does not imply the same schema.
 
 ## 0.17.0 source changes
 
+**Later development builds:** `b057f1ea` on Linux Full reports 311 command
+paths, 2,085 flags and 17 categories. These builds require [fresh v81
+State](../../docs/STATE.md); the v80 results below do not qualify them.
+Review the final source and exact assets before distribution.
+
+**Earlier candidate only:**
+
 - Update Rust consumers for [Process and Job changes](../017-shared-runtime-convergence-2026-11-18/PORT-API.md).
   Refresh tool discovery. Shell and Batch `desc` is optional, not authority.
 - No new State or JSONL format. Linux Full musl `30f29221` (0.16.0)

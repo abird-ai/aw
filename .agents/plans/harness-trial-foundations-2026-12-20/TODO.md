@@ -17,8 +17,9 @@ Base: `3dd3498545e8c5cc023d49237060d5f9625f7815`
 
 ## Uncommitted
 
-**Local Full 0.17.0 on L5.** [Launch, demo and reopen](../../docs/BROWSER-WORKSPACE.md#use-aw-for-daily-coding)
-with `target/aw-daily/aw`. Refresh explicitly with
+**Full 0.17.0 installed at `~/.local/bin/aw` on A1 and L5.**
+[Launch, demo and reopen](../../docs/BROWSER-WORKSPACE.md#use-aw-for-daily-coding)
+with a fresh v81 State. On A1 refresh `target/aw-daily/aw` explicitly with
 [`scripts/build-daily.py`](../../../scripts/build-daily.py); ordinary
 Cargo builds leave this copy alone. Live use still needs an authorized
 task, repository and provider.
@@ -121,6 +122,21 @@ shared execution, Store or disclosure contracts for these trials.
   authorization. No automatic owner discovery or foreign compatibility claim.
 
 ## Tests and verification
+
+- [x] **Daily Full · `b057f1ea`.** A1 `scripts/build-daily.py`, locked
+  offline with installed Rust 1.95 (pinned Nix shell unavailable offline).
+  Full schema and two native PTY cases passed: browse and cancel setup,
+  first draft with a pinned file and loopback model. Both installed copies
+  matched the separate daily binary; version, Workspace, web and Agent help
+  passed. A1 installed `aw w` → clean exit → `aw --session-resume
+  --output-print FollowUp` in a private `daily-v81` fixture: same
+  Session and binding, two Turns and two loopback requests. Prior answer
+  present; pinned preview absent. SQLite v81 `quick_check` OK before
+  and after. No shell changes or later source work installed.
+- [x] A1 `test_web_approval.py` against the installed AW: Chrome/Xvfb and
+  `--native` passed. Repair, retest, Git Review, approval recovery and
+  stale-write refusal. Browser Stop, cold inspection and explicit
+  continuation passed. Disposable projects and loopback only.
 
 - [x] **Daily Full 0.17.0 · L5 · 2026-12-30.** `scripts/build-daily.py`
   built and refreshed an independent executable. `test_web_approval.py`:

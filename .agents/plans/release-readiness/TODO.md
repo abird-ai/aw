@@ -5,11 +5,12 @@ Provenance: 47ee8a03abecbb3aee84a49c0a590096d76ed1a7
 Accepted checkpoint: 47ee8a03abecbb3aee84a49c0a590096d76ed1a7
 
 This plan carries unfinished validation/distribution work, not release
-permission. Source 0.17.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
+permission. Current source: 0.17.0, [SQLite v81](../../docs/STATE.md),
+JSONL v1. **Not the previously tested v80 candidate.**
 
 ## Current candidate
 
-- **0.17.0, product inputs `ab5302c6`.** Five packages built; Linux x86_64
+- **0.17.0, product inputs `ab5302c6` (SQLite v80).** Five packages built; Linux x86_64
   [installation and upgrade](CLI-COMPATIBILITY.md#0170-source-changes)
   passed. Both jobs passed on the [published source `45c9546d`](https://github.com/abird-ai/aw/actions/runs/52312191469).
   Other native hosts and distribution remain open. Dotlink 0.18.0
@@ -21,8 +22,9 @@ permission. Source 0.17.0, [SQLite v80](../../docs/STATE.md), JSONL v1.
   published Jobs without reading output. Process extensions reject a
   withdrawn Tool epoch before starting the package.
 - **Upgrade:** pin SDK consumers and peers to a compatible source revision.
-  Preserve a private WAL-aware backup and the old layout before migration.
-  Use the exclusive owner to upgrade; direct peers require the current schema.
+  Preserve private WAL-aware backups and the old layout. Current source
+  requires a separate fresh v81 directory, even for the exclusive owner.
+  Neither a v80 backup nor an older installer provides a migration.
   The minor change signals source and peer incompatibilities, not a
   change to JSONL or a promise that old clients can downgrade State.
 - **Published source `39b90cd2`** (product inputs `30f29221`): all five

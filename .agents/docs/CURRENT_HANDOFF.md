@@ -4,7 +4,7 @@
 
 - **AW 0.17.0:** both hosted jobs passed on the [published source
   `45c9546d`](https://github.com/abird-ai/aw/actions/runs/52312191469).
-  The same product inputs (`ab5302c6`) passed all five builds and the
+  The same product inputs (`ab5302c6`, SQLite v80) passed all five builds and the
   [Linux x86_64 installation and upgrade](../plans/release-readiness/TODO.md#current-candidate).
   The JSONL lock fix followed the earlier failure at `65ff0d4d`.
 - **Dotlink 0.18.0:** the original `8a49dc4` candidate was not equivalent
@@ -21,10 +21,12 @@
 - **Neither release is tagged.** Cross-builds are not native runs.
   Dotlink publication, further pushes, dispatch, signing policy and
   distribution require separate approval. Later AW Workspace, CLI and
-  extension changes are outside both release checks. Keep the daily
-  executable separate. L5: [build, use and reopen](BROWSER-WORKSPACE.md#use-aw-for-daily-coding)
-  with `target/aw-daily/aw`, not Cargo's mutable `target/debug/aw`.
-  Rebuild after a clean. No shell, service or provider defaults changed.
+  extension changes are outside both release checks.
+- **Daily Full `b057f1ea`** is installed as `~/.local/bin/aw` on A1 and L5,
+  separate from Cargo's mutable `target/debug/aw`. Use a fresh v81 State.
+  [Build, use and reopen](BROWSER-WORKSPACE.md#use-aw-for-daily-coding).
+  Refreshing A1's `target/aw-daily/aw` does not update installed copies.
+  No shell, service or provider defaults changed.
 
 ## Parallel delivery
 
@@ -104,7 +106,8 @@ end-to-end journeys in combined gates rather than gating each helper.
    with observed edits. **F1 → & → Ctrl+O** inspects visible descendants
    without switching writers. A resumed Agent can match one exact additional
    Files reader. **Now** reports observed foreground waits. Job pages show
-   node dependencies and available owner retention, not logs or controls.
+   dependencies, pending Graph predicates and available owner retention,
+   not logs or controls.
    Extend attribution to child Agents and remote sources only with proof.
    Keep Job inspection distinct from input, ACK and cancellation. Reuse the
    [qualified Job owners](../plans/dl200-unified-jobs-agent-events-2026-11-20/TODO.md);
