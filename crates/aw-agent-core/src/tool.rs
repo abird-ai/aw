@@ -599,6 +599,8 @@ pub struct ToolContext {
     /// Stable Session-derived Agent owner. Factual routing evidence only; this
     /// does not grant access to the referenced Agent or any Job below it.
     pub execution_owner: Option<crate::AgentExecutionBinding>,
+    /// Private launch budget retained by background Jobs. Never serialized.
+    pub resource_domain: Option<crate::ResourceDomain>,
     /// Optional live causal owner (for example one active Graph node). Unlike
     /// the stable Agent execution owner, this is temporary work ownership and
     /// must not survive into a later independently admitted Turn.
@@ -811,6 +813,11 @@ pub trait Tool: Any + Send + Sync {
     /// A fresh Agent must bind its own instance instead of cloning the registry.
     fn agent_private(&self) -> bool {
         false
+    }
+
+    /// Check any independently launched private work before resident disclosure.
+    fn check_resource_domain(&self, _domain: Option<&crate::ResourceDomain>) -> Result<()> {
+        Ok(())
     }
 
     /// Explicitly separate, preflightable Read deployment. Never inferred

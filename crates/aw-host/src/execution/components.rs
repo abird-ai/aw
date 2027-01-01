@@ -106,9 +106,17 @@ pub struct Deployment {
 /// One started shared generation. Distribute clones, not just its placement.
 #[derive(Clone)]
 pub struct Ready {
+    domain: Option<super::ResourceDomain>,
     image: Arc<WorkerImage>,
     placement: Placement,
     team: Team,
+}
+
+impl Ready {
+    /// Collective accounting for this exact team generation.
+    pub fn resource_domain(&self) -> Option<&super::ResourceDomain> {
+        self.team.resource_domain()
+    }
 }
 
 impl Deployment {
@@ -117,23 +125,32 @@ impl Deployment {
         if placement.scope() != Scope::Shared {
             return Err(Error::Denied("expected shared component placement"));
         }
-        self.start(placement).await
+        self.start(placement, None).await
     }
 
-    async fn start(&self, placement: &Placement) -> Result<Ready> {
+    async fn start(
+        &self,
+        placement: &Placement,
+        domain: Option<&super::ResourceDomain>,
+    ) -> Result<Ready> {
         let worker = placement
             .worker()
             .ok_or(Error::Denied("missing compute worker"))?;
-        let team = self.launch(worker).await?;
+        let team = self.launch(worker, domain).await?;
         Ok(Ready {
+            domain: domain.cloned(),
             image: self.image.clone(),
             placement: placement.clone(),
             team,
         })
     }
 
-    async fn launch(&self, worker: &Worker) -> Result<Team> {
-        Team::start(worker, &self.executable, self.image.clone()).await
+    async fn launch(
+        &self,
+        worker: &Worker,
+        domain: Option<&super::ResourceDomain>,
+    ) -> Result<Team> {
+        Team::start_in(worker, &self.executable, self.image.clone(), domain).await
     }
 
     /// Open one binding scope for this builder. Reuse it for all its compute Tools.
@@ -186,14 +203,32 @@ impl AgentTools<'_> {
                 "compute binding does not match the frozen image",
             ));
         }
-        let bound = self.bind(name, route.placement()).await?;
+        let bound = self
+            .bind_in(name, route.placement(), route.resource_domain())
+            .await?;
         route.install(bound.builder.tool_binding_authority().downgrade())?;
         Ok(bound)
     }
 
     /// Host selection from the frozen image, never a model-supplied selector.
     /// Register the exact native pin without changing the builder's grants.
-    pub async fn bind(mut self, name: &str, placement: &Placement) -> Result<Self> {
+    pub async fn bind(self, name: &str, placement: &Placement) -> Result<Self> {
+        self.bind_in(name, placement, None).await
+    }
+
+    async fn bind_in(
+        mut self,
+        name: &str,
+        placement: &Placement,
+        domain: Option<&super::ResourceDomain>,
+    ) -> Result<Self> {
+        if self
+            .groups
+            .iter()
+            .any(|ready| ready.placement.same_group(placement) && ready.domain.as_ref() != domain)
+        {
+            return Err(Error::Denied("component resource domain mismatch"));
+        }
         let compute = self.deployment.image.installed(name)?.clone();
         let remote = match placement.scope() {
             Scope::WithAgent => None,
@@ -224,7 +259,7 @@ impl AgentTools<'_> {
                 let team = if let Some(team) = self.group(placement) {
                     team.clone()
                 } else if placement.scope() == Scope::PerAgent {
-                    let ready = self.deployment.start(placement).await?;
+                    let ready = self.deployment.start(placement, domain).await?;
                     let team = ready.team.clone();
                     self.groups.push(ready);
                     team
@@ -240,6 +275,7 @@ impl AgentTools<'_> {
         };
         let version = compute.version.clone();
         let tool = BoundTool {
+            domain: domain.cloned(),
             compute,
             remote,
             authority: self.builder.tool_binding_authority().downgrade(),
@@ -260,14 +296,25 @@ enum Remote {
 }
 
 struct BoundTool {
+    domain: Option<super::ResourceDomain>,
     compute: Arc<Compute>,
     remote: Option<Remote>,
     authority: WeakToolBindingAuthority,
 }
 
 impl Tool for BoundTool {
+    fn check_resource_domain(&self, domain: Option<&super::ResourceDomain>) -> Result<()> {
+        if matches!(self.remote, Some(Remote::PerAgent(_) | Remote::PerCall(..)))
+            && self.domain.as_ref() != domain
+        {
+            return Err(Error::Denied("private Tool resource domain mismatch"));
+        }
+        Ok(())
+    }
+
     fn agent_private(&self) -> bool {
         matches!(self.remote, Some(Remote::PerAgent(_)))
+            || (self.domain.is_some() && matches!(self.remote, Some(Remote::PerCall(..))))
     }
 
     fn read_component(&self) -> Option<&dyn resident::ReadComponent> {
@@ -319,10 +366,13 @@ impl resident::ReadComponent for BoundTool {
             check.revalidate()?;
             let team = match self.remote.as_ref().ok_or(INVALID)? {
                 Remote::PerAgent(team) | Remote::Shared(team) => team.clone(),
-                Remote::PerCall(deployment, worker) => deployment.launch(worker).await?,
+                Remote::PerCall(deployment, worker) => {
+                    deployment.launch(worker, self.domain.as_ref()).await?
+                }
             };
             Ok(Arc::new(Prepared {
                 tool: BoundTool {
+                    domain: self.domain.clone(),
                     compute: self.compute.clone(),
                     authority: self.authority.clone(),
                     remote: None,
@@ -407,7 +457,7 @@ impl BoundTool {
             let team = match remote {
                 Remote::PerAgent(team) | Remote::Shared(team) => team,
                 Remote::PerCall(deployment, worker) => {
-                    fresh = deployment.launch(worker).await?;
+                    fresh = deployment.launch(worker, self.domain.as_ref()).await?;
                     &fresh
                 }
             };

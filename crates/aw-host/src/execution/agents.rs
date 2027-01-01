@@ -68,6 +68,8 @@ fn specification<'a>(prepared: &Prepared<'a>) -> Result<&'a Worker> {
 
 /// Start once for the selected group. Bound Agents keep the generation alive.
 pub struct Group {
+    worker_domain: Option<super::ResourceDomain>,
+    domain: Option<super::ResourceDomain>,
     key: GroupKey,
     worker: Worker,
     members: Mutex<Vec<Member>>,
@@ -82,6 +84,10 @@ struct Member {
 }
 
 impl Group {
+    pub fn resource_domain(&self) -> Option<&super::ResourceDomain> {
+        self.worker_domain.as_ref()
+    }
+
     pub async fn start(prepared: &Prepared<'_>, executable: &Path) -> Result<Self> {
         let worker = specification(prepared)?;
         if prepared
@@ -115,13 +121,16 @@ impl Group {
         let lanes = worker.thread_count();
         let (opens, streams) = mpsc::channel(lanes);
         let bootstrap = super::broker::Bootstrap::Team(lanes, ready(lanes as u8, sandboxed).into());
-        super::broker::start(command, bootstrap, move |child| {
+        let worker_domain = worker.domain(prepared.resource_domain());
+        super::broker::start(command, worker_domain.clone(), bootstrap, move |child| {
             Box::pin(async move {
                 let _ = drive(child, streams, lanes).await;
             })
         })
         .await?;
         Ok(Self {
+            domain: prepared.domain.clone(),
+            worker_domain,
             key: prepared.group().clone(),
             worker: worker.clone(),
             members: Mutex::new(Vec::with_capacity(lanes)),
@@ -130,7 +139,10 @@ impl Group {
     }
 
     pub fn bind(&self, prepared: &Prepared<'_>, agent: &mut Agent) -> Result<()> {
-        if prepared.group() != &self.key || specification(prepared)? != &self.worker {
+        if prepared.domain != self.domain
+            || prepared.group() != &self.key
+            || specification(prepared)? != &self.worker
+        {
             return Err(Error::Denied("wrong Agent group"));
         }
         if agent.session_executor().is_some() {
@@ -160,6 +172,7 @@ impl Group {
         drop(members);
         agent.bind_execution_owner(binding.clone())?;
         agent.set_session_executor(Some(Arc::new(Executor {
+            domain: self.domain.clone(),
             binding: binding.clone(),
             opens: self.opens.clone(),
             slot,
@@ -170,6 +183,7 @@ impl Group {
 }
 
 struct Executor {
+    domain: Option<super::ResourceDomain>,
     binding: AgentExecutionBinding,
     opens: mpsc::Sender<Stream>,
     slot: Arc<Gate<()>>,
@@ -177,6 +191,9 @@ struct Executor {
 }
 
 impl SessionExecutor for Executor {
+    fn resource_domain(&self) -> Option<&super::ResourceDomain> {
+        self.domain.as_ref()
+    }
     fn check_binding(&self, binding: Option<&AgentExecutionBinding>) -> Result<()> {
         if binding != Some(&self.binding) {
             return Err(Error::Denied("Agent group Session binding mismatch"));

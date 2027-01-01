@@ -72,6 +72,7 @@ pub use auxiliary::{
 };
 pub use aw_agent_kernel::capability::{Effect as CapabilityEffect, SourceKind};
 pub use aw_agent_kernel::hook_contract::{HookFlow, Stage as HookStage};
+pub use aw_resources::{DeviceLimits, ResourceDomain, Resources, Usage as ResourceUsage};
 #[cfg(feature = "prompt-image")]
 pub use aw_tools::media::{PromptImage, PromptMedia};
 pub use cancellation::CancellationToken;

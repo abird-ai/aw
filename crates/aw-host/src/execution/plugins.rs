@@ -66,6 +66,11 @@ impl<'a> ProcessPlugin<'a> {
         })
     }
 
+    pub fn resources(mut self, limits: super::Resources) -> Result<Self> {
+        self.worker = self.worker.resources(limits)?;
+        Ok(self)
+    }
+
     /// Supply the same support to the installation and each callable binding.
     /// One connection is single-flight, with no cross-package cohosting.
     pub fn support(&self) -> [Support; 1] {
@@ -92,7 +97,12 @@ impl<'a> ProcessPlugin<'a> {
         placement: &Placement,
     ) -> Result<ProcessInstallation> {
         self.validate_placement(placement)?;
-        ProcessInstallation::install(registry, expected_revision, self.launch, self.members).await
+        let domain = self.worker.domain(None);
+        let launch = match domain.as_ref() {
+            Some(domain) => ProcessLaunch::Scoped(&self.launch, domain),
+            None => self.launch,
+        };
+        ProcessInstallation::install(registry, expected_revision, launch, self.members).await
     }
 }
 
@@ -106,6 +116,17 @@ mod tests {
 
     #[tokio::test]
     async fn one_serial_peer_publishes_only_the_selected_contract() -> Result<()> {
+        installation(false).await
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires a disposable delegated aw-owner unit"]
+    async fn delegated_installation() -> Result<()> {
+        installation(true).await
+    }
+
+    async fn installation(limited: bool) -> Result<()> {
         let mut pin = json!({
             "owner":"demo", "role":"action", "id":"read", "revision":"r1", "contract_version":1
         });
@@ -134,7 +155,15 @@ mod tests {
         };
         assert!(ProcessPlugin::new(&options, selected(), Some(&SandboxProfile::Compute)).is_err());
         let plugin = ProcessPlugin::new(&options, selected(), None)?;
-        let supervisor = Supervisor::new().support(Worker::process());
+        let plugin = if limited {
+            plugin.resources("tasks-max=4".parse()?)?
+        } else {
+            plugin
+        };
+        let worker = plugin.worker.clone();
+        let supervisor = Supervisor::new()
+            .support(Worker::process())
+            .support(worker.clone());
         let cohort = supervisor.cohort();
         let group = supervisor.component_group(&cohort, Worker::process())?;
         let mut registry = ExtensionRegistry::new();
@@ -164,8 +193,7 @@ mod tests {
             ComponentVersion::new("r1", 1)?,
             plugin.support(),
         )?];
-        let plan =
-            Execution::local().place(&package, Placement::per_installation(Worker::process()))?;
+        let plan = Execution::local().place(&package, Placement::per_installation(worker))?;
         let routes = supervisor.prepare_standalone(&plan, &members, &cohort)?;
         let placement = routes[0].placement();
 
@@ -184,6 +212,23 @@ mod tests {
         ));
         assert_eq!(registry.revision()?, 0);
         let installed = plugin.install(&registry, 0, placement).await?;
+        if limited {
+            let budget = installed.resource_domain().unwrap();
+            assert_eq!(budget.usage()?.tasks, Some(1));
+            let other = aw_agent_core::ResourceDomain::new(budget.limits().clone());
+            let launch = ProcessLaunch::TrustedHost(&options);
+            assert!(matches!(
+                installed
+                    .restart(
+                        &mut registry,
+                        1,
+                        ProcessLaunch::Scoped(&launch, &other),
+                        None
+                    )
+                    .await,
+                Err(Error::Denied(_))
+            ));
+        }
         let key = &installed.members().callbacks.actions[0];
         registry.snapshot()?.action(key)?;
         assert!(matches!(

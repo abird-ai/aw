@@ -450,7 +450,7 @@ where
                     None => driver.prepare(plan, request.arguments)?,
                 };
                 witness = Some(proof);
-                Ok(launch)
+                launch.inherit_resources(ctx)
             },
         )?;
         let witness = witness.ok_or(Error::Storage("source Process witness unavailable"))?;

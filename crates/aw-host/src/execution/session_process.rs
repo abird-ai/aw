@@ -41,6 +41,9 @@ pub struct SessionProcess {
     argument: &'static str,
     ready: &'static [u8],
     slots: Arc<Semaphore>,
+    policy: Option<Arc<super::Resources>>,
+    domain: Option<super::ResourceDomain>,
+    worker: super::Worker,
 }
 
 impl Prepared<'_> {
@@ -62,10 +65,9 @@ impl Prepared<'_> {
                 return Err(Error::Denied("an existing Agent group is required"));
             }
             self.require_components(&agent)?;
-            Some(
-                Arc::new(SessionProcess::for_worker(executable.into(), worker)?)
-                    as Arc<dyn SessionExecutor>,
-            )
+            let mut process = SessionProcess::for_worker(executable.into(), worker)?;
+            process.domain = self.domain.clone();
+            Some(Arc::new(process) as Arc<dyn SessionExecutor>)
         } else {
             None
         };
@@ -77,13 +79,28 @@ impl Prepared<'_> {
 
 impl SessionProcess {
     pub fn for_worker(executable: PathBuf, worker: &super::Worker) -> Result<Self> {
-        match (worker.kind(), worker.thread_count(), worker.profile()) {
+        let mut process = match (worker.kind(), worker.thread_count(), worker.profile()) {
             (WorkerKind::Process, 1, None) => Self::new(executable, false),
             (WorkerKind::SandboxedProcess, 1, Some(SandboxProfile::Compute)) => {
                 Self::new(executable, true)
             }
             _ => Err(Error::Unavailable("unsupported private Session worker")),
-        }
+        }?;
+        process.worker = worker.clone();
+        Ok(process)
+    }
+
+    /// Reusable listener policy: instantiate a fresh aggregate for each Agent.
+    pub fn resources(mut self, limits: super::Resources) -> Result<Self> {
+        limits.validate()?;
+        self.policy = Some(Arc::new(limits));
+        Ok(self)
+    }
+
+    /// Bind the exact live parent, including a delegated subagent or its Jobs.
+    pub fn in_domain(mut self, domain: super::ResourceDomain) -> Self {
+        self.domain = Some(domain);
+        self
     }
 
     pub fn new(executable: PathBuf, sandboxed: bool) -> Result<Self> {
@@ -98,6 +115,13 @@ impl SessionProcess {
             argument,
             ready,
             slots: Arc::new(Semaphore::new(32)),
+            policy: None,
+            domain: None,
+            worker: if sandboxed {
+                super::Worker::sandboxed(SandboxProfile::Compute)
+            } else {
+                super::Worker::process()
+            },
         })
     }
 
@@ -118,7 +142,22 @@ impl SessionProcess {
 }
 
 impl SessionExecutor for SessionProcess {
+    fn for_agent(&self) -> Option<Arc<dyn SessionExecutor>> {
+        let limits = self.policy.as_deref()?;
+        let mut bound = self.clone();
+        bound.domain = super::budget(self.domain.as_ref(), Some(limits));
+        bound.policy = None;
+        Some(Arc::new(bound))
+    }
+
+    fn resource_domain(&self) -> Option<&super::ResourceDomain> {
+        self.domain.as_ref()
+    }
+
     fn open(&self) -> Box<dyn SessionWorker> {
+        if let Some(bound) = self.for_agent() {
+            return bound.open();
+        }
         Box::new(Lease {
             process: self.clone(),
             stopped: CancellationToken::new(),
@@ -193,9 +232,12 @@ impl SessionWorker for Lease {
             let (writes, requests) = mpsc::channel(1);
             let (frames, responses) = mpsc::channel(1);
             let bootstrap = super::broker::Bootstrap::Session(permit, self.process.ready);
-            let task = super::broker::start(self.process.command(), bootstrap, move |worker| {
-                Box::pin(supervise(worker, requests, frames, exit))
-            })
+            let task = super::broker::start(
+                self.process.command(),
+                self.process.worker.domain(self.process.domain.as_ref()),
+                bootstrap,
+                move |worker| Box::pin(supervise(worker, requests, frames, exit)),
+            )
             .await?;
             self.broker = Some(Broker {
                 writes,

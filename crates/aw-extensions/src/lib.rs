@@ -430,9 +430,17 @@ struct Io {
 }
 impl Io {
     async fn spawn(cmd: Command, deadline: tokio::time::Instant) -> Result<Self> {
+        Self::spawn_in(cmd, deadline, None).await
+    }
+
+    async fn spawn_in(
+        cmd: Command,
+        deadline: tokio::time::Instant,
+        domain: Option<&aw_agent_core::ResourceDomain>,
+    ) -> Result<Self> {
         let (process, stdout) = tokio::time::timeout_at(
             deadline,
-            Process::spawn_protocol(cmd, ContainmentRequirement::BestAvailable),
+            Process::spawn_protocol_in(cmd, ContainmentRequirement::BestAvailable, domain),
         )
         .await
         .map_err(|_| Error::Timeout)?
@@ -1272,6 +1280,7 @@ mod tests {
             scope: None,
             execution_owner: None,
             live_step_gate: None,
+            resource_domain: None,
             execution_scope: Some(
                 ExecutionOwnershipScope::from_trusted_host("/fixture/node", owner_token.clone())
                     .unwrap(),

@@ -5272,6 +5272,7 @@ mod tests {
                 branch_id: branch.id.clone(),
             }),
             execution_owner: None,
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -5400,6 +5401,7 @@ mod tests {
             identity,
             scope: None,
             execution_owner: None,
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         }
@@ -6405,6 +6407,7 @@ mod tests {
                 branch_id: branch.id.clone(),
             }),
             execution_owner: Some(parent_owner),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -6921,6 +6924,7 @@ mod tests {
                 branch_id: branch.id.clone(),
             }),
             execution_owner: Some(parent_owner.clone()),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -7108,6 +7112,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -7443,6 +7448,7 @@ mod tests {
                 branch_id: branch.id.clone(),
             }),
             execution_owner: Some(parent_owner.clone()),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -7636,6 +7642,7 @@ mod tests {
                     branch_id: branch.id,
                 }),
                 execution_owner: Some(parent_owner),
+                resource_domain: None,
                 execution_scope: None,
                 live_step_gate: None,
             },
@@ -7785,6 +7792,7 @@ mod tests {
                         branch_id: branch.id.clone(),
                     }),
                     execution_owner: Some(parent_owner.clone()),
+                    resource_domain: None,
                     execution_scope: None,
                     live_step_gate: None,
                 },
@@ -7836,6 +7844,7 @@ mod tests {
                     branch_id: branch.id,
                 }),
                 execution_owner: Some(parent_owner),
+                resource_domain: None,
                 execution_scope: None,
                 live_step_gate: None,
             },
@@ -7970,6 +7979,7 @@ mod tests {
                     branch_id: branch.id.clone(),
                 }),
                 execution_owner: None,
+                resource_domain: None,
                 execution_scope: None,
                 live_step_gate: None,
             },
@@ -8145,6 +8155,7 @@ mod tests {
                     branch_id: branch.id.clone(),
                 }),
                 execution_owner: None,
+                resource_domain: None,
                 execution_scope: None,
                 live_step_gate: None,
             },
@@ -8306,6 +8317,7 @@ mod tests {
                     branch_id: branch.id.clone(),
                 }),
                 execution_owner: None,
+                resource_domain: None,
                 execution_scope: None,
                 live_step_gate: None,
             },

@@ -15,6 +15,7 @@ server = ["dep:aw-client", "dep:aw-host", "dep:aw-control", "rmcp/server", "toki
 aw-client = { version = "=0.17.0", path = "../aw-client", optional = true }
 
 [dependencies]
+aw-resources = { path = "../aw-resources", version = "=0.17.0" }
 aw-host = { version = "=0.17.0", path = "../aw-host", features = ["service"], optional = true }
 aw-control = { version = "=0.17.0", path = "../aw-control", features = ["schema"], optional = true }
 aw-agent-core = { version = "=0.17.0", path = "../aw-agent-core" }

@@ -36,6 +36,7 @@ type Drive<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 pub(super) async fn start(
     command: Command,
+    domain: Option<super::ResourceDomain>,
     bootstrap: Bootstrap,
     drive: impl for<'a> FnOnce(&'a mut Worker) -> Drive<'a> + Send + 'static,
 ) -> Result<JoinHandle<Result<()>>> {
@@ -60,7 +61,7 @@ pub(super) async fn start(
         .map_err(|_| Error::Unavailable("worker IO unavailable"))?;
     let (started, ready) = oneshot::channel();
     let task = runtime.spawn(async move {
-        let mut worker = match Worker::spawn(command).await {
+        let mut worker = match Worker::spawn_in(command, domain.as_ref()).await {
             Ok(worker) => worker,
             Err(error) => {
                 let _ = started.send(Err(Error::Io(error)));

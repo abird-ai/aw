@@ -406,6 +406,7 @@ struct Connection {
     // Stdio stays alive while a model can propose the registered tools.
     // kill_on_drop prevents orphaned child processes on shutdown.
     _child: Option<Mutex<Child>>,
+    leaf: Option<aw_resources::ProcessLeaf>,
     _legacy: Option<legacy_sse::Pumps>,
     http_bridge: Option<HttpBridgeTransport>,
     subscription_abort: Mutex<Option<tokio::task::AbortHandle>>,
@@ -727,6 +728,14 @@ mod resident;
 pub use resident::WithMcpTools;
 
 impl Tool for RemoteTool {
+    fn check_resource_domain(&self, domain: Option<&aw_resources::ResourceDomain>) -> Result<()> {
+        if self.conn._child.is_some() && self.conn.leaf.as_ref().map(|leaf| leaf.domain()) != domain
+        {
+            return Err(Error::Denied("MCP stdio resource domain mismatch"));
+        }
+        Ok(())
+    }
+
     fn worker_binding(&self) -> Option<aw_agent_core::resident::WorkerBinding> {
         Some(aw_agent_core::resident::WorkerBinding {
             implementation: resident::MCP.into(),
@@ -785,6 +794,7 @@ fn validate_tool(validator: &jsonschema::Validator, args: &Value) -> Result<()> 
 
 impl RemoteTool {
     async fn request(&self, ctx: &ToolContext, args: &Value) -> Result<CallToolResponse> {
+        self.check_resource_domain(ctx.resource_domain.as_ref())?;
         self.validate(args)?;
         if ctx.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
@@ -931,6 +941,12 @@ fn verified_http_client(
 }
 
 async fn connect(spec: &Endpoint) -> Result<Arc<Connection>> {
+    connect_in(spec, None).await
+}
+async fn connect_in(
+    spec: &Endpoint,
+    domain: Option<&aw_resources::ResourceDomain>,
+) -> Result<Arc<Connection>> {
     let (notifications, _) = tokio::sync::broadcast::channel(64);
     let revisions = Arc::new(resources::Revisions::default());
     match spec {
@@ -953,6 +969,7 @@ async fn connect(spec: &Endpoint) -> Result<Arc<Connection>> {
                     command.env(name, value);
                 }
             }
+            let leaf = domain.map(|d| d.bind(command.as_std_mut())).transpose()?;
             let mut child = command
                 .spawn()
                 .map_err(|_| Error::Denied("cannot launch selected MCP executable"))?;
@@ -988,6 +1005,7 @@ async fn connect(spec: &Endpoint) -> Result<Arc<Connection>> {
                 notifications: notifications.clone(),
                 revisions: revisions.clone(),
                 _child: Some(Mutex::new(child)),
+                leaf,
                 _legacy: None,
                 http_bridge: None,
                 subscription_abort: Mutex::new(None),
@@ -1058,6 +1076,7 @@ async fn connect(spec: &Endpoint) -> Result<Arc<Connection>> {
                 notifications: notifications.clone(),
                 revisions: revisions.clone(),
                 _child: None,
+                leaf: None,
                 _legacy: None,
                 http_bridge: bridge,
                 subscription_abort: Mutex::new(None),
@@ -1092,6 +1111,7 @@ async fn connect(spec: &Endpoint) -> Result<Arc<Connection>> {
                 notifications: notifications.clone(),
                 revisions: revisions.clone(),
                 _child: None,
+                leaf: None,
                 _legacy: Some(pumps),
                 http_bridge: None,
                 subscription_abort: Mutex::new(None),
@@ -1296,6 +1316,20 @@ impl PreparedTools {
 /// Discover the explicitly granted capabilities on the selected endpoints.
 /// Keep the Tokio runtime serving the transports alive while using the returned handles.
 pub async fn prepare_tools(options: &Options) -> Result<PreparedTools> {
+    prepare_tools_in(options, None).await
+}
+
+/// Local stdio peers join this domain before discovery; remote servers
+/// require independent enforcement and cannot satisfy a local site budget.
+pub async fn prepare_tools_in(
+    options: &Options,
+    domain: Option<&aw_resources::ResourceDomain>,
+) -> Result<PreparedTools> {
+    if domain.is_some() && options.execution_site.is_some() {
+        return Err(Error::Denied(
+            "remote execution cannot inherit local limits",
+        ));
+    }
     let (sources, grants) = options.parsed()?;
     if sources.is_empty() {
         return Ok(PreparedTools::default());
@@ -1314,7 +1348,7 @@ pub async fn prepare_tools(options: &Options) -> Result<PreparedTools> {
     let mut names = BTreeSet::new();
     let mut available = BTreeSet::<(String, String)>::new();
     for spec in sources {
-        let conn = connect(&spec).await?;
+        let conn = connect_in(&spec, domain).await?;
         // Bound tool descriptors and pin current provenance before registration.
         let tool_revision = conn.revisions.tools.load(Ordering::Acquire);
         let tools = discovered(&conn).await?;
@@ -1434,7 +1468,9 @@ pub async fn prepare_tools(options: &Options) -> Result<PreparedTools> {
 
 /// Connect, discover and admit current capabilities on one Agent.
 pub async fn attach(agent: &mut Agent, options: &Options) -> Result<usize> {
-    prepare_tools(options).await?.install(agent)
+    prepare_tools_in(options, agent.resource_domain())
+        .await?
+        .install(agent)
 }
 #[cfg(test)]
 mod tests {
@@ -1797,6 +1833,7 @@ mod tests {
             },
             scope: None,
             execution_owner: None,
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         }

@@ -47,6 +47,7 @@ pub struct ProcessInstallation {
     declarations: Box<[Arc<Declaration>]>,
     epoch: Option<NonZeroU64>,
     sandboxed: bool,
+    domain: Option<aw_agent_core::ResourceDomain>,
 }
 
 impl ProcessInstallation {
@@ -135,6 +136,7 @@ impl ProcessInstallation {
         let revision = offer.extension.revision.clone();
         let epoch = offer.epoch;
         let sandboxed = offer.extension.sandboxed;
+        let domain = offer.extension.domain.clone();
         #[cfg(feature = "native-ui")]
         let (members, status) = offer.publish(target, expected_revision, |stage| {
             status.map(|(id, slot)| stage.status(id, slot)).transpose()
@@ -150,7 +152,12 @@ impl ProcessInstallation {
             declarations,
             epoch,
             sandboxed,
+            domain,
         })
+    }
+
+    pub fn resource_domain(&self) -> Option<&aw_agent_core::ResourceDomain> {
+        self.domain.as_ref()
     }
 
     /// Selected manifest label, not executable attestation or the registry generation.
@@ -403,6 +410,13 @@ impl ProcessInstallation {
         work: &impl ProcessWorkOwner,
     ) -> Result<Self> {
         work.with_idle_work(|| Ok(()))?;
+        let launch = match (&self.domain, launch.resource_domain()) {
+            (Some(old), Some(next)) if old != next => {
+                return Err(Error::Denied("cannot replace extension resource domain"))
+            }
+            (Some(domain), None) => ProcessLaunch::Scoped(&launch, domain),
+            _ => launch,
+        };
         if self.sandboxed && !launch.sandboxed() {
             return Err(Error::Denied(
                 "cannot replace a sandboxed extension on the host",

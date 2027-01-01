@@ -8171,6 +8171,7 @@ mod tests {
             identity: f.agent.default_identity().unwrap(),
             scope: f.agent.journal_scope().unwrap(),
             execution_owner: None,
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -8315,6 +8316,7 @@ mod tests {
             execution_owner: Some(aw_agent_core::AgentExecutionBinding::from_trusted_host(
                 target, session, branch,
             )?),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -8455,6 +8457,7 @@ mod tests {
             identity: fixture.agent.default_identity().unwrap(),
             scope: fixture.agent.journal_scope().unwrap(),
             execution_owner: fixture.agent.execution_binding().cloned(),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -8567,6 +8570,7 @@ mod tests {
             identity,
             scope,
             execution_owner,
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -9073,6 +9077,7 @@ mod tests {
             identity: fixture.agent.default_identity().unwrap(),
             scope: fixture.agent.journal_scope().unwrap(),
             execution_owner: None,
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };

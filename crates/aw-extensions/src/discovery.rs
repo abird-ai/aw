@@ -70,7 +70,7 @@ pub(super) async fn describe<'a>(
             return Err(Error::Timeout);
         }
     }
-    let mut io = Io::spawn(spec.command, deadline).await?;
+    let mut io = Io::spawn_in(spec.command, deadline, spec.domain.as_ref()).await?;
     let mut frame = Vec::new();
     timeout_at(deadline, io.exchange_into(&bytes, deadline, &mut frame))
         .await

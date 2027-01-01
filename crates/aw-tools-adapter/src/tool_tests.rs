@@ -124,6 +124,7 @@ fn context() -> ToolContext {
             )
             .unwrap(),
         ),
+        resource_domain: None,
         execution_scope: None,
         live_step_gate: None,
     }

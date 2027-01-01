@@ -2037,6 +2037,7 @@ mod tests {
                     AgentExecutionBinding::from_trusted_host("/d:fixture/a:1", "session", "main")
                         .unwrap(),
                 ),
+                resource_domain: None,
                 execution_scope: None,
                 live_step_gate: Some(controller.shared_gate().unwrap()),
             }

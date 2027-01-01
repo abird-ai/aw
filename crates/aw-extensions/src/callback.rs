@@ -109,6 +109,7 @@ pub(super) struct Package<'a> {
     pub(super) id: String,
     pub(super) revision: Token,
     pub(super) sandboxed: bool,
+    pub(super) domain: Option<aw_agent_core::ResourceDomain>,
     pub(super) inert: Option<super::SelectedInertDefinitions<'a>>,
 }
 
@@ -180,6 +181,7 @@ pub(super) async fn prepare_callbacks<'a>(
             id: manifest.name.as_str().to_owned(),
             revision: manifest.revision,
             sandboxed: launch.sandboxed(),
+            domain: launch.resource_domain().cloned(),
             inert: None,
         },
         callbacks,

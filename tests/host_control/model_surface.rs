@@ -96,6 +96,7 @@ async fn model_harness_recovery_and_event_observation_share_control() {
             branch_id: branch.id.clone(),
         }),
         execution_owner: Some(store.agent_execution_binding(&actor, &origin).unwrap()),
+        resource_domain: None,
         execution_scope: None,
         live_step_gate: None,
     };

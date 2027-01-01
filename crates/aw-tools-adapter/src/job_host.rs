@@ -3118,7 +3118,11 @@ impl JobHost {
         // Best-effort ambient shells cannot certify layout release. Only the
         // separately selected closed policy participates in this durable path.
         let closed = launch.containment() == process::ContainmentRequirement::ClosedDescendants;
-        let launch = launch.require_supported();
+        let launch = launch.require_supported().and_then(|launch| {
+            launch
+                .inherit_resources(ctx)
+                .map_err(process::PipeLaunchFailure::NotStarted)
+        });
         let handoff = self.with_finite_layout_owner(id, |epoch, router, owner, reference| {
             let admission = if closed {
                 let coordinate = u32::try_from(coordinate)
@@ -3664,6 +3668,7 @@ impl JobHost {
             identity: ctx.identity.clone(),
             scope: ctx.scope.clone(),
             execution_owner: ctx.execution_owner.clone(),
+            resource_domain: ctx.resource_domain.clone(),
             execution_scope: Some(ownership.clone()),
             live_step_gate: None,
         };
@@ -4551,6 +4556,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         }

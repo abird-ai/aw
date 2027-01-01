@@ -2611,6 +2611,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -2776,6 +2777,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -2922,6 +2924,7 @@ mod tests {
                 .unwrap(),
             ),
             result_budget_bytes: crate::LocalToolLimits::default().result_bytes,
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -2978,6 +2981,7 @@ mod tests {
             identity: agent.default_identity().unwrap(),
             scope: None,
             execution_owner: agent.execution_binding().cloned(),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -3129,6 +3133,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };
@@ -4134,6 +4139,7 @@ mod graph_policy_tests {
                 )
                 .unwrap(),
             ),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };

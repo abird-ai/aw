@@ -104,6 +104,7 @@ impl Agent {
             identity,
             scope: None,
             execution_owner: None,
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         };

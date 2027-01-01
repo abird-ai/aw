@@ -2912,6 +2912,7 @@ mod tests {
                     branch_id: branch.id.clone(),
                 }),
                 execution_owner: Some(agent_binding.clone()),
+                resource_domain: None,
                 execution_scope: None,
                 live_step_gate: None,
             };

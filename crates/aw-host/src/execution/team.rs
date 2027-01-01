@@ -57,21 +57,38 @@ impl Call {
 /// One generation. Clones share its lanes, bounded admission queue and lifetime.
 #[derive(Clone)]
 pub struct Team {
+    domain: Option<super::ResourceDomain>,
     queue: mpsc::Sender<Call>,
     // Wake the owner even if every lane is busy or a pipe write is stalled.
     _shutdown: Option<Arc<oneshot::Sender<()>>>,
 }
 
 impl Team {
+    pub fn resource_domain(&self) -> Option<&super::ResourceDomain> {
+        self.domain.as_ref()
+    }
+
     /// `executable` is a trusted absolute path, unused for threaded placement.
     pub async fn start(
         worker: &Worker,
         executable: &Path,
         handler: Arc<dyn Handler>,
     ) -> Result<Self> {
+        Self::start_in(worker, executable, handler, None).await
+    }
+
+    pub(super) async fn start_in(
+        worker: &Worker,
+        executable: &Path,
+        handler: Arc<dyn Handler>,
+        domain: Option<&super::ResourceDomain>,
+    ) -> Result<Self> {
         let lanes = worker.thread_count();
         let sandboxed = match worker.kind() {
             WorkerKind::Threaded => {
+                if domain.is_some() {
+                    return Err(Error::Denied("threaded team cannot join a resource domain"));
+                }
                 let permit = super::broker::reserve(lanes)?;
                 let queue = threads(lanes, move |call: Call| {
                     let _capacity = &permit;
@@ -81,6 +98,7 @@ impl Team {
                 })?;
                 return Ok(Self {
                     queue,
+                    domain: None,
                     _shutdown: None,
                 });
             }
@@ -112,7 +130,8 @@ impl Team {
         let (queue, calls) = mpsc::channel(lanes);
         let (shutdown, closed) = oneshot::channel();
         let bootstrap = super::broker::Bootstrap::Team(lanes, ready(lanes, sandboxed).into());
-        super::broker::start(cmd, bootstrap, move |child| {
+        let domain = worker.domain(domain);
+        super::broker::start(cmd, domain.clone(), bootstrap, move |child| {
             Box::pin(async move {
                 tokio::select! {
                     _ = closed => {}
@@ -123,6 +142,7 @@ impl Team {
         .await?;
         Ok(Self {
             queue,
+            domain,
             _shutdown: Some(Arc::new(shutdown)),
         })
     }

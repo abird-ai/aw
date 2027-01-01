@@ -37,13 +37,18 @@ fn main() -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn owner() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
+        #[cfg(target_os = "linux")]
+        if std::env::args().nth(1).as_deref() == Some("--delegated") {
+            delegated().await?;
+            return native_tools(true).await;
+        }
         scenario(false).await?;
         #[cfg(target_os = "linux")]
         scenario(true).await?;
         lifecycle().await?;
         placed_tool().await?;
         authored().await?;
-        native_tools().await?;
+        native_tools(false).await?;
         paired().await
     })
     .await
@@ -123,6 +128,10 @@ impl Provider for Loopback {
                 "write" => ("write", json!({"path":"published","content":"once"})),
                 "batch" => ("batch", json!({"ops":[["read",{"path":"page"}]]})),
                 "bash" => ("bash", json!({"command":"printf session-process"})),
+                "limited-shell" => (
+                    "bash",
+                    json!({"command":r#"IFS=: read -r id controllers group < /proc/self/cgroup; printf 'session-process:%s' "$(<"/sys/fs/cgroup$group/../pids.max")""#}),
+                ),
                 "jobs" => ("jobs_list", json!({})),
                 "mcp" => ("mcp__fixture__echo", json!({"text":"source-bound"})),
                 "state" => (session_worker::STATE, json!({})),
@@ -303,8 +312,93 @@ impl SessionExecutor for Observed {
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn delegated() -> Result<()> {
+    use aw_host::execution::{Execution, Scope, Support};
+    let exe = std::env::current_exe()?;
+    let worker = Worker::process().resources("cpu-quota=90%".parse()?)?;
+    let policy = Arc::new(
+        SessionProcess::for_worker(exe.clone(), &worker)?
+            .resources("tasks-max=16,memory-max=256MiB".parse()?)?,
+    );
+    let (mut a, _, _) = session(Some(policy.clone()))?;
+    let (mut b, _, _) = session(Some(policy))?;
+    let root = a.resource_domain().unwrap().clone();
+    assert_ne!(Some(&root), b.resource_domain());
+    // Switching persisted Sessions must not inherit the previous Agent's Jobs.
+    let fresh = a.fresh_execution_identity()?;
+    let independent = fresh.resource_domain().unwrap();
+    assert_ne!(independent, &root);
+    assert_eq!(independent.limits(), root.limits());
+    let (child, _, _) = session(a.session_executor())?;
+    assert_eq!(child.resource_domain(), Some(&root));
+    let pid = tool_pid(&mut a).await?;
+    let other = tool_pid(&mut b).await?;
+    let path = |pid| {
+        let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        std::path::Path::new("/sys/fs/cgroup").join(membership.trim().strip_prefix("0::/").unwrap())
+    };
+    assert_ne!(path(pid).ancestors().nth(2), path(other).ancestors().nth(2));
+    assert_eq!(
+        std::fs::read_to_string(path(pid).join("../cpu.max"))?.trim(),
+        "90000 100000"
+    );
+    assert_eq!(tool_pid(&mut a).await?, pid);
+    assert!(root.usage()?.tasks.unwrap() > 0);
+    a.retire_session_worker().await?;
+    assert_eq!(root.usage()?.tasks, Some(0));
+    assert_eq!(tool_pid(&mut b).await?, other);
+    b.retire_session_worker().await?;
+
+    let supervisor = Supervisor::new()
+        .support(worker.clone())
+        .support(Worker::process());
+    let cohort = supervisor.cohort();
+    let owner = cohort.session(aw_agent_core::AgentExecutionBinding::from_trusted_host(
+        "/d:a/i:a/p:a/a:a",
+        "worker",
+        "main",
+    )?);
+    let pins = [cohort.tool(
+        aw_agent_core::ToolSource::trusted_host(),
+        ComponentVersion::new("pid-v1", 1)?,
+        [Support::Worker(Scope::PerAgent, worker.clone())],
+    )?];
+    let plan = Execution::per_session(Worker::process())
+        .resources("tasks-max=16".parse()?)
+        .tools(Placement::per_agent(worker));
+    let prepared = supervisor.prepare(&plan, &pins, &owner)?;
+    let builder = Agent::builder(
+        Arc::new(Loopback::default()),
+        AgentOptions::new("fixture", "pid"),
+    );
+    let deployment = compute_image()?.deploy(exe.clone());
+    let mut agent = deployment
+        .agent(builder)
+        .bind_route(NAME, &prepared.routes()[0])
+        .await?
+        .finish()
+        .build()?;
+    agent.permit_registered_host_tool(agent.actor().clone(), NAME)?;
+    let mut agent = prepared.activate(agent, &exe)?;
+    let team = tool_pid(&mut agent).await?;
+    assert_eq!(
+        std::fs::read_to_string(path(team).join("../../pids.max"))?.trim(),
+        "16"
+    );
+    assert!(agent.resource_domain().unwrap().usage()?.tasks.unwrap() >= 2);
+    agent.retire_session_worker().await?;
+    Ok(())
+}
+
 async fn lifecycle() -> Result<()> {
     let process = SessionProcess::new(std::env::current_exe()?, false)?;
+    // A required domain that cannot be realized is not a local fallback.
+    let domain = aw_agent_core::ResourceDomain::new(Default::default());
+    let (mut refused, provider, _) = session(Some(Arc::new(process.clone().in_domain(domain))))?;
+    assert!(refused.prompt("pid", pending(), |_| Ok(())).await.is_err());
+    assert_eq!(provider.sends.load(Ordering::Relaxed), 0);
+
     let capacity = Arc::new(tokio::sync::Semaphore::new(1));
     let limited = Arc::new(process.clone().with_capacity(capacity.clone()));
     let (mut first, _, _) = session(Some(limited.clone()))?;
@@ -620,7 +714,7 @@ impl aw_tools_adapter::approval::ToolApprovalResponder for Review {
 
 // The stock binary, not the test image. Both projections exercise the
 // original routed registration; the confined image cannot open the file.
-async fn native_tools() -> Result<()> {
+async fn native_tools(constrained: bool) -> Result<()> {
     use aw_tools_adapter::{configure, LocalToolOptions, ToolMode};
     use std::fs;
     let root = test_support::temp_dir("resident-read");
@@ -650,12 +744,18 @@ async fn native_tools() -> Result<()> {
         allow: vec!["fixture:echo".into()],
         ..Default::default()
     };
+    let process = SessionProcess::new(env!("CARGO_BIN_EXE_aw").into(), cfg!(target_os = "linux"))?;
+    let process = if constrained {
+        process.resources("memory-max=512MiB,tasks-max=57".parse()?)?
+    } else {
+        process
+    };
+    isolated.set_session_executor(Some(Arc::new(process)));
     assert_eq!(aw_mcp::attach(&mut isolated, &options_mcp).await?, 1);
+    if constrained {
+        assert!(isolated.resource_domain().unwrap().usage()?.tasks.unwrap() > 0);
+    }
     journal(&mut isolated, &root)?;
-    isolated.set_session_executor(Some(Arc::new(SessionProcess::new(
-        env!("CARGO_BIN_EXE_aw").into(),
-        cfg!(target_os = "linux"),
-    )?)));
     let observed = isolated.prompt("read", pending(), |_| Ok(())).await?;
     assert_eq!(observed.outcome, Outcome::Completed, "{observed:?}");
     assert_eq!(observed.tool_records, expected.tool_records);
@@ -676,7 +776,15 @@ async fn native_tools() -> Result<()> {
         }
         let turn = aw_tools_adapter::approval::with_responder(
             reviewer.clone(),
-            isolated.prompt(prompt, pending(), |_| Ok(())),
+            isolated.prompt(
+                if prompt == "bash" && constrained {
+                    "limited-shell"
+                } else {
+                    prompt
+                },
+                pending(),
+                |_| Ok(()),
+            ),
         )
         .await?;
         assert_eq!(turn.outcome, Outcome::Completed, "{prompt}: {turn:?}");
@@ -686,7 +794,14 @@ async fn native_tools() -> Result<()> {
             "{prompt}: {turn:?}"
         );
         if prompt == "bash" {
-            assert!(turn.answer.contains("session-process"));
+            assert!(
+                turn.answer.contains(if constrained {
+                    "session-process:57"
+                } else {
+                    "session-process"
+                }),
+                "{turn:?}"
+            );
         }
     }
     assert_eq!(

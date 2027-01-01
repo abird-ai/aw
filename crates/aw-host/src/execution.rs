@@ -19,6 +19,7 @@ use aw_agent_core::{
     extension_registry::validate_local_id, AgentExecutionBinding, ComponentVersion, Error,
     HarnessExecutionPin, Result, SourceKind, ToolSource,
 };
+pub use aw_agent_core::{DeviceLimits, ResourceDomain, ResourceUsage, Resources};
 use aw_policy::offer::select;
 use std::{
     hash::{Hash, Hasher},
@@ -80,12 +81,22 @@ impl InstalledProfile {
     }
 }
 
+// Inherit by identity; an explicit child limit can never replace its parent.
+fn budget(parent: Option<&ResourceDomain>, limits: Option<&Resources>) -> Option<ResourceDomain> {
+    match (parent, limits) {
+        (Some(parent), Some(limits)) => Some(parent.child(limits.clone())),
+        (None, Some(limits)) => Some(ResourceDomain::new(limits.clone())),
+        (_, None) => parent.cloned(),
+    }
+}
+
 /// An exact team specification. Equal specifications never imply sharing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worker {
     kind: WorkerKind,
     threads: usize,
     profile: Option<SandboxProfile>,
+    limits: Option<Arc<Resources>>,
 }
 
 impl Worker {
@@ -94,6 +105,7 @@ impl Worker {
             kind: WorkerKind::Process,
             threads: 1,
             profile: None,
+            limits: None,
         }
     }
 
@@ -110,6 +122,7 @@ impl Worker {
             kind: WorkerKind::SandboxedProcess,
             threads: 1,
             profile: Some(profile),
+            limits: None,
         }
     }
 
@@ -120,6 +133,25 @@ impl Worker {
         }
         self.threads = n;
         Ok(self)
+    }
+
+    /// Per-process budget, collective across all its lanes and descendants.
+    pub fn resources(mut self, limits: Resources) -> Result<Self> {
+        if self.kind == WorkerKind::Threaded {
+            return Err(Error::Denied("threads cannot enforce process limits"));
+        }
+        limits.validate()?;
+        self.limits = Some(Arc::new(limits));
+        Ok(self)
+    }
+
+    pub fn limits(&self) -> Option<&Resources> {
+        self.limits.as_deref()
+    }
+
+    #[cfg(any(feature = "worker", feature = "process-handlers"))]
+    fn domain(&self, parent: Option<&ResourceDomain>) -> Option<ResourceDomain> {
+        budget(parent, self.limits())
     }
 
     pub fn kind(&self) -> WorkerKind {
@@ -529,6 +561,8 @@ impl<'a> ChildGrant<'a> {
 
 #[derive(Clone, Debug)]
 pub struct Execution {
+    parent: Option<ResourceDomain>,
+    limits: Option<Arc<Resources>>,
     session: Option<Worker>,
     tools: Placement,
     extensions: Placement,
@@ -540,6 +574,8 @@ impl Execution {
     pub fn local() -> Self {
         Self {
             session: None,
+            parent: None,
+            limits: None,
             tools: Placement::with_agent(),
             extensions: Placement::with_agent(),
             overrides: Vec::new(),
@@ -553,6 +589,18 @@ impl Execution {
             session: Some(worker),
             ..Self::local()
         }
+    }
+
+    /// Charge multiple Sessions to one explicit outer workload envelope.
+    pub fn in_domain(mut self, parent: ResourceDomain) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
+    /// Aggregate budget shared by this Session, private teams, Jobs and children.
+    pub fn resources(mut self, limits: Resources) -> Self {
+        self.limits = Some(Arc::new(limits));
+        self
     }
 
     pub fn session_worker(&self) -> Option<&Worker> {
@@ -624,6 +672,7 @@ pub struct AgentKey(Id);
 
 #[derive(Debug)]
 pub struct Resolved<'a> {
+    domain: Option<ResourceDomain>,
     #[cfg(feature = "worker")]
     installed: std::sync::OnceLock<aw_agent_core::tool::WeakToolBindingAuthority>,
     binding: &'a Binding,
@@ -633,6 +682,10 @@ pub struct Resolved<'a> {
 }
 
 impl<'a> Resolved<'a> {
+    pub fn resource_domain(&self) -> Option<&ResourceDomain> {
+        self.domain.as_ref()
+    }
+
     #[cfg(feature = "worker")]
     fn install(&self, owner: aw_agent_core::tool::WeakToolBindingAuthority) -> Result<()> {
         self.installed
@@ -672,6 +725,7 @@ impl<'a> Resolved<'a> {
 /// original order; the original owners still revalidate at launch and entry.
 #[derive(Debug)]
 pub struct Prepared<'a> {
+    domain: Option<ResourceDomain>,
     supervisor: &'a Supervisor,
     plan: &'a Execution,
     session: &'a Session,
@@ -683,6 +737,10 @@ pub struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
+    pub fn resource_domain(&self) -> Option<&ResourceDomain> {
+        self.domain.as_ref()
+    }
+
     #[cfg(feature = "worker")]
     fn require_components(&self, agent: &aw_agent_core::Agent) -> Result<()> {
         let owner = agent.tool_binding_authority();
@@ -812,7 +870,7 @@ impl<'a> SelectedChild<'a> {
             session,
             self.worker(),
             group,
-            Some(self.grant),
+            Some((self.grant, self.parent.domain.clone())),
         )
     }
 }
@@ -933,9 +991,26 @@ impl Supervisor {
         session: &'a Session,
         worker: Option<&'a Worker>,
         group: GroupKey,
-        child_grant: Option<ChildGrant<'a>>,
+        child: Option<(ChildGrant<'a>, Option<ResourceDomain>)>,
     ) -> Result<Prepared<'a>> {
+        let (child_grant, domain) = if let Some((grant, domain)) = child {
+            if domain.is_some() && matches!(grant.offer().child(), Child::Shared(_)) {
+                return Err(Error::Denied(
+                    "aggregate Session cannot transfer a child to an external group",
+                ));
+            }
+            (Some(grant), domain)
+        } else {
+            (None, budget(plan.parent.as_ref(), plan.limits.as_deref()))
+        };
+        if let Some(root) = &domain {
+            root.limits().validate()?;
+            if worker.is_none_or(|w| w.kind() == WorkerKind::Threaded) {
+                return Err(Error::Denied("Session resources require a process"));
+            }
+        }
         let mut prepared = Prepared {
+            domain,
             supervisor: self,
             plan,
             session,
@@ -956,6 +1031,9 @@ impl Supervisor {
         bindings: &'a [Binding],
         cohort: &Cohort,
     ) -> Result<Vec<Resolved<'a>>> {
+        if plan.limits.is_some() || plan.parent.is_some() {
+            return Err(Error::Denied("standalone components require worker limits"));
+        }
         self.routes(plan, bindings, cohort, None)
     }
 
@@ -1037,7 +1115,19 @@ impl Supervisor {
                 }
                 Route::PerCall(_) => None,
             };
+            let domain = match scope {
+                Scope::PerAgent | Scope::PerCall | Scope::WithAgent => {
+                    agent.and_then(|a| a.domain.clone())
+                }
+                Scope::Shared | Scope::PerInstallation => None,
+            };
+            if domain.is_some() && worker.is_some_and(|w| w.kind() == WorkerKind::Threaded) {
+                return Err(Error::Denied(
+                    "threaded component cannot join a Session domain",
+                ));
+            }
             routes.push(Resolved {
+                domain,
                 #[cfg(feature = "worker")]
                 installed: Default::default(),
                 binding,
@@ -1101,7 +1191,10 @@ mod tests {
         let worker = Worker::process();
         let supervisor = Supervisor::new().support(worker.clone());
         let cohort = supervisor.cohort();
-        let caps = [Support::Worker(Scope::PerInstallation, worker.clone())];
+        let caps = [
+            Support::Worker(Scope::PerInstallation, worker.clone()),
+            Support::Worker(Scope::PerCall, worker.clone()),
+        ];
         let version = ComponentVersion::new("plugin", 1)?;
         let package = cohort.installation(
             ToolSource::new(SourceKind::Extension, "plugin", 1)?,
@@ -1119,6 +1212,9 @@ mod tests {
         let a = supervisor.prepare(&plan, &pins, &owner)?;
         let b = supervisor.prepare_standalone(&plan, &pins[1..], &cohort)?;
         assert!(a.resolve(&pins[0])?.same_group(&b[0]));
+        let calls = Execution::local().extensions(Placement::per_call(worker.clone()));
+        let call = supervisor.prepare_standalone(&calls, &pins[1..], &cohort)?;
+        assert!(call[0].group().is_none() && call[0].resource_domain().is_none());
         let split = plan.place(&pins[1], Placement::per_installation(worker))?;
         assert!(supervisor.prepare(&split, &pins, &owner).is_err());
         assert!(supervisor
@@ -1157,6 +1253,33 @@ mod tests {
         assert!(supervisor
             .agent_group(&cohort, Worker::process().threads(4)?)
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_belongs_to_the_tree_not_the_spec() -> Result<()> {
+        let limits: Resources = "tasks-max=5".parse()?;
+        let supervisor = Supervisor::new().support(Worker::process());
+        let cohort = supervisor.cohort();
+        let owner = session(&cohort, "owner")?;
+        assert!(Worker::threaded(2)?.resources(limits.clone()).is_err());
+        assert!(supervisor
+            .prepare(&Execution::local().resources(limits.clone()), &[], &owner)
+            .is_err());
+        let workloads = ResourceDomain::new("tasks-max=12".parse()?);
+        let plan = Execution::per_session(Worker::process())
+            .in_domain(workloads.clone())
+            .resources(limits);
+        let parent = supervisor.prepare(&plan, &[], &owner)?;
+        let other = supervisor.prepare(&plan, &[], &owner)?;
+        assert_ne!(parent.resource_domain(), other.resource_domain());
+        assert_eq!(parent.resource_domain().unwrap().parent(), Some(&workloads));
+        let grants = [parent.child_offers().next().unwrap().grant(None, 1)?];
+        let child_owner = session(&cohort, "child")?;
+        let child = parent
+            .resolve_child(None, None, 1, &grants)?
+            .prepare(&[], &child_owner)?;
+        assert_eq!(parent.resource_domain(), child.resource_domain());
         Ok(())
     }
 

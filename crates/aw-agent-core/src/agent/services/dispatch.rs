@@ -387,6 +387,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                         identity: member.clone(),
                         scope,
                         execution_owner,
+                        resource_domain: agent.resource_domain().cloned(),
                         execution_scope,
                         live_step_gate: step_gate.map(|gate| gate.shared_gate()).transpose()?,
                     };
@@ -696,6 +697,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     identity: self.identity.clone(),
                     scope: invocation_context.scope.clone(),
                     execution_owner: agent.execution_binding.clone(),
+                    resource_domain: agent.resource_domain().cloned(),
                     execution_scope: agent.execution_scope.clone(),
                     live_step_gate: step_gate.map(|gate| gate.shared_gate()).transpose()?,
                 })

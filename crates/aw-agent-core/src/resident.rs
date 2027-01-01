@@ -15,6 +15,17 @@ pub use guest::serve;
 /// Trusted launch policy. Each open must allocate a private lease, not a
 /// reference to another Session's channel.
 pub trait SessionExecutor: Send + Sync {
+    /// Optional specialization of a reusable host policy for a new Agent.
+    /// No lease or process is shared by this operation.
+    fn for_agent(&self) -> Option<Arc<dyn SessionExecutor>> {
+        None
+    }
+
+    /// Aggregate owner for private work, not the worker's own narrower limits.
+    fn resource_domain(&self) -> Option<&crate::ResourceDomain> {
+        None
+    }
+
     /// Group handles restrict lease creation to their original bound Session.
     fn check_binding(&self, _binding: Option<&crate::AgentExecutionBinding>) -> Result<()> {
         Ok(())

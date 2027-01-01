@@ -609,6 +609,8 @@ impl ProcessReceiptBinding {
 }
 
 pub struct ProcessReceipt {
+    /// Kernel counters for this Process only, when available.
+    pub resources: Option<Box<aw_agent_core::ResourceUsage>>,
     binding: Option<ProcessReceiptBinding>,
     closed_scope_empty: bool,
     /// One factual Process terminal truth. Outcome/status are projections.
@@ -627,6 +629,7 @@ impl ProcessReceipt {
         Self {
             binding,
             closed_scope_empty: result.closed_scope_empty(),
+            resources: result.resources,
             terminal: result.terminal,
             output: result.output,
             spools,
@@ -764,7 +767,9 @@ struct RuntimeOutput {
 
 fn map_process_error(error: aw_process::Error) -> crate::Error {
     match error {
-        aw_process::Error::Io(error) => crate::Error::Io(error),
+        aw_process::Error::Io(error) | aw_process::Error::ResourceSetup(error) => {
+            crate::Error::Io(error)
+        }
         aw_process::Error::SetupUncertain(message) | aw_process::Error::OwnerGone(message) => {
             crate::Error::Transport(message)
         }
@@ -814,6 +819,14 @@ impl<P> PreparedPipeLaunch<P> {
             pins,
             containment: ContainmentRequirement::BestAvailable,
         }
+    }
+
+    /// Keep the original launch, custody and fence when inheriting a Job budget.
+    pub fn inherit_resources(mut self, ctx: &aw_agent_core::ToolContext) -> crate::Result<Self> {
+        if let Some(domain) = &ctx.resource_domain {
+            self.command = self.command.in_domain(domain).map_err(map_process_error)?;
+        }
+        Ok(self)
     }
 
     /// A trusted driver or policy owner may strengthen, never weaken,
@@ -1283,6 +1296,10 @@ impl PipeProcess {
 
     pub fn mode(&self) -> ProcessMode {
         ProcessMode::Pipes
+    }
+
+    pub fn resource_usage(&self) -> crate::Result<Option<aw_agent_core::ResourceUsage>> {
+        Ok(self.process.resource_usage()?)
     }
 
     pub fn snapshot(&self) -> ProcessSnapshot {

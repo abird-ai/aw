@@ -214,6 +214,7 @@ version = "0.17.0"
 dependencies = [
  "aw-agent-kernel",
  "aw-embedded-example",
+ "aw-resources",
  "aw-routing",
  "aw-tools",
  "aw-ui-extension",
@@ -513,6 +514,7 @@ dependencies = [
  "aw-control",
  "aw-host",
  "aw-mcp-protocol",
+ "aw-resources",
  "aw-tools",
  "clap",
  "futures-util",

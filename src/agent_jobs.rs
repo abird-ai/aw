@@ -3650,6 +3650,7 @@ mod tests {
                 branch_id: binding.branch_id.clone(),
             }),
             execution_owner: Some(owner),
+            resource_domain: None,
             execution_scope: None,
             live_step_gate: None,
         }

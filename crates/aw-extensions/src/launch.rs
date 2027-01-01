@@ -6,6 +6,8 @@ use super::{Command, Error, Options, Result, DEFINITION_ABI};
 #[derive(Clone, Copy)]
 pub enum ProcessLaunch<'a> {
     TrustedHost(&'a Options),
+    /// Apply one installation budget to describe, invocation and replacement.
+    Scoped(&'a ProcessLaunch<'a>, &'a aw_agent_core::ResourceDomain),
     #[cfg(all(target_os = "linux", feature = "linux-sandbox"))]
     Sandboxed(&'a SandboxedExtension),
 }
@@ -20,15 +22,36 @@ pub(super) struct DefinitionSpec {
     pub(super) id: String,
     pub(super) required_revision: Option<String>,
     pub(super) command: Command,
+    pub(super) domain: Option<aw_agent_core::ResourceDomain>,
 }
 
-impl ProcessLaunch<'_> {
+impl<'a> ProcessLaunch<'a> {
+    pub fn resource_domain(self) -> Option<&'a aw_agent_core::ResourceDomain> {
+        match self {
+            Self::Scoped(_, domain) => Some(domain),
+            _ => None,
+        }
+    }
     pub(super) fn sandboxed(self) -> bool {
-        !matches!(self, Self::TrustedHost(_))
+        let launch = match self {
+            Self::Scoped(launch, _) => *launch,
+            _ => self,
+        };
+        !matches!(launch, Self::TrustedHost(_))
     }
 
     pub(super) fn specs(self) -> Result<Vec<DefinitionSpec>> {
         match self {
+            Self::Scoped(launch, domain) => {
+                if launch.resource_domain().is_some() {
+                    return Err(Error::Denied("duplicate extension resource domain"));
+                }
+                let mut specs = launch.specs()?;
+                for spec in &mut specs {
+                    spec.domain = Some(domain.clone());
+                }
+                Ok(specs)
+            }
             Self::TrustedHost(options) => {
                 let (specs, tools, hooks) = options.parsed_for(DEFINITION_ABI)?;
                 if !tools.is_empty() || !hooks.is_empty() {
@@ -40,6 +63,7 @@ impl ProcessLaunch<'_> {
                     .into_iter()
                     .map(|spec| DefinitionSpec {
                         command: spec.command(),
+                        domain: None,
                         id: spec.id,
                         required_revision: spec.required_revision,
                     })
@@ -50,6 +74,7 @@ impl ProcessLaunch<'_> {
                 id: peer.id.clone(),
                 required_revision: Some(peer.revision.as_str().to_owned()),
                 command: peer.plan.command().into(),
+                domain: None,
             }]),
         }
     }

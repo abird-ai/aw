@@ -647,8 +647,26 @@ enum DefaultAccount {
     Selected(ProviderSelection),
 }
 
+// A fresh identity starts from the original recipe, not the last Agent's
+// specialization. Explicitly passing a bound executor still shares its domain.
+struct ExecutorBinding {
+    policy: Arc<dyn resident::SessionExecutor>,
+    bound: Option<Arc<dyn resident::SessionExecutor>>,
+}
+
+impl ExecutorBinding {
+    fn new(policy: Arc<dyn resident::SessionExecutor>) -> Self {
+        let bound = policy.for_agent();
+        Self { policy, bound }
+    }
+
+    fn current(&self) -> &Arc<dyn resident::SessionExecutor> {
+        self.bound.as_ref().unwrap_or(&self.policy)
+    }
+}
+
 pub struct Agent {
-    executor: Option<Arc<dyn resident::SessionExecutor>>,
+    executor: Option<ExecutorBinding>,
     residence: resident::Slot,
     pub(crate) compaction: crate::compaction::live::Live,
     conversation: Arc<Conversation>,
@@ -681,11 +699,16 @@ impl Agent {
     /// Configure subsequent Turns. Never copy a live lease into another Agent.
     pub fn set_session_executor(&mut self, executor: Option<Arc<dyn resident::SessionExecutor>>) {
         self.residence = resident::Slot::Idle;
-        self.executor = executor;
+        self.executor = executor.map(ExecutorBinding::new);
     }
 
+    pub fn resource_domain(&self) -> Option<&crate::ResourceDomain> {
+        self.executor.as_ref()?.current().resource_domain()
+    }
+
+    /// Bound launcher for descendants; not a recipe for unrelated Sessions.
     pub fn session_executor(&self) -> Option<Arc<dyn resident::SessionExecutor>> {
-        self.executor.clone()
+        self.executor.as_ref().map(|e| e.current().clone())
     }
 
     /// Quiesce a retained Session before ending its controller. A lost or
@@ -703,6 +726,9 @@ impl Agent {
             .tools
             .get(&spec.name)
             .ok_or(Error::Denied("unregistered resident Tool"))?;
+        registration
+            .tool
+            .check_resource_domain(self.resource_domain())?;
         // A factory is required even when a specialized owner port exists.
         // Never transfer a live approval, authored scope or route to the guest.
         let dispatch = registration.native_dispatch()?;
@@ -1271,7 +1297,10 @@ impl Agent {
             self.validate_context_program(program.as_ref())?;
         }
         Ok(Self {
-            executor: self.executor.clone(),
+            executor: self
+                .executor
+                .as_ref()
+                .map(|e| ExecutorBinding::new(e.policy.clone())),
             residence: resident::Slot::Idle,
             compaction: Default::default(),
             conversation: Arc::new(Conversation::new(self.options.system_prompt.clone())?),
@@ -2704,7 +2733,7 @@ impl Agent {
         #[cfg(feature = "prompt-image")]
         let options = normalized.as_ref();
         if let Some(executor) = &self.executor {
-            executor.check_binding(self.execution_binding())?;
+            executor.current().check_binding(self.execution_binding())?;
             self.residence.check()?;
         }
         let tool_checks = active_selection.preflight_turn_options(options)?;
@@ -2781,7 +2810,7 @@ impl Agent {
                 worker
             } else {
                 let grants = self.capture_tool_grants(&identity.actor, installed)?;
-                resident::Residence::new(executor.as_ref(), grants)
+                resident::Residence::new(executor.current().as_ref(), grants)
             };
             let prepared = controlled(
                 worker.prepare(self, &prompt, installed, fresh, &self.tool_policy),
