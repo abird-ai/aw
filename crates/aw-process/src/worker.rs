@@ -107,9 +107,16 @@ pub struct Worker {
 
 impl Worker {
     pub async fn spawn(command: Command) -> io::Result<Self> {
+        Self::spawn_in(command, None).await
+    }
+
+    pub async fn spawn_in(
+        command: Command,
+        domain: Option<&aw_resources::ResourceDomain>,
+    ) -> io::Result<Self> {
         let changes = ChildChanges::subscribe()?;
         let (process, output) =
-            Process::spawn_protocol(command, ContainmentRequirement::BestAvailable)
+            Process::spawn_protocol_in(command, ContainmentRequirement::BestAvailable, domain)
                 .await
                 .map_err(process_error)?;
         Ok(Self {

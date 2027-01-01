@@ -607,6 +607,7 @@ name = "aw-process"
 version = "0.17.0"
 dependencies = [
  "aw-platform",
+ "aw-resources",
  "aw-tools",
  "libc",
  "thiserror 2.0.17",
@@ -645,6 +646,13 @@ name = "aw-review-example"
 version = "0.17.0"
 dependencies = [
  "aw-git",
+]
+
+[[package]]
+name = "aw-resources"
+version = "0.17.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

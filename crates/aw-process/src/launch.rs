@@ -2,15 +2,26 @@ use super::*;
 
 /// One host-authorized launch. Only Process can consume the prepared command.
 pub struct Launch {
+    pub(super) resources: Option<aw_resources::ResourceDomain>,
     pub(super) command: Command,
     #[cfg(all(target_os = "linux", feature = "bubblewrap"))]
     pub(super) witness: Option<Witness>,
 }
 
 impl Launch {
+    /// Preserve any pre-existing envelope when a Job inherits its owner.
+    pub fn in_domain(mut self, domain: &aw_resources::ResourceDomain) -> Result<Self> {
+        if self.resources.as_ref().is_some_and(|d| d != domain) {
+            return Err(Error::DeniedBeforeSpawn);
+        }
+        self.resources = Some(domain.clone());
+        Ok(self)
+    }
+
     pub fn direct(command: Command) -> Self {
         Self {
             command,
+            resources: None,
             #[cfg(all(target_os = "linux", feature = "bubblewrap"))]
             witness: None,
         }
@@ -45,6 +56,7 @@ mod linux {
             launcher.arg("--").arg(executable).args(args);
             Ok(Self {
                 command: launcher,
+                resources: None,
                 witness: Some(Witness {
                     socket,
                     report: Report::Pending,

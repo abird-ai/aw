@@ -73,6 +73,8 @@ pub enum Error {
     OwnerGone(&'static str),
     #[error("{0}")]
     Conflict(&'static str),
+    #[error("resource setup before spawn: {0}")]
+    ResourceSetup(io::Error),
     #[error("required closed descendant containment is unavailable")]
     ContainmentUnavailable,
     #[error("process launch authority denied before spawn")]
@@ -93,6 +95,7 @@ impl Error {
         matches!(
             self,
             Self::ContainmentUnavailable
+                | Self::ResourceSetup(_)
                 | Self::DeniedBeforeSpawn
                 | Self::CancelledBeforeSpawn
                 | Self::TimedOutBeforeSpawn
@@ -1018,6 +1021,8 @@ impl Drop for Scope {
 }
 
 pub struct ProcessResult {
+    /// Final leaf counters when available. Not an attribution of stop cause.
+    pub resources: Option<Box<aw_resources::Usage>>,
     pub terminal: ProcessTerminal,
     pub output: ProcessSnapshot,
     closed_scope_empty: bool,
@@ -1036,6 +1041,7 @@ pub type ProtocolStdout = tokio::io::ReadHalf<DuplexStream>;
 
 /// Sole asynchronous owner of one Process/Job execution lifetime.
 pub struct Process {
+    leaf: Option<aw_resources::ProcessLeaf>,
     #[cfg(all(target_os = "linux", feature = "bubblewrap"))]
     witness: Option<launch::Witness>,
     #[cfg(target_os = "linux")]
@@ -1071,13 +1077,24 @@ impl Process {
         command: Command,
         requirement: ContainmentRequirement,
     ) -> Result<(Self, ProtocolStdout)> {
+        Self::spawn_protocol_in(command, requirement, None).await
+    }
+
+    pub async fn spawn_protocol_in(
+        command: Command,
+        requirement: ContainmentRequirement,
+        domain: Option<&aw_resources::ResourceDomain>,
+    ) -> Result<(Self, ProtocolStdout)> {
+        let mut launch = Launch::direct(command);
+        if let Some(domain) = domain {
+            launch = launch.in_domain(domain)?;
+        }
         let (reader, writer) = tokio::io::duplex(16 * 1024);
         let options = SpawnOptions {
             stdin_open: true,
             ..Default::default()
         };
-        let process =
-            Self::spawn_inner(Launch::direct(command), options, requirement, Some(writer)).await?;
+        let process = Self::spawn_inner(launch, options, requirement, Some(writer)).await?;
         Ok((process, tokio::io::split(reader).0))
     }
 
@@ -1108,6 +1125,12 @@ impl Process {
     ) -> Result<Self> {
         requirement.require_supported()?;
         let mut command = launch.command;
+        let leaf = launch
+            .resources
+            .as_ref()
+            .map(|domain| domain.bind(command.as_std_mut()))
+            .transpose()
+            .map_err(Error::ResourceSetup)?;
         let SpawnOptions {
             stdin_open,
             stdout,
@@ -1198,6 +1221,7 @@ impl Process {
             request_socket,
             #[cfg(all(target_os = "linux", feature = "bubblewrap"))]
             witness: launch.witness,
+            leaf,
             scope: Scope::new(platform, child, pid),
             stdin,
             stdout: stdout_reader,
@@ -1215,6 +1239,13 @@ impl Process {
 
     pub fn pid(&self) -> u32 {
         self.scope.pid()
+    }
+
+    pub fn resource_usage(&self) -> io::Result<Option<aw_resources::Usage>> {
+        self.leaf
+            .as_ref()
+            .map(aw_resources::ProcessLeaf::usage)
+            .transpose()
     }
 
     pub fn snapshot(&self) -> ProcessSnapshot {
@@ -1503,6 +1534,22 @@ impl Process {
             Some(witness) => witness.settle(exit, stop),
             None => (exit, stop, occupancy),
         };
+        if let Some(leaf) = &self.leaf {
+            // Sweep this launch even if a descendant left the process group.
+            // Never upgrade independent containment or stop evidence.
+            let empty = async {
+                if leaf.populated()? {
+                    leaf.terminate()?;
+                    while leaf.populated()? {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                Ok::<_, io::Error>(())
+            };
+            if !matches!(timeout(REAP_DEADLINE, empty).await, Ok(Ok(()))) {
+                self.lifecycle.cleanup = Some(Cleanup::Unknown);
+            }
+        }
         self.drain_output().await;
         self.lifecycle.sink = None;
         let output = self.snapshot();
@@ -1511,6 +1558,7 @@ impl Process {
         #[cfg(unix)]
         let closed_scope_empty = false;
         ProcessResult {
+            resources: self.resource_usage().ok().flatten().map(Box::new),
             closed_scope_empty,
             terminal: ProcessTerminal {
                 exit,
@@ -1988,6 +2036,44 @@ mod tests {
         assert_eq!(result.terminal.exit, ProcessExit::Code(0));
         assert_eq!(result.terminal.stop_reason(), None);
         assert_eq!(result.output.stdout.head, b"hello");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires a disposable delegated aw-owner unit and AW_BASH"]
+    async fn delegated_oom_keeps_stop_provenance() {
+        let domain = aw_resources::ResourceDomain::new(
+            "memory-max=32MiB,swap-max=0,cpu-quota=20%,tasks-max=4"
+                .parse()
+                .unwrap(),
+        );
+        let mut cmd = Command::new(std::env::var_os("AW_BASH").unwrap());
+        cmd.env_clear().arg("-c").arg(
+            r#"
+            set -eu
+            IFS=: read -r id controllers group < /proc/self/cgroup
+            test "$(<"/sys/fs/cgroup$group/../memory.max")" = 33554432
+            for ((i=0;i<40000;i++)); do :; done
+            printf -v bounded '%67108864s' ''
+        "#,
+        );
+        let launch = Launch::direct(cmd).in_domain(&domain).unwrap();
+        let process = Process::spawn_prepared(
+            launch,
+            SpawnOptions::default(),
+            ContainmentRequirement::BestAvailable,
+        )
+        .await
+        .unwrap();
+        let result = process
+            .wait(std::future::pending(), Duration::from_secs(10))
+            .await;
+        assert_eq!(result.terminal.exit, ProcessExit::Signal(9));
+        assert_eq!(result.terminal.stop_reason(), None);
+        let usage = result.resources.unwrap();
+        assert_eq!(usage.oom_kills, Some(1));
+        assert_eq!(domain.usage().unwrap().tasks, Some(0));
+        assert!(domain.usage().unwrap().throttled_usec.unwrap() > 0);
     }
 
     #[cfg(unix)]
