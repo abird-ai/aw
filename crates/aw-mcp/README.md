@@ -5,6 +5,13 @@ and Streamable HTTP. The optional `server` feature exposes an existing,
 authenticated AW control service to an MCP client over an explicit local
 connection. Both paths reuse the original tool and execution owners.
 
+## Connect to one server from Rust
+
+[Choose Tools, prompts and exact resource URIs independently](../../.agents/docs/SDK.md#select-mcp-capabilities-independently).
+Use `Mcp::http` or `Mcp::from_options`, then `connect` or `connect_in`.
+The returned handles share one peer. Resolving a prompt neither modifies
+Agent history nor invokes a model. [Local stdio test](tests/connected.rs).
+
 ## Inspect a running Linux owner over stdio
 
 Start the owner with `aw agent --server-control --server-socket "$SOCKET"` and its usual Session and tool options. Discover the Agent once and save its canonical ref. Configure your MCP client to run `aw mcp attach` with that socket and the saved ref.

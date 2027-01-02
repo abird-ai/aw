@@ -638,8 +638,10 @@ pub(super) async fn subscribe_authorized(
     conn: &Arc<Connection>,
     tools_granted: bool,
     uris: &BTreeSet<String>,
+    prompt_list: bool,
+    resource_list: bool,
 ) -> Result<()> {
-    if !tools_granted && uris.is_empty() {
+    if !tools_granted && uris.is_empty() && !prompt_list && !resource_list {
         return Ok(());
     }
     let (version, caps) = {
@@ -670,10 +672,12 @@ pub(super) async fn subscribe_authorized(
     }
     let mut filter = SubscriptionFilter::default();
     filter.tools_list_changed = tools_granted.then_some(true);
-    filter.resources_list_changed = (!uris.is_empty()).then_some(true);
+    filter.resources_list_changed = (resource_list || !uris.is_empty()).then_some(true);
+    filter.prompts_list_changed = prompt_list.then_some(true);
     filter.resource_subscriptions = (!uris.is_empty()).then(|| uris.iter().cloned().collect());
     let filter = filter.supported_by(&caps);
     if filter.tools_list_changed != Some(true)
+        && filter.prompts_list_changed != Some(true)
         && filter.resources_list_changed != Some(true)
         && filter.resource_subscriptions.is_none()
     {
@@ -815,7 +819,7 @@ fn push_event(rows: &mut Vec<DataRow>, server: &str, changed: Changed) -> Result
     Ok(())
 }
 
-/// Only explicit CLI actions read MCP data. No data is admitted as system
+/// Only explicit actions read MCP data. No data is admitted as system
 /// instructions or context, and no server notification launches any tool.
 pub async fn inspect_data(options: &Options, action: &DataAction) -> Result<Vec<DataRow>> {
     let (servers, grants) = options.parsed()?;
@@ -844,83 +848,115 @@ pub async fn inspect_data(options: &Options, action: &DataAction) -> Result<Vec<
         }
         let conn = connect(&spec).await?;
         let server = spec.id();
-        let selected = match action {
-            DataAction::Prompts => {
-                capability(&conn, "prompt")?;
-                prompts(&conn)
-                    .await?
-                    .into_iter()
-                    .map(|p| {
-                        let mut row = DataRow::new(server, "prompt", &p.name);
-                        row.arguments = prompt_argument_views(&p)?;
-                        row.description = p.description;
-                        Ok(row)
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            }
-            DataAction::Resources => {
-                capability(&conn, "resource")?;
-                resources(&conn)
-                    .await?
-                    .into_iter()
-                    .map(|r| {
-                        let mut row = DataRow::new(server, "resource", &r.name);
-                        row.uri = Some(r.uri);
-                        row.description = r.description;
-                        row
-                    })
-                    .collect()
-            }
-            DataAction::Templates => {
-                capability(&conn, "resource")?;
-                templates(&conn)
-                    .await?
-                    .into_iter()
-                    .map(|t| {
-                        let mut row = DataRow::new(server, "template", &t.name);
-                        row.uri = Some(t.uri_template);
-                        row.description = t.description;
-                        row
-                    })
-                    .collect()
-            }
-            DataAction::Prompt { name, args, .. } => {
-                capability(&conn, "prompt")?;
-                let found = prompts(&conn)
-                    .await?
-                    .into_iter()
-                    .find(|p| p.name == *name)
-                    .ok_or(Error::Denied("MCP prompt not advertised"))?;
-                get_prompt(&conn, server, &found, &arguments(args)?).await?
-            }
-            DataAction::Read { uri, .. } => {
-                capability(&conn, "resource")?;
-                valid_uri(uri)?;
-                if !resources(&conn).await?.iter().any(|r| &r.uri == uri) {
-                    return Err(Error::Denied("MCP resource URI not advertised"));
-                }
-                read(&conn, server, uri).await?
-            }
-            DataAction::ReadTemplate { name, args, .. } => {
-                capability(&conn, "resource")?;
-                let found = templates(&conn)
-                    .await?
-                    .into_iter()
-                    .find(|t| t.name == *name)
-                    .ok_or(Error::Denied("MCP template not advertised"))?;
-                let expanded = expand_template(&found.uri_template, &arguments(args)?)?;
-                read(&conn, server, &expanded).await?
-            }
-            DataAction::Watch {
-                resource, seconds, ..
-            } => watch(&conn, server, resource.as_deref(), *seconds).await?,
-        };
+        let selected = inspect_connected(&conn, server, action, None).await?;
         if rows.len().saturating_add(selected.len()) > MAX_ENTRIES {
             return Err(Error::Limit("MCP discovery aggregate exceeds 128 rows"));
         }
         rows.extend(selected);
     }
     Ok(rows)
+}
+
+/// The CLI and SDK share the same advertised-name, pagination, provenance
+/// and content checks. Never reconnect between selection and retrieval.
+pub(super) async fn inspect_connected(
+    conn: &Connection,
+    server: &str,
+    action: &DataAction,
+    pinned: Option<u64>,
+) -> Result<Vec<DataRow>> {
+    let revision = match action {
+        DataAction::Prompts | DataAction::Prompt { .. } => Some(&conn.revisions.prompts),
+        DataAction::Watch { .. } => None,
+        _ => Some(&conn.revisions.resources),
+    };
+    let initial = pinned.or_else(|| revision.map(|r| r.load(Ordering::Acquire)));
+    let check = || {
+        if initial != revision.map(|r| r.load(Ordering::Acquire)) {
+            return Err(Error::Denied("MCP data changed during selection"));
+        }
+        Ok(())
+    };
+    check()?;
+    let selected = match action {
+        DataAction::Prompts => {
+            capability(conn, "prompt")?;
+            prompts(conn)
+                .await?
+                .into_iter()
+                .map(|p| {
+                    let mut row = DataRow::new(server, "prompt", &p.name);
+                    row.arguments = prompt_argument_views(&p)?;
+                    row.description = p.description;
+                    Ok(row)
+                })
+                .collect::<Result<Vec<_>>>()?
+        }
+        DataAction::Resources => {
+            capability(conn, "resource")?;
+            resources(conn)
+                .await?
+                .into_iter()
+                .map(|r| {
+                    let mut row = DataRow::new(server, "resource", &r.name);
+                    row.uri = Some(r.uri);
+                    row.description = r.description;
+                    row
+                })
+                .collect()
+        }
+        DataAction::Templates => {
+            capability(conn, "resource")?;
+            templates(conn)
+                .await?
+                .into_iter()
+                .map(|t| {
+                    let mut row = DataRow::new(server, "template", &t.name);
+                    row.uri = Some(t.uri_template);
+                    row.description = t.description;
+                    row
+                })
+                .collect()
+        }
+        DataAction::Prompt { name, args, .. } => {
+            capability(conn, "prompt")?;
+            let found = prompts(conn)
+                .await?
+                .into_iter()
+                .find(|p| p.name == *name)
+                .ok_or(Error::Denied("MCP prompt not advertised"))?;
+            check()?;
+            get_prompt(conn, server, &found, &arguments(args)?).await?
+        }
+        DataAction::Read { uri, .. } => {
+            capability(conn, "resource")?;
+            valid_uri(uri)?;
+            if !resources(conn).await?.iter().any(|r| &r.uri == uri) {
+                return Err(Error::Denied("MCP resource URI not advertised"));
+            }
+            check()?;
+            read(conn, server, uri).await?
+        }
+        DataAction::ReadTemplate { name, args, .. } => {
+            capability(conn, "resource")?;
+            let found = templates(conn)
+                .await?
+                .into_iter()
+                .find(|t| t.name == *name)
+                .ok_or(Error::Denied("MCP template not advertised"))?;
+            let expanded = expand_template(&found.uri_template, &arguments(args)?)?;
+            check()?;
+            read(conn, server, &expanded).await?
+        }
+        DataAction::Watch {
+            resource, seconds, ..
+        } => watch(conn, server, resource.as_deref(), *seconds).await?,
+    };
+    check()?;
+    if selected.len() > MAX_ENTRIES {
+        return Err(Error::Limit("MCP discovery exceeds 128 rows"));
+    }
+    Ok(selected)
 }
 
 #[cfg(test)]

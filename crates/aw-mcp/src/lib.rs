@@ -2,6 +2,8 @@
 //! Discovery is not authorization. The existing Agent tool loop owns effects.
 //! No background server is started merely by constructing these options.
 #![forbid(unsafe_code)]
+mod client;
+pub use client::{Connected, Mcp, PromptRequest, Prompts, Resources};
 mod legacy_sse;
 mod resources;
 #[cfg(feature = "server")]
@@ -728,6 +730,9 @@ mod resident;
 pub use resident::WithMcpTools;
 
 impl Tool for RemoteTool {
+    fn is_available(&self) -> bool {
+        self.check_revision().is_ok()
+    }
     fn check_resource_domain(&self, domain: Option<&aw_resources::ResourceDomain>) -> Result<()> {
         if self.conn._child.is_some() && self.conn.leaf.as_ref().map(|leaf| leaf.domain()) != domain
         {
@@ -844,6 +849,9 @@ impl ImportedTool for RemoteResource {
     }
 }
 impl Tool for RemoteResource {
+    fn is_available(&self) -> bool {
+        self.check_revision().is_ok()
+    }
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }
@@ -1303,12 +1311,16 @@ impl PreparedTools {
         // A descriptor may have changed since discovery. Check the whole batch before registration.
         for grant in self.grants.iter() {
             grant.tool.check_revision()?;
+            grant.tool.check_resource_domain(agent.resource_domain())?;
         }
         let actor = agent.actor().clone();
+        let mut registrations = Vec::with_capacity(self.grants.len());
+        let mut permissions = Vec::with_capacity(self.grants.len());
         for GrantedTool { source, tool } in self.grants.iter() {
-            agent.register_source_tool(tool.clone(), source.clone())?;
-            agent.permit_registered_source_tool(actor.clone(), tool.name(), source)?;
+            registrations.push((tool.clone() as Arc<dyn Tool>, source.clone()));
+            permissions.push((actor.clone(), tool.name().to_owned(), source.clone()));
         }
+        agent.install_source_batch(Vec::new(), registrations, permissions)?;
         Ok(self.grants.len())
     }
 }
@@ -1334,21 +1346,56 @@ pub async fn prepare_tools_in(
     if sources.is_empty() {
         return Ok(PreparedTools::default());
     }
-    let resource_grants: BTreeSet<(String, String)> = options
-        .resource_allow
-        .iter()
-        .map(|entry| {
-            let (server, uri) = entry
-                .split_once(':')
-                .expect("resource grant validated by parsed()");
-            (server.to_owned(), uri.to_owned())
-        })
-        .collect();
-    let mut prepared = Vec::new();
-    let mut names = BTreeSet::new();
-    let mut available = BTreeSet::<(String, String)>::new();
+    let mut preparation = Preparation::new(options, grants);
     for spec in sources {
-        let conn = connect_in(&spec, domain).await?;
+        preparation
+            .discover(spec.id(), connect_in(&spec, domain).await?, false, false)
+            .await?;
+    }
+    preparation.finish()
+}
+
+struct Preparation {
+    grants: ToolGrants,
+    resource_grants: BTreeSet<(String, String)>,
+    prepared: Vec<GrantedTool>,
+    names: BTreeSet<String>,
+    available: ToolGrants,
+}
+impl Preparation {
+    fn new(options: &Options, grants: ToolGrants) -> Self {
+        let resource_grants: BTreeSet<(String, String)> = options
+            .resource_allow
+            .iter()
+            .map(|entry| {
+                let (server, uri) = entry
+                    .split_once(':')
+                    .expect("resource grant validated by parsed()");
+                (server.to_owned(), uri.to_owned())
+            })
+            .collect();
+        Self {
+            grants,
+            resource_grants,
+            prepared: Vec::new(),
+            names: BTreeSet::new(),
+            available: BTreeSet::new(),
+        }
+    }
+    async fn discover(
+        &mut self,
+        server: &str,
+        conn: Arc<Connection>,
+        prompts: bool,
+        resources: bool,
+    ) -> Result<()> {
+        let Self {
+            grants,
+            resource_grants,
+            prepared,
+            names,
+            available,
+        } = self;
         // Bound tool descriptors and pin current provenance before registration.
         let tool_revision = conn.revisions.tools.load(Ordering::Acquire);
         let tools = discovered(&conn).await?;
@@ -1364,22 +1411,22 @@ pub async fn prepare_tools_in(
             if !label(remote_name, 48) {
                 return Err(Error::Denied("invalid/unbounded MCP discovered tool name"));
             }
-            let local = format!("mcp__{}__{remote_name}", spec.id());
+            let local = format!("mcp__{server}__{remote_name}");
             if !label(&local, 64) || !names.insert(local) {
                 return Err(Error::Denied(
                     "invalid/duplicate MCP discovered tool identifier",
                 ));
             }
-            available.insert((spec.id().to_owned(), remote_name.to_owned()));
+            available.insert((server.to_owned(), remote_name.to_owned()));
             // Only explicit grants consume slots or require schema compilation.
-            if grants.contains(&(spec.id().to_owned(), remote_name.to_owned())) {
-                let (_name, desc, validator) = offered(remote, spec.id())?;
+            if grants.contains(&(server.to_owned(), remote_name.to_owned())) {
+                let (_name, desc, validator) = offered(remote, server)?;
                 offered_tools.push((remote_name.to_owned(), desc, validator));
             }
         }
         let selected_uris = resource_grants
             .iter()
-            .filter(|(id, _)| id == spec.id())
+            .filter(|(id, _)| id == server)
             .map(|(_, uri)| uri.to_owned())
             .collect::<BTreeSet<_>>();
         let resource_tool = if selected_uris.is_empty() {
@@ -1397,7 +1444,7 @@ pub async fn prepare_tools_in(
             {
                 return Err(Error::Denied("MCP resource grant URI not advertised"));
             }
-            let name = format!("mcp__{}__resource_read", spec.id());
+            let name = format!("mcp__{server}__resource_read");
             if !label(&name, 64) || !names.insert(name.clone()) {
                 return Err(Error::Denied(
                     "MCP resource tool collides with an advertised name",
@@ -1422,8 +1469,14 @@ pub async fn prepare_tools_in(
             .as_ref()
             .map(|(_, selected, _)| selected)
             .unwrap_or(&no_uris);
-        resources::subscribe_authorized(&conn, !offered_tools.is_empty(), uris_for_subscription)
-            .await?;
+        resources::subscribe_authorized(
+            &conn,
+            !offered_tools.is_empty(),
+            uris_for_subscription,
+            prompts,
+            resources,
+        )
+        .await?;
         if conn.revisions.tools.load(Ordering::Acquire) != tool_revision
             || resource_tool.as_ref().is_some_and(|(_, _, revision)| {
                 conn.revisions.resources.load(Ordering::Acquire) != *revision
@@ -1433,7 +1486,7 @@ pub async fn prepare_tools_in(
                 "MCP capabilities changed before registration",
             ));
         }
-        let source = ToolSource::new(SourceKind::Mcp, spec.id(), epoch()?)?;
+        let source = ToolSource::new(SourceKind::Mcp, server, epoch()?)?;
         for (remote, desc, validator) in offered_tools {
             prepared.push(GrantedTool {
                 source: source.clone(),
@@ -1457,13 +1510,20 @@ pub async fn prepare_tools_in(
                 }),
             });
         }
+        Ok(())
     }
-    if grants.iter().any(|grant| !available.contains(grant)) {
-        return Err(Error::Denied("MCP grant names an undiscovered tool"));
+    fn finish(self) -> Result<PreparedTools> {
+        if self
+            .grants
+            .iter()
+            .any(|grant| !self.available.contains(grant))
+        {
+            return Err(Error::Denied("MCP grant names an undiscovered tool"));
+        }
+        Ok(PreparedTools {
+            grants: self.prepared.into(),
+        })
     }
-    Ok(PreparedTools {
-        grants: prepared.into(),
-    })
 }
 
 /// Connect, discover and admit current capabilities on one Agent.
