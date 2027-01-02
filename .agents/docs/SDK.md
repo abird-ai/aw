@@ -166,6 +166,23 @@ parts.seal(0)?;
   releases fully sealed parts in logical order to normal acceptance checks.
   No new HTTP dialect, durable storage, Tool replay or live stream.
 
+## Submit an immediate Session Input
+
+For an attached, unfrozen in-memory Session with the original local
+provider selection, submit one untargeted Input on the ordinary drive:
+
+```rust
+let input = Input::follow_up("Compare").attach(clip).text("with this change");
+let turn = session.turn(&selection).input(sequence, input)?
+    .on_preview(show_delta).cancel_on(&stop).run_next().await?;
+```
+
+Use a fresh `NonZeroU64` from the Actor’s self-Message sequence. Text alone
+needs no media feature. Ordered parts need the corresponding input support,
+not `realtime`. The Runtime requires synchronous unchanged admission and an
+idle, unheld inbox. No replacement for durable admission, no pending text
+projection, no targeting another Turn. Lost responses do not authorize retry.
+
 ## Submit a timed demonstration
 
 With `aw-agent-core/realtime`, bind an in-memory Session to its current
@@ -184,12 +201,16 @@ let mut call = session.conversation(&selection)
 let stop = call.cancellation(); // hand to the UI before capture
 let mut take = call.begin_input(sequence)?;
 take.push(microphone.id, audio_time, audio)?;
-take.push(window.id, video_time, video)?;
+take.push_window(window.id, video_time, video, frame_times)?;
 take.point(point)?;
 take.text("Why does this jump?")?;
 let turn = take.submit(cut).await?;
 ```
 
+- To configure ordinary callbacks before submission, use
+  `take.seal(cut)?.on_event(observe).on_preview(show).run_next().await?`.
+  Sealing performs no dispatch. Dropping it releases the take. Drive
+  cancellation is additional to device/consent withdrawal.
 - Each `realtime::Track` declares a unique binding ID, source and byte
   reservation. Use one complete segment per selected media track, up to
   eight tracks and 32 MiB of media. Supply normalized times relative to
@@ -211,8 +232,10 @@ let turn = take.submit(cut).await?;
   `select_inputs(&tracks)` rechecks the complete route; use fresh increasing
   IDs for new sources. Cancel the binding immediately on consent loss.
 - `call.present(&turn, part_index, endpoint, authorize)?` borrows one
-  released part of the current answer after a separate sink check. Report
-  `queued_through` then `presented_through` in sink units. Flush on
+  released part of the current answer. Use a short, repeatable endpoint
+  check. Recheck with `presentation.check()?` before output; reporting
+  `queued_through` and `presented_through` also rechecks the route, current
+  selection and endpoint. Flush on denial or
   `interrupted().await`: Stop, a new take, a route change or explicit
   `call.stop_playback()` fences the old response, not its settlement.
 - A silent video needs no microphone or placeholder text. Choose
@@ -273,8 +296,12 @@ let turn = session.turn(&selection).run_next().await?;
   then `store.sessions(&writer)?`. Only plain single-owner text Sessions
   on `main` are supported. No stock migration, queue, shared authority,
   automatic failover or full Host parity. For atomic workflow linkage,
-  `store.in_transaction(&mut tx).fork(&writer, &request).await?` returns
-  provisional coordinates. Open the new Session only after commit.
+  `store.in_transaction(&mut tx)` supports `create(&writer, title, binding)`
+  and `fork(&writer, &request)`. Both return provisional coordinates; open
+  only after commit. On a blocked head use
+  `sessions.inspect_active(id, "main", turn).await?` under the current
+  writer. Inspect the original receipts and possible detached result. No
+  claim transfer, acknowledgement, attachment or replay.
 - [Borrowed admission](../../crates/aw-store/tests/admission.rs) uses
   `EmbeddedSqlite::new(namespace).in_transaction(&tx)` or
   `postgres.in_transaction(&mut tx)`. The **application** owns reservation,
@@ -526,6 +553,15 @@ let outcome = inputs.wait(&queued).cancel_on(&leave_view).await?;
   provisional transcription local. A stale revision never retargets an edit.
   For immediate ordered content, `input.bind_immediate(&mut options)?`
   returns the matching Actor payload. This does not enable queued media.
+- `let mut edit = inputs.dictate(&draft, range).await?` pins a UTF-8
+  selection before recognition. `edit.transcript.partial(0, words)?`
+  replaces a caption; `confirm(0, final_words)?` seals that span. Supply
+  successive ordinals and spacing. Identical finals are idempotent.
+  `edit.save(key).await?` rejects silence, unconfirmed words, invalid
+  streams and stale plans. Drop to cancel before saving. For a standalone
+  Input, feed `let mut transcript = Transcript::default();` and use
+  `Input::follow_up(transcript.finish()?)`. No microphone, automatic Send
+  or parsing of speech as commands.
 - `stage`, `drafts`, `read`, `edit` and `enqueue_draft` use plan revisions.
   `enqueue` combines a keyed Add and exact Send; interruption can leave
   an unsent draft. Reuse the same key and content. Only native singleton
@@ -535,6 +571,23 @@ let outcome = inputs.wait(&queued).cancel_on(&leave_view).await?;
   `Placement::After(&anchor)` in the observed plan. Use `set_intent`,
   `remove_draft` or a single `change_draft` to combine text, intent and
   ordering edits. Changing a draft is not retargeting a published Send.
+- To steer instead, pull the observed item, change intent, then send
+  from the Host Store lane. Use the same private writer for all three:
+
+  ```rust
+  let draft = inputs.pull_keyed(&queued, pull_key).await?;
+  let intent = Intent::Steer { turn };
+  let updated = inputs.set_intent(&draft, intent.clone(), edit_key).await?;
+  let writer = context.with_agent_state_writer_epoch(epoch);
+  service.inputs(&runtime).send_draft(&writer, &inputs, &updated, send_key)?;
+  ```
+
+  A failed control never restores the old delivery or silently starts
+  another Turn. For a confirmed self-Send, inspect
+  `inputs.control_delivery(pull_key, send_key, &intent).await?` or
+  `inputs.wait_control(pull_key, send_key, &intent, &stop).await?`.
+  For a directly staged draft use its Add key instead of `pull_key`.
+  A matching boundary or response alone does not prove an answer.
 - `list().await?.pending()` shows editable rows, not implicit selection.
   `move_before`, `move_after`, `replace` and `remove` require observed
   Queue revisions; refresh after a conflict. `edit_queue` applies an
@@ -579,6 +632,10 @@ nonblocking. `next()` continues checks, never grants an effect. A required
 decision error or panic refuses the candidate. Observers are synchronous
 and infallible at the interface; panics cannot roll back facts.
 
+- For Runtime Messages the host can use `runtime.add_actor_hook(&owner,
+  recipient, epoch, registration)?` instead of a global `add_hook`. The
+  exact recipient and generation scope ends at retirement. Explicit edits
+  fence deferred continuations. Authenticated Cancel cannot be vetoed.
 - `turn::start()`, `input::admit()`, `context::prepare()`, `step::decide()`,
   `tool::call()` and `tool::result()` use the native Hook chain. Only an
   authenticated managed continuation port can defer. A system prefix is
@@ -685,6 +742,8 @@ for child in turn.delegations() {
   takes a synchronous, effect-free constructor for a typed Read function.
   The first authorized execution creates its handler. Fresh Agents keep
   the original registration, schema and grants, not the handler instance.
+  With `structured-output` alone use `tool::read_factory_with_schema(name,
+  description, contract, make, project)` with a compiled `TypedSchema<A>`.
 - Local definitions support nested specialists and explicitly reusable
   trusted function Reads. The parent and each subtree retain their own
   attempt and call ceilings. The maximum local depth is four. No journal,
@@ -731,6 +790,10 @@ Alternatively consume the binding directly with
 `reviewer.submit(Input::follow_up(text), send_key).await?`. The worker
 keeps its existing conversation, scheduling, budget and grant checks.
 Use a fresh selection and key for a new request. No automatic resend.
+After releasing the root, `agents.wait_child_delivery(window, &creation_key,
+&send_key).await?` follows a confirmed Send. Use `context.for_request`
+for one budget charge, Stop and an absolute deadline. Timeout only detaches
+observation; reinspect the same keys.
 
 This Tool confirms **submission only**. The parent need not hold an
 execution root waiting for the child. The original host can observe an
@@ -748,12 +811,22 @@ when the original review is attached and verified.
 let docs = aw_mcp::Mcp::http("docs", endpoint)
     .allow_tools(["lookup"])
     .allow_prompts(["review"])
+    .allow_templates(["document"])
     .allow_resources(["docs://review/result"])
     .connect().await?;
 docs.tools().install(&mut agent)?;
 let messages = docs.prompts().get("review")?
     .arg("path", "src/lib.rs")?.resolve().await?;
 let rows = docs.resources().read("docs://review/result").await?;
+```
+
+`docs.resources().templates().await?` lists selected names. For an
+advertised `docs://review/{name}`, select both the template name and the
+**exact expanded URI**. There is no wildcard grant.
+
+```rust
+let rows = docs.resources().template("document")?
+    .arg("name", "result")?.resolve().await?;
 ```
 
 For stdio use `Mcp::from_options(options)?`. All three handles use one

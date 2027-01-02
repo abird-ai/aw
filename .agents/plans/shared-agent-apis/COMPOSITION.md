@@ -39,12 +39,14 @@ copy a transcript or translate a Tool call into a second execution loop.
 - [Persistent](../../../crates/aw-host/src/service/collaborator.rs):
   `agents.collaborator` binds the original private child. One keyed
   background submission, not a wait while holding the parent's root.
-  Read the original execution with `child_delivery`. No implicit handoff.
+  Read `child_delivery` or use `wait_child_delivery` after releasing the
+  root. Neither changes foreground routing.
   The [application example](../../../examples/sdk-client/test_owner_join.py)
   changes its foreground only after reconciling the original review.
 - [MCP](../../../crates/aw-mcp/src/client.rs): one peer, separate Tool,
-  prompt and resource selections pinned to the original source and
-  revisions. `docs.revoke()` retires that selection. Use
+  prompt, resource and template selections pinned to the original source
+  and revisions. Expanded URIs require exact access. `docs.revoke()`
+  retires the selection. Use
   `docs.tools().install(&mut agent)?`;
   do not reinterpret third-party Tools as fresh trusted definitions.
   Existing selected Control server, child MCP and Skill routes remain

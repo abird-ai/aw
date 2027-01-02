@@ -50,6 +50,13 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 - [x] Separated Tool installation, prompt resolution and resource reads
   on one selected peer. Recheck the original offer on use.
 
+### `d19d6cc4` through `4e67bc19` — local SDK profiles
+
+- [x] Managed delivery, per-call specialist reservations, keyed self-Sends,
+  private child approval review and foreground reconciliation. Fenced SQL
+  links and forks, connected MCP selections and native HTTP send hooks.
+  [Local validation](#a1-integration-after-9c13c942). No backend enrollment.
+
 ## Current work
 
 - [x] **[Admitted text](README.md#selection-on-admitted-text).** Share
@@ -79,9 +86,9 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 - [x] **Bound clients.** Attach scoped Inputs and approvals once. Take
   the private watcher before the Session drive. No ambient discovery.
 - [~] **Remaining bindings.** Direct and managed drives compose lifecycle
-  observation with one preview or combined sink. `tool::read_factory` binds
-  lazy local typed handlers per execution identity. Other component types,
-  delivery owners and allocation comparisons remain open.
+  observation with one preview or combined sink, including a sealed take.
+  Local Read factories accept derived or precompiled schemas. Other
+  component types, delivery owners and allocation comparisons remain open.
 
 ### Managed Sessions
 
@@ -124,17 +131,17 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   edits, keyed delete, selected and observed-head pull, lost-response
   lookup and fenced pre-Run recovery. The terminal can reopen a transfer
   with `/pending saved ID REV`.
-- [ ] **Remaining handoffs.** Extend the [managed binding](#managed-sessions)
-  and exact claim-at-Begin checks beyond private native Followups. Cover
-  changing the intent of a pending delivery against admission and live
-  steering, with no retargeting of claimed work.
+- [~] **Handoffs.** `send_draft` binds one observed private draft to its
+  original Host, Store and writer, including live controls. Pull, intent
+  change and Send are explicit separate operations, never retargeting a
+  claim. Extend exact claim-at-Begin checks to other owners.
 - [ ] **Empty selection.** A key can recover a transferred revision.
   No unobserved pop or durable empty outcome until its owner can record
   one without losing the original delivery. Keep autosave separate.
-- [~] **Ordered content.** Browser attachments and finite takes share
-  `Input::bind_immediate`; `replace_text` edits a UTF-8 range without
-  rebuilding media. SQLite v81 pending and draft custody holds a single
-  text payload; immediate web parts do not identify queued revisions.
+- [~] **Ordered content.** Attached memory Sessions, browser attachments
+  and finite takes share `Input::bind_immediate`; `replace_text` edits a
+  UTF-8 range without rebuilding media. SQLite v81 pending items and drafts
+  hold one text payload; immediate web parts do not identify queued revisions.
   No attaching by predecessor receipt or implicit format change. Reuse [model parts](../provider-contracts-2026-12-20/MULTIMODAL.md#small-rust-surface)
   and existing private media custody. Bind immutable attachments to each
   revision; cover authorization, quota, cleanup, suppression and restore.
@@ -142,11 +149,13 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   independently on complete support; no text-only fallback.
 - [~] **[Exact delivery](INPUTS.md#wait-for-my-submission).** Private
   `status_keyed` and cancellable `wait_keyed` follow a self-Send across
-  moves; even equal-text replacement supersedes it. Share the correlation
-  path with child, live and additional store-only readers.
-- [ ] **Callers and backends.** Port SDK, terminal, browser and remote
-  adapters to the same operations. Distinguish admission Hold, Stop,
-  checkpoint resume and delivery reconciliation. Preserve existing
+  moves; even equal-text replacement supersedes it. Private child and
+  control waits share the observation loop. Terminal control inspection
+  reads Add, Send and the exact journal boundary in one snapshot. Other
+  backends and remote observers remain open.
+- [~] **Callers and backends.** SDK and terminal share control inspection.
+  Port the remaining browser, terminal and remote adapters. Distinguish
+  admission Hold, Stop, checkpoint resume and delivery reconciliation. Preserve existing
   formats, negotiation and receipts. Qualify each [backend target](INPUTS.md#backend-targets)
   under the storage rollout; require separate format and consumer approval.
 
@@ -168,11 +177,13 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   change interrupts old sinks. Verify actual devices, decoders and timing.
   Save explicitly through qualified attachment custody. Integrate durable
   Host Event checkpoints without a second event log.
-- [ ] **Composition.** Dictate into an exact draft revision. Save or
-  queue admitted clips. Mix typed content, camera, screen and aligned
-  pointer or typed data. Keep unsupported combinations explicit.
+- [~] **Composition.** Caller-fed `Transcript` replaces partials and
+  deduplicates confirmed spans. `inputs.dictate` pins the private draft
+  and UTF-8 selection for one keyed save. No recognizer. Clip retention,
+  typed data and live capture adapters remain open.
 - [~] **Conversation.** Manual takes and whole-route track changes
-  between takes use the existing driver. Hands-free capture, composed
+  between takes use the existing driver. Endpoint progress rechecks consent
+  and the Actor Envelope. Hands-free capture, composed
   speech and synchronized device interruption remain open. Gate continuous
   context and native duplex on disclosure, usage, Tool custody and settlement.
 - [ ] **[Live tasks and guidance](REALTIME.md#talk-while-work-runs).**
@@ -198,8 +209,9 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   descriptors, approval, Tool group completion, specialist review and
   live compaction selectors. Preserve observer failures without giving
   observers a veto or a new dispatch path.
-- [~] **Remaining hook owners.** Runtime deferral preserves the original
-  participant evidence. Native HTTP chat and standalone compaction support
+- [~] **Remaining hook owners.** Exact recipient hooks share the Runtime
+  registry and expire on retirement. Deferral preserves participant
+  evidence. Native HTTP chat and standalone compaction support
   metadata-only send veto, first poll and final metering. Project additional
   senders and Runtime, Event and Host lifecycle bindings. Port actual
   handlers with exact registration and continuation custody. Reject
@@ -237,8 +249,9 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   fences its planner before the send and selects the reviewer only after
   exact Turn and binding reconciliation. No Session or driver transfer.
 - [~] **MCP integration.** Pin connected selections to one source and
-  original revisions; recheck on peer entry and release. Explicit revoke
-  retires data and installed Tools. Compose
+  original revisions; recheck on peer entry, pagination and release.
+  Template reads require both name and exact expanded URI. Explicit
+  revoke retires data and installed Tools. Compose
   Tools, prompt resolution, resource reads and approved local skills.
   Separate consuming remote content from serving an existing Agent.
   Gate richer media and server prompt publication on explicit support.
@@ -267,9 +280,10 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   and forks under proven schema, writer and application ownership.
   A backend accepting ordinary Turns has not proven recovery.
 - [~] **S4 · PostgreSQL.** Standalone and borrowed forks copy only
-  settled history at an exact idle head. Both SQL adapters fence
-  application-owned workflow links; these are local intent, not delivered
-  Inputs. Resolve schema, Queue publication and migration approval.
+  settled history at an exact idle head. Transaction-local creation and
+  read-only blocked-head inspection cover the original receipts and
+  detached result. Both SQL adapters fence workflow links; these are not
+  delivered Inputs. Resolve schema, Queue publication and migration approval.
   Implement the common contract on real PostgreSQL, including scoped pool
   reuse, concurrent access, fencing and ambiguous commit reconciliation.
   No claim of full Host support at this stage.
@@ -277,8 +291,9 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   Host call sites as coordination, identity, budget and child accounting,
   context, events, maintenance and lifecycle services qualify. Require the
   supported service before effects. Leave unqualified operations unavailable.
-- [ ] **S6 · Consumers.** Demonstrate both embedded SQL paths and an
-  application-owned journal over existing records. Compare the ownership
+- [~] **S6 · Consumers.** Both borrowed SQL paths run with a private
+  application ticket. Demonstrate an application-owned journal in a real
+  consumer over existing records. Compare the ownership
   and integration code removed, not the number of tables adopted.
   [Platform](STORAGE.md#abird-platform) keeps its own S1 decision; any
   Platform/Z change requires separate authorization and qualification.
@@ -382,6 +397,32 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   providers, release performance, production load or deployment qualification.
 
 ## Tests and verification
+
+### A1 working tree after `4e67bc19`
+
+Linux, Rust 1.95, locked/offline Cargo. Overlapping coverage, not additive.
+
+- [x] `cargo test --workspace --locked --offline --no-fail-fast` with
+  [test-only Git isolation](../../docs/BUILD-STATUS.md#validate-the-current-candidate):
+  3,676 passed, 27 ignored, 0 failed. Both process suites passed.
+- [x] `bash scripts/bootstrap.sh`, `cargo fmt --all -- --check`, `git diff --check`, strict
+  workspace Clippy (`--all-targets --no-deps -- -D warnings`) and strict
+  all-feature Clippy on Core, Store, SQLite, PostgreSQL and MCP passed.
+  Release-output (8) and the six browser suites (206) passed.
+- [x] `cargo test -p aw-agent-core --all-features` (393 passed, 1 ignored),
+  Core authoring/generation/specialists without defaults (14) and
+  `cargo test -p aw-store-sqlite --all-features --lib` (406) passed.
+- [x] `cargo test -p aw-cli --test host_inputs` (3),
+  `cargo test -p aw-host --features worker --test component_workers` and
+  `cargo test -p aw-mcp --test connected -- --ignored` (Node) passed.
+  No live provider, hardware or remote execution.
+- [x] SDK client `test_owner_join.py --restart-pending --drive-pending`
+  and `test_owner_join_binding.py` passed with the local debug owner. The
+  saved key drove the original request; a changed reviewer stayed fenced.
+- [x] `cargo test -p aw-store --all-features --test admission` on SQLite
+  and the ignored PostgreSQL case on an isolated local socket passed.
+  Uncommitted creation stayed invisible. Writer loss retained the result
+  for inspection, not adoption. No product schema or recovery change.
 
 ### A1 integration after `9c13c942`
 
@@ -536,8 +577,9 @@ outcomes are not current qualification.
   before the composer receives the draft. Reopen to exactly one pending
   item or one unsent saved draft with intact attachments. Repeat the same
   key: never pop the next item or overwrite a newer draft. No dispatch.
-- [ ] **Live delivery.** Race changing intent with Turn completion and
-  cancellation. Lose a steering acknowledgement. Keep the exact boundary
+- [~] **Live delivery.** Private tests cover both control kinds and a
+  pull-to-steer with lost acknowledgement. Race intent changes with Turn
+  completion and cancellation. Keep the exact boundary
   and original receipts; no retargeting, repeated work or double charge.
   Distinguish proven unstarted recovery from a witnessed Run and an
   unknown effect. Reuse the [checkpoint scenario](#managed-session-checks).
@@ -559,7 +601,8 @@ outcomes are not current qualification.
 - [x] [Finite journey](../../../crates/aw-agent-core/src/control/tests/capture.rs):
   real Actor and scripted provider, original audio and window clips,
   pointer and typed text; microphone denial, held mailbox, incomplete
-  interval, stale key, cancellation, watcher gap and silent video answer.
+  interval, stale key, cancellation, watcher gap, sink revocation and silent
+  video answer. The same Session accepts an ordinary ordered Input next.
   This checks normalized input, not the capture device or a live service.
 
 Use bounded synthetic sources and real owners first.
@@ -585,9 +628,10 @@ Keep live provider, device, privacy and latency claims separate.
   synchronization error, interruption-to-silence and peak buffered bytes.
   Revoke a source and confirm no new frames; fence late data and old IDs.
   Stop and mute still work during a stalled hook, Tool or saturated link.
-- [ ] **Compose and recover.** Edit while dictating, cancel a partial,
-  lose a save or submit reply and reconnect a viewer across a gap. Check
-  stale edits, original receipts, no accidental recording or replay, and
+- [~] **Compose and recover.** Private draft checks cover stale edits,
+  repeated finals and partial dictation. Lose a save or submit reply and
+  reconnect a viewer across a gap. Check original receipts, no accidental
+  recording or replay, and
   [durable Input recovery](#durable-input-checks). A hold blocks immediate
   delivery. Reopening never restarts a device.
 - [ ] **One paid outcome.** Interrupt mixed audio and video with a Tool
@@ -631,8 +675,9 @@ Keep live provider, device, privacy and latency claims separate.
 - [x] Direct specialists: nested accounting, typed projection, Stop,
   original offer revocation/regrant and bounded discovery. A1 placement
   suite: parent, private and shared workers. Private child submission
-  and original Turn lookup survived worker change. Connected stdio
-  peer: separate Tool, prompt and exact resource grants.
+  and original Turn lookup survived worker change. A scoped wait checks
+  the second Send. Connected stdio peer: separate Tool, prompt, template
+  and exact resource grants.
 
 Extend [recursive delegation](../../../src/subagents.rs), [worker groups](../../../crates/aw-host/tests/component_workers.rs)
 and [the child handoff](../../../examples/sdk-client/README.md#recover-a-handoff-between-two-children).
@@ -660,7 +705,7 @@ for the joint checks, not a new test matrix.
   disclosure and entry. No hidden name or fallback by alias. Interrupt
   a recipient change at enqueue; reconcile one foreground owner or
   leave routing fenced, never two speakers.
-- [ ] **MCP boundaries.** Exercise a prepared child Tool and bounded
+- [~] **MCP boundaries.** Exercise a prepared child Tool and bounded
   prompt/resource reads. Reject stale, ungranted or unsupported content.
   Check current server advertisements independently. No implicit model
   call, privilege change, silent media conversion or duplicate charge.
@@ -674,7 +719,8 @@ real ownership boundary. Current local coverage:
 - Same scripted Core Agent on SQLite, JSONL and PostgreSQL: create,
   first Turn, reopen, original receipt and scoped listing. PostgreSQL 18.7
   on a disposable local socket: two service instances, one winning claim,
-  stale cursor rejection, tenant checks and writer replacement.
+  stale cursor rejection, tenant checks and writer replacement. A successor
+  inspected the detached fixture result without claiming the blocked head.
 - Borrowed SQLite and PostgreSQL transactions: reservation, admission
   and workflow rollback or commit together; exact lookup and duplicate
   refusal. These are owner-provisioned fixture relations, **not** AW DDL,
