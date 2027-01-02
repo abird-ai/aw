@@ -670,6 +670,12 @@ impl Session {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AgentKey(Id);
 
+impl AgentKey {
+    fn fresh() -> Self {
+        Self(Id::default())
+    }
+}
+
 #[derive(Debug)]
 pub struct Resolved<'a> {
     domain: Option<ResourceDomain>,
@@ -855,7 +861,7 @@ impl<'a> SelectedChild<'a> {
 
     pub fn prepare(self, bindings: &'a [Binding], session: &'a Session) -> Result<Prepared<'a>> {
         if session.cohort != self.parent.session.cohort
-            || session.binding.session_id() == self.parent.session.binding.session_id()
+            || session.binding.conflicts_with(&self.parent.session.binding)
         {
             return Err(Error::Denied("invalid child Session binding"));
         }
@@ -1014,7 +1020,7 @@ impl Supervisor {
             supervisor: self,
             plan,
             session,
-            agent: AgentKey(Id::default()),
+            agent: AgentKey::fresh(),
             child_grant,
             worker,
             group,
@@ -1145,7 +1151,8 @@ mod tests {
     use super::*;
 
     fn session(cohort: &Cohort, id: &str) -> Result<Session> {
-        let owner = AgentExecutionBinding::from_trusted_host("/d:test/i:host/a:a", id, "main")?;
+        let owner =
+            AgentExecutionBinding::from_trusted_host(format!("/d:test/i:host/a:{id}"), id, "main")?;
         Ok(cohort.session(owner))
     }
 

@@ -178,6 +178,16 @@ async fn shared_agents(worker: Worker) -> Result<()> {
     };
     let (mut a, mut b) = (build()?, build()?);
     group.bind(&first, &mut a)?;
+    // Distinct IDs must not alias either the parent or a live sibling.
+    let alias = |owner: &AgentExecutionBinding| {
+        AgentExecutionBinding::from_trusted_host(owner.canonical_ref(), "other", "main")
+            .map(|binding| cohort.session(binding))
+    };
+    assert!(select()?.prepare(&[], &alias(root.binding())?).is_err());
+    let sibling = alias(left.binding())?;
+    assert!(group
+        .bind(&select()?.prepare(&[], &sibling)?, &mut b)
+        .is_err());
     group.bind(&second, &mut b)?;
     assert!(a
         .session_executor()
@@ -242,10 +252,20 @@ impl Provider for Delegate {
                     .all(|m| !matches!(m.content.as_str(), "private parent" | "private research")));
                 out.text("checked")?;
             } else if last.role == Role::Tool {
-                assert_eq!(last.content, "checked");
-                out.text("done")?;
+                if request
+                    .messages()
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::User)
+                    .is_some_and(|m| matches!(m.content.as_str(), "alias" | "veto"))
+                {
+                    out.text("denied")?;
+                } else {
+                    assert_eq!(last.content, "checked");
+                    out.text("done")?;
+                }
             } else {
-                assert_eq!(request.tools().len(), 3);
+                assert!(matches!(request.tools().len(), 1 | 3));
                 return ModelReply::calls(
                     request
                         .tools()
@@ -300,7 +320,7 @@ async fn placed_specialists(worker: Worker) -> Result<()> {
     let right = bind(Some("own"))?.prepare(&[], &own)?;
     let shared = bind(Some("shared"))?.prepare(&[], &grouped)?;
     let exe = env::current_exe()?;
-    let workers = agents::Group::start(&parent, &exe).await?;
+    let workers = Arc::new(agents::Group::start(&parent, &exe).await?);
     let own_group = agents::Group::start(&right, &exe).await?;
     let shared_group = agents::Group::start(&shared, &exe).await?;
     let accounts = ProviderAccounts::new("local")?;
@@ -333,6 +353,17 @@ async fn placed_specialists(worker: Worker) -> Result<()> {
     assert!(workers
         .place(&agent, &right, &own_group, offer("stale")?, || Ok(8))
         .is_err());
+    // A discovery Read must not own the worker lane. Reuse that exact
+    // reservation below while retaining the Read.
+    let catalog = aw_agent_core::Agents::new().insert(workers.place(
+        &agent,
+        &left,
+        &workers,
+        offer("review")?,
+        || Ok(7),
+    )?)?;
+    let search = catalog.search_tool(&["review"], "find", "Find a reviewer", 1)?;
+    drop(catalog);
     let generation = Arc::new(AtomicU64::new(7));
     // The checker's WithParent means the private research group, not root.
     own_group.bind(&right, &mut researcher)?;
@@ -371,7 +402,7 @@ async fn placed_specialists(worker: Worker) -> Result<()> {
         aw_agent_core::Agents::new().insert(research)?.as_tool()?,
     ))?;
     for (name, prepared, target) in [
-        ("review", &left, &workers),
+        ("review", &left, workers.as_ref()),
         ("verify", &shared, &shared_group),
     ] {
         let live = generation.clone();
@@ -390,6 +421,7 @@ async fn placed_specialists(worker: Worker) -> Result<()> {
         };
         agent.register_host_tool(Arc::new(tool))?;
     }
+    drop(search);
     let extra = session("extra")?;
     let fourth = bind(None)?.prepare(&[], &extra)?;
     assert!(workers
@@ -422,6 +454,85 @@ async fn placed_specialists(worker: Worker) -> Result<()> {
     // Keeping the parent and its evidence must not keep an unused lane busy.
     own_group.bind(&unused, &mut reviewer.fresh_execution_identity()?)?;
     agent.retire_session_worker().await?;
+    drop(agent);
+
+    // A new root uses the same prepared group, without re-registering its
+    // reviewer between Turns. Two calls in one batch need independent lanes.
+    use aw_agent_core::{hooks::child, Hooks};
+    let finished = Arc::new(AtomicU64::new(0));
+    let observed = finished.clone();
+    let hooks = Hooks::new()
+        .before(child::start().named("review"), |cx, call| {
+            if cx.turn_id() == 4 && call.id == "second-review" {
+                return Ok(cx.deny());
+            }
+            Ok(cx.next())
+        })
+        .on(child::finished(), move |child| {
+            if child.worker.is_some() && child.outcome == Some(Outcome::Completed) {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    let mut repeat = Agent::builder()
+        .provider(reviewer.default_selection()?)
+        .hooks(hooks)?
+        .build()?;
+    workers.bind(&parent, &mut repeat)?;
+    let supplied = Arc::new(AtomicU64::new(0));
+    let ids = supplied.clone();
+    let pool = cohort.clone();
+    let live = generation.clone();
+    let review = workers.place_each(
+        &repeat,
+        &fourth,
+        &workers,
+        offer("review")?,
+        move || Ok(live.load(Ordering::Acquire)),
+        move || {
+            let n = ids.fetch_add(1, Ordering::Relaxed);
+            // Deliberately alias the first lane of the third batch.
+            let address = if n == 4 { 3 } else { n };
+            Ok(pool.session(AgentExecutionBinding::from_trusted_host(
+                format!("/d:test/i:host/a:review-{address}"),
+                format!("review-{n}"),
+                "main",
+            )?))
+        },
+    )?;
+    repeat.register_host_tool(Arc::new(review))?;
+    assert_eq!(supplied.load(Ordering::Relaxed), 0);
+    for expected in [["extra", "review-0"], ["review-1", "review-2"]] {
+        let turn = repeat.prompt("another diff").await?;
+        assert_eq!(
+            turn.answer().and_then(|a| a.text()),
+            Some("done"),
+            "{:?}",
+            turn.record().error
+        );
+        assert!(turn
+            .delegations()
+            .iter()
+            .map(|d| d.worker.as_ref().unwrap().session_id())
+            .eq(expected));
+    }
+    for reason in ["alias", "veto"] {
+        let denied = repeat.prompt(reason).await?;
+        assert!(denied.delegations().is_empty());
+        assert_eq!(denied.record().tool_records.len(), 2);
+        assert!(denied
+            .record()
+            .tool_records
+            .iter()
+            .all(|r| r.status == aw_agent_core::ToolStatus::Denied));
+        assert_eq!(finished.load(Ordering::Relaxed), 4);
+    }
+    // No abandoned pin holds a slot or redirects the failed call.
+    assert_eq!(repeat.prompt("another diff").await?.delegations().len(), 2);
+    generation.store(8, Ordering::Release);
+    assert!(repeat.prompt("stale").await.is_err());
+    assert_eq!(supplied.load(Ordering::Relaxed), 9);
+    assert_eq!(finished.load(Ordering::Relaxed), 6);
+    repeat.retire_session_worker().await?;
     Ok(())
 }
 

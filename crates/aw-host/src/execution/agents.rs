@@ -77,7 +77,7 @@ pub struct Group {
 }
 
 struct Member {
-    session: String,
+    binding: Arc<AgentExecutionBinding>,
     agent: AgentKey,
     // The executor, its leases and the broker's retirement guard pin this slot.
     slot: Weak<Gate<()>>,
@@ -170,6 +170,44 @@ impl Group {
         )
     }
 
+    /// Keep one authorized parent/shared group and refill a model-only leaf
+    /// on demand. Reserve the first Session now. The host supplies
+    /// fresh private identities, not persistent Sessions or launch requests.
+    /// `next` runs synchronously at batch preflight; never block or reuse an
+    /// identity, including after an abandoned or denied batch.
+    pub fn place_each(
+        &self,
+        parent: &Agent,
+        first: &Prepared<'_>,
+        target: &Arc<Group>,
+        specialist: aw_agent_core::Specialist,
+        current_generation: impl Fn() -> Result<u64> + Send + Sync + 'static,
+        next: impl Fn() -> Result<super::Session> + Send + Sync + 'static,
+    ) -> Result<aw_agent_core::Specialist> {
+        if !first.child_grant().is_some_and(|grant| {
+            matches!(grant.offer().child(), Child::WithParent | Child::Shared(_))
+        }) {
+            return Err(Error::Denied("replenishment requires a persistent group"));
+        }
+        let check = self.check_placement(parent, first, target, current_generation)?;
+        let cohort = first.session().cohort().clone();
+        let group = target.clone();
+        specialist.in_workers(
+            parent,
+            first.session().binding().clone(),
+            target.reserve(first)?,
+            check,
+            move || {
+                let session = next()?;
+                if session.cohort() != &cohort {
+                    return Err(Error::Denied("wrong specialist cohort"));
+                }
+                let executor = group.reserve_member(session.binding(), AgentKey::fresh())?;
+                Ok((session.binding, executor))
+            },
+        )
+    }
+
     /// Consume a fresh worker with its own placed specialists. `branch` must
     /// already occupy this exact child Session in `target`, never a sibling.
     pub fn place_nested(
@@ -249,20 +287,29 @@ impl Group {
 
     fn reserve(&self, prepared: &Prepared<'_>) -> Result<Arc<dyn SessionExecutor>> {
         self.require_group(prepared)?;
-        let binding = prepared.session().binding();
+        self.reserve_member(prepared.session().binding(), prepared.agent().clone())
+    }
+
+    fn reserve_member(
+        &self,
+        binding: &AgentExecutionBinding,
+        agent: AgentKey,
+    ) -> Result<Arc<dyn SessionExecutor>> {
         let mut members = self.members.lock().map_err(|_| LOST)?;
         if self.opens.is_closed() {
             return Err(LOST);
         }
         members.retain(|member| member.slot.strong_count() != 0);
-        if members.iter().any(|member| {
-            member.session == binding.session_id() || &member.agent == prepared.agent()
-        }) {
+        if members
+            .iter()
+            .any(|member| member.binding.conflicts_with(binding) || member.agent == agent)
+        {
             return Err(Error::Conflict("Session already bound to Agent group"));
         }
         if members.len() >= self.worker.thread_count() {
             return Err(Error::Limit("Agent group full"));
         }
+        let binding = Arc::new(binding.clone());
         let slot = Arc::new(Gate::new(()));
         let executor: Arc<dyn SessionExecutor> = Arc::new(Executor {
             domain: self.domain.clone(),
@@ -272,8 +319,8 @@ impl Group {
             live: Arc::new(Gate::new(())),
         });
         members.push(Member {
-            session: binding.session_id().to_owned(),
-            agent: prepared.agent().clone(),
+            binding,
+            agent,
             slot: Arc::downgrade(&slot),
             executor: Arc::downgrade(&executor),
         });
@@ -283,7 +330,7 @@ impl Group {
 
 struct Executor {
     domain: Option<super::ResourceDomain>,
-    binding: AgentExecutionBinding,
+    binding: Arc<AgentExecutionBinding>,
     opens: mpsc::Sender<Stream>,
     slot: Arc<Gate<()>>,
     live: Arc<Gate<()>>,
