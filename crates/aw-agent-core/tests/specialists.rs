@@ -553,6 +553,7 @@ async fn discovery_only_reads_bounded_public_metadata_and_grants_no_call() -> Re
         .validate(&json!({"agent":"other", "task":"x"}))
         .is_err());
     let search = catalog.search_tool(allowed, "find", "Find a specialist", 1)?;
+    drop((catalog, matches, leaf));
     let mut policy = ToolPolicy::default();
     policy.permit_host(
         selection.identity().actor.clone(),

@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Weak;
 
 const CATALOG: usize = 256;
 const OFFER: usize = 32;
@@ -65,23 +66,23 @@ impl Agents {
     ) -> Result<Self> {
         // Validate the complete set before scoring. Clone schemas and pins
         // only for winners, not for every candidate in a large catalog.
-        let ranked = Self::top(self.selected(allowed)?, limit, |spec| {
-            score(&spec.name, &spec.description)
+        let ranked = Self::top(self.selected(allowed)?, limit, |member| {
+            score(&member.spec.name, &member.spec.description)
         })?;
         Ok(Self::snapshot(ranked))
     }
 
-    fn top<'a>(
-        members: impl IntoIterator<Item = &'a Specialist>,
+    fn top<'a, T: 'a>(
+        members: impl IntoIterator<Item = &'a T>,
         limit: usize,
-        mut score: impl FnMut(&ToolSpec) -> Option<u32>,
-    ) -> Result<Vec<&'a Specialist>> {
+        mut score: impl FnMut(&T) -> Option<u32>,
+    ) -> Result<Vec<&'a T>> {
         if !(1..=OFFER).contains(&limit) {
             return Err(Error::Limit("expected 1..32 ranked specialists"));
         }
         let mut ranked = Vec::with_capacity(limit);
         for member in members {
-            if let Some(value) = score(&member.spec) {
+            if let Some(value) = score(member) {
                 let pos = ranked.partition_point(|&(other, _)| other >= value);
                 if pos < limit {
                     if ranked.len() == limit {
@@ -96,6 +97,8 @@ impl Agents {
 
     /// A separate, explicitly granted metadata Read. No member becomes
     /// callable: offer a later selection through `as_tool` or named Tools.
+    /// This Read never keeps a worker lane or a Tool issuer alive. Retiring
+    /// either invalidates the affected result rather than granting a fallback.
     pub fn search_tool(
         &self,
         allowed: &[&str],
@@ -106,7 +109,11 @@ impl Agents {
         if !(1..=OFFER).contains(&limit) {
             return Err(Error::Limit("expected 1..32 ranked specialists"));
         }
-        let members = self.select(allowed)?;
+        let members = self
+            .selected(allowed)?
+            .into_iter()
+            .map(Listing::new)
+            .collect::<Result<_>>()?;
         Ok(Search {
             members,
             limit,
@@ -158,8 +165,39 @@ impl IntoIterator for Agents {
     }
 }
 
+#[derive(serde::Serialize)]
+struct Listing {
+    description: String,
+    name: String,
+    #[serde(skip)]
+    grants: Vec<CapturedToolGrant>,
+    #[serde(skip)]
+    placements: Vec<Weak<Placement>>,
+}
+impl Listing {
+    fn new(member: &Specialist) -> Result<Self> {
+        let Target::Fresh(recipe) = &member.target else {
+            return Err(UNAVAILABLE);
+        };
+        Ok(Self {
+            description: member.spec.description.clone(),
+            name: member.spec.name.clone(),
+            grants: recipe.grants.clone(),
+            placements: member.placements.iter().map(Arc::downgrade).collect(),
+        })
+    }
+    fn check(&self) -> Result<()> {
+        for place in &self.placements {
+            place.upgrade().ok_or(UNAVAILABLE)?.authorize()?;
+        }
+        self.grants
+            .iter()
+            .try_for_each(CapturedToolGrant::revalidate)
+    }
+}
+
 struct Search {
-    members: Agents,
+    members: Vec<Listing>,
     limit: usize,
     spec: ToolSpec,
 }
@@ -184,7 +222,7 @@ impl Tool for Search {
             ctx.check_cancellation()?;
             self.validate(args)?;
             let query = args["query"].as_str().ok_or(ARGUMENTS)?.trim();
-            let ranked = Agents::top(self.members.0.values(), self.limit, |s| {
+            let ranked = Agents::top(&self.members, self.limit, |s| {
                 if s.name == query {
                     Some(3)
                 } else if s.name.contains(query) {
@@ -195,12 +233,10 @@ impl Tool for Search {
                     None
                 }
             })?;
-            let mut rows = Vec::with_capacity(ranked.len());
-            for member in ranked {
-                member.check_disclosure()?;
-                rows.push(json!({"name":member.spec.name,"description":member.spec.description}));
+            for member in &ranked {
+                member.check()?;
             }
-            let output = ToolOutput::text(Value::Array(rows).to_string());
+            let output = ToolOutput::text(serde_json::to_string(&ranked).map_err(|_| UNAVAILABLE)?);
             output.require_exact(ctx.result_budget_bytes)?;
             ctx.check_cancellation()?;
             Ok(output)

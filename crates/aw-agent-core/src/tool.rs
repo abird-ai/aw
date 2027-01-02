@@ -1047,6 +1047,12 @@ impl CapturedToolGrant {
         &self.binding
     }
 
+    /// Inspect the originally captured grant without retaining its issuer.
+    /// Dispatch must still verify its actual authority, Actor and registration.
+    pub(crate) fn revalidate(&self) -> Result<()> {
+        self.with_revalidated_binding(&self.issuer.upgrade()?, &self.actor, || Ok(()))
+    }
+
     pub(crate) fn require_registration(&self, registry: &ToolRegistry) -> Result<()> {
         if registry
             .tools

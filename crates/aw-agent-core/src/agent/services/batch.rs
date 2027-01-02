@@ -59,10 +59,9 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
         // or vetoed. Every original ID gets its own *no-effect*
         // denial record, so the model sees correctly paired errors
         // without a partial mutation or fabricated ToolStarted.
-        let mut batch = Vec::new();
+        let mut batch: Vec<Binding<'_>> = Vec::new();
         let mut denied = std::collections::BTreeMap::<String, &'static str>::new();
         let mut submissions = std::collections::BTreeSet::new();
-        let mut sessions = std::collections::BTreeSet::new();
         let mut revisions =
             std::collections::BTreeMap::<String, (ToolCall, ToolSource, ToolEffect)>::new();
         for (ordinal, call) in calls.iter().enumerate() {
@@ -266,7 +265,12 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                         .as_deref()
                         .map(resident::Residence::grants)
                         .or(self.retry_grants.as_deref()),
-                    &mut sessions,
+                    |binding| {
+                        batch.iter().all(|(.., dispatch)| match dispatch {
+                            tool::NativeDispatch::Specialist(prior) => !prior.occupies(binding),
+                            _ => true,
+                        })
+                    },
                 ) {
                     Ok(Some(pinned)) => {
                         if let Some(key) = pinned.submission_key() {

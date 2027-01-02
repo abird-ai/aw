@@ -84,6 +84,12 @@ impl AgentExecutionBinding {
         self.session_id == scope.session_id && self.branch_id == scope.branch_id
     }
 
+    /// Independent worker lanes require distinct Sessions and addresses.
+    /// This is an exclusion check, never proof of an exact owner match.
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        self.session_id == other.session_id || self.canonical_ref == other.canonical_ref
+    }
+
     pub fn canonical_ref(&self) -> &str {
         &self.canonical_ref
     }

@@ -72,6 +72,7 @@ impl Prepared {
         tree.receipts.push(Delegation {
             parent: parent.map(|p| p.slot),
             call_id: ctx.call_id.clone(),
+            worker: self.placement.as_ref().map(|lane| lane.binding.clone()),
             child_turn: None,
             submission,
             specialist: self.name.clone(),

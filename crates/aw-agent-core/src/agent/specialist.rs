@@ -30,6 +30,8 @@ const ARGUMENTS: Error = Error::Protocol("invalid specialist arguments");
 pub struct Delegation {
     pub parent: Option<usize>,
     pub call_id: String,
+    /// Exact in-memory worker Session, never a grant or a replay ticket.
+    pub worker: Option<AgentExecutionBinding>,
     /// Local to this invocation. Use the root Turn and slot for correlation.
     pub child_turn: Option<u64>,
     /// An independently owned submission, not an execution outcome.
@@ -586,13 +588,18 @@ pub(crate) struct Prepared {
     grant: CapturedToolGrant,
 }
 impl Prepared {
-    pub(super) fn bind<'a>(
+    pub(super) fn occupies(&self, binding: &AgentExecutionBinding) -> bool {
+        self.placement
+            .as_ref()
+            .is_some_and(|p| p.binding.conflicts_with(binding))
+    }
+    pub(super) fn bind(
         agent: &Agent,
         selected: &ProviderSelection,
         call: &ToolCall,
-        tool: &'a dyn Tool,
+        tool: &dyn Tool,
         grants: Option<&[CapturedToolGrant]>,
-        sessions: &mut std::collections::BTreeSet<&'a str>,
+        available: impl Fn(&AgentExecutionBinding) -> bool,
     ) -> Result<Option<Arc<Self>>> {
         let Some(specialist) = downcast(tool) else {
             return Ok(None);
@@ -616,8 +623,8 @@ impl Prepared {
             return Err(UNAVAILABLE);
         }
         let (member, task) = specialist.resolve(&call.arguments)?;
-        let placement = member.next_placement(agent, |id| sessions.insert(id))?;
         member.check(selected)?;
+        let placement = member.next_placement(agent, available)?;
         Ok(Some(Arc::new(Self {
             name: member.spec.name.clone(),
             target: member.target.clone(),
