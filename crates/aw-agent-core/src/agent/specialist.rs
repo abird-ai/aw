@@ -407,6 +407,26 @@ impl Specialist {
                     return Err(UNAVAILABLE);
                 }
                 recipe.check_grants()?;
+                // Reject an unsupported child contract before spending the
+                // parent's first attempt, and again at batch preflight. Never
+                // run a child hook or manufacture a prompt to check an offer.
+                #[cfg(feature = "structured-output")]
+                if let Some(schema) = &self.schema {
+                    let checks = selected.preflight_turn_options(&TurnOptions {
+                        output_schema: Some(schema.clone()),
+                        ..Default::default()
+                    })?;
+                    // Dynamic filters can withhold every Tool. Only the child
+                    // drive knows its actual declarations and history then.
+                    if !recipe.grants.is_empty()
+                        && recipe.template.as_ref().is_none_or(|child| {
+                            child.turn_hooks().is_empty() && child.round_policy.is_none()
+                        })
+                    {
+                        checks.require_declarations(selected)?;
+                    }
+                    return Ok(());
+                }
                 recipe.selection.revalidate()
             }
             Target::Background(send) => send.check(selected),

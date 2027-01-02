@@ -2518,10 +2518,8 @@ impl Agent {
         specs: &[ToolSpec],
     ) -> Result<ToolDeclarationEvidence> {
         let tool_declarations = ToolDeclarationEvidence::from_specs(specs)?;
-        if !specs.is_empty() && !selected.supports_turn_tools(tool_checks.model_allows)? {
-            return Err(Error::Protocol(
-                "selected provider does not support configured tool protocol",
-            ));
+        if !specs.is_empty() {
+            tool_checks.require_declarations(selected)?;
         }
         Ok(tool_declarations)
     }

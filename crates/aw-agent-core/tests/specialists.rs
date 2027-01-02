@@ -9,8 +9,13 @@ use std::sync::{
 
 struct Script(Arc<AtomicUsize>, Option<CancellationToken>);
 impl Provider for Script {
-    fn preflight(&self, _: ModelIntent<'_>) -> Result<RequestSupport> {
-        Ok(RequestSupport::text(true))
+    fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+        if intent.model() == "text-only" {
+            return intent.text(true);
+        }
+        Ok(RequestSupport::text(
+            intent.model() != "schema-without-tools" || intent.options().output_schema().is_none(),
+        ))
     }
     fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
         Box::pin(async move {
@@ -23,13 +28,39 @@ impl Provider for Script {
                 stop.cancel();
                 return std::future::pending().await;
             }
+            let usage = Usage {
+                input_tokens: Some(13),
+                output_tokens: Some(7),
+            };
+            let structured = request.options().output_schema().is_some();
+            if structured && last.content != "Review diff" {
+                let valid = r#"{"summary":"clean","note":"child-only"}"#;
+                match last.content.as_str() {
+                    "Review refused" => {
+                        return ModelReply::new(Finish::Refused, usage)
+                            .with_refusal_text(valid.into());
+                    }
+                    "Review incomplete" => {
+                        out.text(valid)?;
+                        return Ok(ModelReply::new(Finish::Incomplete, usage));
+                    }
+                    "Review invalid" => out.text(r#"{"note":"child-only"}"#)?,
+                    "public" if last.role == Role::Tool => out.text(valid)?,
+                    _ => panic!("unexpected structured task"),
+                }
+                return Ok(ModelReply::answer(usage));
+            }
             if last.role == Role::Tool {
                 assert!(!last.content.contains("child-only"));
                 out.text(&format!("seen {}", last.content))?;
             } else if let Some(tool) = request.tools().first() {
+                if structured {
+                    assert_eq!(tool.name, "lookup");
+                    out.text("child-only progress")?;
+                }
                 let arguments = match tool.name.as_str() {
                     "delegate" => json!({"agent":"review","task":"nested"}),
-                    "typed" => json!({"change":"diff"}),
+                    "typed" => json!({"change":last.content}),
                     "lookup" => json!({"symbol":"diff"}),
                     "find" => json!({"query":"review"}),
                     "review" | "verify" => json!({"task":"leaf"}),
@@ -41,7 +72,7 @@ impl Provider for Script {
                         name: tool.name.clone(),
                         arguments,
                     }],
-                    Usage::default(),
+                    usage,
                 );
             } else {
                 if last.content != "prior" {
@@ -58,27 +89,29 @@ impl Provider for Script {
                 out.text(match last.content.as_str() {
                     "prior" => "earlier",
                     "leaf" => "clean",
-                    "Review diff" => r#"{"summary":"clean","note":"child-only"}"#,
                     _ => panic!("unexpected task"),
                 })?;
             }
-            Ok(ModelReply::answer(Usage::default()))
+            Ok(ModelReply::answer(usage))
         })
     }
 }
 
 fn fixture() -> Result<(ProviderSelection, Arc<AtomicUsize>)> {
-    script(None)
+    script("model", None)
 }
-fn script(stop: Option<CancellationToken>) -> Result<(ProviderSelection, Arc<AtomicUsize>)> {
+fn script(
+    model: &str,
+    stop: Option<CancellationToken>,
+) -> Result<(ProviderSelection, Arc<AtomicUsize>)> {
     let calls = Arc::new(AtomicUsize::new(0));
     let accounts = ProviderAccounts::new("local")?;
     let actor = PrincipalId::new("local")?;
     accounts.register(
-        AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
+        AccountDescriptor::personal("fixture", actor.clone(), "local", [model.into()]),
         Arc::new(Script(calls.clone(), stop)),
     )?;
-    Ok((accounts.select(&actor, "fixture", "model")?, calls))
+    Ok((accounts.select(&actor, "fixture", model)?, calls))
 }
 fn parent(selection: &ProviderSelection, tool: Specialist, rounds: u32) -> Result<Agent> {
     let mut policy = ToolPolicy {
@@ -230,8 +263,15 @@ async fn typed_specialist_maps_the_effective_input_once_and_only_releases_the_pr
         note: String,
     }
     let (selection, calls) = fixture()?;
-    let child = Agent::builder().provider(selection.clone()).build()?;
+    let mut child = with_lookup(&selection, Arc::default())?;
     let contract = OutputSchema::of::<Review>()?;
+    let direct = child.prompt("Review diff").schema(&contract).await?;
+    let Some(StructuredAnswer::Validated(value)) = contract.decode(&direct)? else {
+        panic!("missing direct review")
+    };
+    assert_eq!(value.summary, "clean");
+    assert_eq!(value.note, "child-only");
+    assert!(contract.clone().typed::<Request>().decode(&direct).is_err());
     let mappings = Arc::new(AtomicUsize::new(0));
     let mapped = mappings.clone();
     let typed = child
@@ -248,21 +288,99 @@ async fn typed_specialist_maps_the_effective_input_once_and_only_releases_the_pr
     assert!(typed
         .validate(&json!({"change":"diff","override":true}))
         .is_err());
-    let mut agent = parent(&selection, typed, 3)?;
-    let turn = agent.prompt("check").await?;
+    let mut agent = parent(&selection, typed.clone(), 4)?;
+    let turn = agent.prompt("diff").await?;
     assert_eq!(turn.answer().and_then(|a| a.text()), Some("seen clean"));
+    assert_eq!(turn.delegations()[0].invocations.len(), 2);
     assert_eq!(mappings.load(Ordering::Relaxed), 1);
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
     assert!(!serde_json::to_string(turn.record())
         .unwrap()
         .contains("child-only"));
+
+    // A parent stopping or closing its preview cannot undo a settled review.
+    let stop = CancellationToken::new();
+    let mut stopped = parent(&selection, typed.clone(), 4)?;
+    let turn = stopped
+        .prompt("diff")
+        .cancel_on(&stop)
+        .on_event(|event| {
+            if matches!(event, AgentEvent::ToolFinished { .. }) {
+                stop.cancel();
+            }
+            Ok(())
+        })
+        .await?;
+    assert_eq!(turn.record().outcome, Outcome::Cancelled);
+    assert_eq!(turn.record().invocations.len(), 1);
+    assert_eq!(turn.delegations()[0].outcome, Some(Outcome::Completed));
+    let mut closed = parent(&selection, typed.clone(), 4)?;
+    let turn = closed
+        .prompt("diff")
+        .on_preview(|text| {
+            assert_eq!(text, "seen clean");
+            Err(Error::Unavailable("preview closed"))
+        })
+        .await?;
+    assert!(turn.answer().is_none());
+    assert_eq!(turn.record().invocations[1].outcome, "stream_rejected");
+    assert_eq!(turn.delegations()[0].invocations.len(), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 13);
+
+    // Even syntactically valid content isn't a release on a non-answer finish.
+    for (task, reason, outcome) in [
+        ("refused", "refusal", Outcome::Incomplete),
+        ("incomplete", "incomplete", Outcome::Incomplete),
+        ("invalid", "stop", Outcome::Failed),
+    ] {
+        let prior = calls.load(Ordering::Relaxed);
+        let direct = child
+            .prompt(format!("Review {task}"))
+            .schema(&contract)
+            .await?;
+        assert!(matches!(
+            (task, contract.decode(&direct)?),
+            ("refused", Some(StructuredAnswer::Refused))
+                | ("incomplete", Some(StructuredAnswer::Incomplete))
+                | ("invalid", Some(StructuredAnswer::Invalid))
+        ));
+        let mut agent = parent(&selection, typed.clone(), 4)?;
+        let turn = agent.prompt(task).await?;
+        assert!(turn.answer().is_none());
+        let [delegation] = turn.delegations() else {
+            panic!("expected one review")
+        };
+        assert_eq!(delegation.outcome, Some(outcome));
+        let [attempt] = delegation.invocations.as_slice() else {
+            panic!("review was retried")
+        };
+        let meta = attempt.meta.as_ref().unwrap();
+        assert_eq!(meta.finish_reason, reason);
+        assert_eq!(meta.usage.output_tokens, Some(7));
+        assert_eq!(calls.load(Ordering::Relaxed), prior + 3);
+        assert!(!serde_json::to_string(turn.record())
+            .unwrap()
+            .contains("child-only"));
+    }
+    for model in ["text-only", "schema-without-tools"] {
+        let (other, attempts) = script(model, None)?;
+        let child = with_lookup(&other, Arc::default())?;
+        let offer = child
+            .as_tool("review", "Review one change")?
+            .schema(&contract)
+            .project(|_| panic!("unavailable review"))?;
+        let mut root = parent(&other, offer, 4)?;
+        assert!(root.prompt("diff").await.is_err());
+        assert!(root.turns().is_empty());
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn stop_retains_only_the_unsettled_child_identity() -> Result<()> {
     let stop = CancellationToken::new();
-    let (selection, calls) = script(Some(stop.clone()))?;
+    let (selection, calls) = script("model", Some(stop.clone()))?;
     let leaf = Agent::builder().provider(selection.clone()).build()?;
     let mut root = parent(&selection, leaf.as_tool("review", "Review")?, 4)?;
     let mut updates = root.subscribe_delegations();
@@ -332,16 +450,12 @@ async fn four_serial_levels_share_one_bounded_tree() -> Result<()> {
 }
 
 #[cfg(feature = "typed")]
-#[tokio::test]
-async fn explicitly_granted_function_stays_inside_the_specialist() -> Result<()> {
+fn with_lookup(selection: &ProviderSelection, made: Arc<AtomicUsize>) -> Result<Agent> {
     #[derive(serde::Deserialize, schemars::JsonSchema)]
     #[serde(deny_unknown_fields)]
     struct Query {
         symbol: String,
     }
-    let (selection, calls) = fixture()?;
-    let instances = Arc::new(AtomicUsize::new(0));
-    let made = instances.clone();
     let lookup = tool::read_factory(
         "lookup",
         "Find symbol",
@@ -360,11 +474,20 @@ async fn explicitly_granted_function_stays_inside_the_specialist() -> Result<()>
         "lookup",
         &ToolEffect::Read,
     )?;
-    let child = Agent::builder()
+    Agent::builder()
         .provider(selection.clone())
+        .instructions("child-only instructions")
         .tool_policy(policy)
         .tool(lookup)
-        .build()?;
+        .build()
+}
+
+#[cfg(feature = "typed")]
+#[tokio::test]
+async fn explicitly_granted_function_stays_inside_the_specialist() -> Result<()> {
+    let (selection, calls) = fixture()?;
+    let instances = Arc::new(AtomicUsize::new(0));
+    let child = with_lookup(&selection, instances.clone())?;
     let mut root = parent(&selection, child.as_tool("review", "Review")?, 4)?;
     assert_eq!(instances.load(Ordering::Relaxed), 0);
     let mut other = root.fresh_execution_identity()?;

@@ -482,12 +482,34 @@ pub struct ProviderSelection {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TurnToolChecks {
-    pub model_allows: Option<bool>,
+    model_allows: Option<bool>,
     input_limit: crate::provider::ToolInputLimit,
     requires_tool_continuation: bool,
 }
 
 impl TurnToolChecks {
+    /// Check a known nonempty offer without copying its declarations or
+    /// preparing the private messages. History still needs `check_input`.
+    pub fn require_declarations(self, selected: &ProviderSelection) -> Result<()> {
+        let allowed = match self.model_allows {
+            Some(allowed) => allowed,
+            None => selected
+                .recorded_inference()?
+                .is_none_or(|f| f.supports_tools != Some(false)),
+        };
+        if !allowed {
+            return Err(Error::Protocol(
+                "selected provider does not support configured tool protocol",
+            ));
+        }
+        if self.input_limit != crate::provider::ToolInputLimit::Unrestricted {
+            return Err(Error::Unavailable(
+                "projected tool input conflicts with the selected request",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn check_input(self, messages: &[crate::Message], specs: &[crate::ToolSpec]) -> Result<()> {
         if !self.input_limit.accepts(messages, specs)
             || (self.requires_tool_continuation
@@ -686,15 +708,6 @@ impl ProviderSelection {
             .model_supports_tools_checked(&self.identity.model, || reader.revalidate());
         reader.revalidate()?;
         result
-    }
-
-    pub(crate) fn supports_turn_tools(&self, model_allows: Option<bool>) -> Result<bool> {
-        match model_allows {
-            Some(allowed) => Ok(allowed),
-            None => Ok(self
-                .recorded_inference()?
-                .is_none_or(|f| f.supports_tools != Some(false))),
-        }
     }
 
     pub(crate) fn provider(&self) -> &dyn Provider {
