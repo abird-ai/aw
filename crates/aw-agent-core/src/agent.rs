@@ -2526,15 +2526,23 @@ impl Agent {
         Ok(tool_declarations)
     }
 
+    #[cfg(feature = "realtime")]
+    pub(crate) fn is_guide(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|item| crate::realtime::Guide::is(item.tool.as_ref()))
+    }
+
     async fn prepare_provider_projection(
         &self,
         selected: &ProviderSelection,
-        tool_checks: accounts::TurnToolChecks,
+        turn: (accounts::TurnToolChecks, &crate::TurnOptions),
         input: &str,
         current_turn: Option<(&[Message], &[ContextBlock])>,
         machine: &TurnMachine,
         step_gate: Option<&dyn crate::control::AgentStepGate>,
     ) -> Result<ProviderProjection> {
+        let (tool_checks, _options) = turn;
         let turn_id = machine.turn_id();
         if self.persistence_fault {
             return Err(Error::Storage(
@@ -2700,6 +2708,17 @@ impl Agent {
             )
             .into_iter()
             .filter(|spec| {
+                #[cfg(feature = "realtime")]
+                if spec.effect == ToolEffect::Write
+                    && self.is_guide(&spec.name)
+                    && !_options
+                        .generation::<crate::realtime::Timeline>()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|cut| cut.offers_guide(&spec.name, &self.binding_authority))
+                {
+                    return false;
+                }
                 self.tools
                     .allows_bound(&identity.actor, &self.tool_policy, &spec.name, step_gate)
             })
@@ -2738,13 +2757,18 @@ impl Agent {
     ) -> Result<Vec<tool::CapturedToolGrant>> {
         specs
             .iter()
-            .map(|spec| {
-                let grant =
-                    tool::CapturedToolGrant::capture(&self.binding_authority, actor, &spec.name)?;
-                grant.require_registration(&self.tools)?;
-                Ok(grant)
-            })
+            .map(|spec| self.capture_tool_grant(actor, &spec.name))
             .collect()
+    }
+
+    pub(crate) fn capture_tool_grant(
+        &self,
+        actor: &PrincipalId,
+        name: &str,
+    ) -> Result<tool::CapturedToolGrant> {
+        let grant = tool::CapturedToolGrant::capture(&self.binding_authority, actor, name)?;
+        grant.require_registration(&self.tools)?;
+        Ok(grant)
     }
 
     // Registration pins the schema. Rebuilt offers must still declare the
@@ -2936,7 +2960,7 @@ impl Agent {
         // Pin once in the Turn future; deadline wrappers move only a reference.
         let prepare = self.prepare_provider_projection(
             &active_selection,
-            tool_checks,
+            (tool_checks, options),
             &prompt,
             current,
             &machine,

@@ -314,7 +314,7 @@ pub struct Managed<'a> {
 
 #[cfg(feature = "realtime")]
 struct Live<'a> {
-    _lease: Arc<()>,
+    _lease: Arc<realtime::Lease>,
     end: &'a CancellationToken,
     playback: &'a mut Option<CancellationToken>,
 }
@@ -534,7 +534,7 @@ impl<'a> TurnDrive<'a, Managed<'a>> {
         key: NonZeroU64,
         prompt: String,
         options: crate::TurnOptions,
-        lease: Arc<()>,
+        lease: Arc<realtime::Lease>,
         end: &'a CancellationToken,
         playback: &'a mut Option<CancellationToken>,
     ) -> Self {

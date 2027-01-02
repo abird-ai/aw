@@ -6,10 +6,12 @@
 accepts application-normalized clips, a window-relative point track and
 ordered content. It checks optional window frame indexes, whole-route
 changes between takes and per-sink authority on playback progress. A
-sealed cut shares the ordinary Turn callbacks. The host supplies normalized
-capture and recognition; `Transcript` and private draft dictation need no
-device feature. The finite path uses a manual cut, one immediate Runtime
-claim and a private Session watcher. The examples below also describe
+sealed cut shares the ordinary Turn callbacks. Optional [frame guidance](../../docs/SDK.md#highlight-one-window-without-control)
+uses a scoped Write and a dismissible viewer. `call.speech` releases final
+text to an explicitly authorized synthesis and playback route. The host
+supplies capture, recognition, synthesis and rendering. `Transcript` and
+private draft dictation need no device feature. The finite path uses a
+manual cut, one immediate Runtime claim and a private Session watcher. The examples below also describe
 future capabilities, not hardware, duplex or recording support.
 
 **AW should be multimodal by design, not a text Agent with voice and video bolted on.**
@@ -416,8 +418,13 @@ endpoint, second computer Agent or implicit input injection.
 | “Show me where to click.” | Guide | Additionally, an explicitly selected guide Tool and scoped overlay | Changing the underlying app |
 | “Do it for me.” | Act | Separately registered, reviewed action Tool over an exact authorized target | Acting elsewhere, secret entry, general desktop control |
 
-For example, the application supplies a surface with a revocable window
-binding. The window track and annotation Tool refer to the same surface:
+The current finite path binds `take.guide(name, window.id)` to the
+indexed window. It publishes a single replaceable pixel target with the
+original presentation timestamp. The application must still verify the
+surface and exclude its overlay from capture. No action driver.
+
+In the broader design the application supplies a surface with a revocable
+window binding. The window track and annotation Tool refer to that surface:
 
 ```rust
 let guide = surface.guide(overlay)?;

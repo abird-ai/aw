@@ -1339,11 +1339,12 @@ mod tests {
         PrincipalId::new("local").unwrap()
     }
     fn runtime_with_scope(persisted: bool) -> (AgentSessionController, ActorKey) {
-        runtime_with_microphone(persisted, false)
+        runtime_with_audio(persisted, false, false)
     }
-    fn runtime_with_microphone(
+    fn runtime_with_audio(
         persisted: bool,
         microphone: bool,
+        speaker: bool,
     ) -> (AgentSessionController, ActorKey) {
         let key = RuntimeKey {
             id: nz(77),
@@ -1359,7 +1360,7 @@ mod tests {
             process: false,
             tty: false,
             microphone,
-            speaker: false,
+            speaker,
             budget: Budget {
                 max_model_rounds: 8,
                 max_tool_calls: 128,
@@ -1376,6 +1377,14 @@ mod tests {
                     source: "trusted-host".into(),
                     source_epoch: 1,
                     effect: aw_agent_kernel::capability::Effect::Read,
+                },
+                #[cfg(feature = "realtime")]
+                aw_agent_kernel::envelope::ExactGrant {
+                    name: "highlight".into(),
+                    kind: aw_agent_kernel::capability::SourceKind::Host,
+                    source: "trusted-host".into(),
+                    source_epoch: 1,
+                    effect: aw_agent_kernel::capability::Effect::Write,
                 },
                 aw_agent_kernel::envelope::ExactGrant {
                     name: "slow_write".into(),

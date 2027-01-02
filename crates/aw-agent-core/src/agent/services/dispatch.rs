@@ -784,6 +784,14 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 controlled(
                     async {
                         let context = entry(&mut self.selection_reader).await?;
+                        #[cfg(feature = "realtime")]
+                        if let tool::NativeDispatch::Guide(mark) = &dispatch {
+                            return self
+                                .options
+                                .generation::<crate::realtime::Timeline>()?
+                                .ok_or(UNEXPECTED)?
+                                .publish_mark(&self.active_selection, context, **mark);
+                        }
                         if let tool::NativeDispatch::Component(component) = &dispatch {
                             return component.execute(context, &call.arguments).await;
                         }

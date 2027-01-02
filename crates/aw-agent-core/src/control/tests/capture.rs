@@ -6,7 +6,7 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
         realtime::*, watcher::Update, AccountDescriptor, ContentType, ModelIntent, OutputSpec,
         PromptMedia, ProviderAccounts, RequestSupport,
     };
-    struct Camera;
+    struct Camera(Arc<tokio::sync::Notify>);
     impl crate::Provider for Camera {
         fn preflight_capture(&self, _: &str, sources: &[Track], _: OutputSpec) -> Result<()> {
             assert!(matches!(sources[0].source, Source::Window { .. }));
@@ -15,7 +15,7 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
         fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
             assert!(intent.options().parts.is_empty());
             assert!(intent.options().generation.is_none());
-            Ok(RequestSupport::text(false).with_output())
+            Ok(RequestSupport::text(true).with_output())
         }
         fn invoke<'a>(
             &'a self,
@@ -26,6 +26,7 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
                 call.require_admission()?.revalidate()?;
                 let request = call.request();
                 let Some(cut) = request.timeline() else {
+                    assert!(request.tools().is_empty());
                     assert!(matches!(request.options().parts.as_slice(),
                         [crate::PromptPart::Text(before), crate::PromptPart::Media(_), crate::PromptPart::Text(after)]
                         if before == "first" && after == "last"));
@@ -39,8 +40,28 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
                     assert!(
                         matches!(request.options().parts.last(),Some(crate::PromptPart::Text(s)) if s=="why?")
                     );
+                    assert_eq!(request.guide_window("highlight"), Some(nz(1)));
+                    let proposed = request
+                        .messages()
+                        .iter()
+                        .filter(|m| m.role == crate::Role::Tool)
+                        .count();
+                    if proposed < 2 {
+                        // The first proposal references a frame outside this cut.
+                        let frame = 1 - proposed;
+                        return crate::ModelReply::calls(
+                            vec![crate::ToolCall {
+                                id: format!("show{proposed}"),
+                                name: "highlight".into(),
+                                arguments: serde_json::json!({"take":cut.key(),"window":1,"frame":frame,"x":3,"y":4}),
+                            }],
+                            Default::default(),
+                        );
+                    }
+                    self.0.notified().await;
                     out.text("ok")?;
                 } else {
+                    assert!(request.tools().is_empty());
                     let crate::PromptPart::Media(video) = &request.options().parts[0] else {
                         panic!()
                     };
@@ -51,9 +72,10 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
         }
     }
     let accounts = ProviderAccounts::new("local")?;
+    let painted = Arc::new(tokio::sync::Notify::new());
     accounts.register(
         AccountDescriptor::personal("live", principal(), "local", ["m".to_owned()]),
-        Arc::new(Camera),
+        Arc::new(Camera(painted.clone())),
     )?;
     let selected = accounts.select(&principal(), "live", "m")?;
     let agent = || Agent::builder().provider(selected.clone()).build();
@@ -78,9 +100,11 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
         .open(|_| Ok(()))
         .is_err());
 
-    let (owner, actor) = runtime_with_microphone(false, true);
+    let (owner, actor) = runtime_with_audio(false, true, true);
     let count = AtomicUsize::new(0);
-    let mut session = owner.attach(agent()?, crate::SessionJournal::Memory, |_, _| {
+    let mut enabled = agent()?;
+    enabled.register_host_tool(Arc::new(Guide::new("highlight")))?;
+    let mut session = owner.attach(enabled, crate::SessionJournal::Memory, |_, _| {
         count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     })?;
@@ -155,19 +179,58 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
     ));
     let mut take = call.begin_input(nz(6))?;
     fill(&mut take)?;
+    let mut overlay = take.guide("highlight", window.id)?;
     let mut preview = String::new();
-    let turn = take
+    let drive = take
         .seal(stamp.duration)?
         .on_preview(|part| {
             preview.push_str(part);
             Ok(())
         })
-        .run_next()
-        .await?
-        .unwrap();
+        .run_next();
+    let (turn, mark) = timeout(Duration::from_secs(3), async {
+        tokio::try_join!(drive, async {
+            let mark = overlay
+                .next()
+                .await?
+                .ok_or(Error::Conflict("missing highlight"))?;
+            painted.notify_one();
+            Ok(mark)
+        })
+    })
+    .await
+    .unwrap()?;
+    let turn = turn.unwrap();
+    assert_eq!(
+        mark,
+        Mark {
+            take: nz(6),
+            window: window.id,
+            frame: 0,
+            at: Duration::ZERO,
+            x: 3,
+            y: 4
+        }
+    );
+    assert_eq!(turn.record().tool_records[0].status, ToolStatus::Denied);
+    assert_eq!(turn.record().tool_records[1].status, ToolStatus::Succeeded);
+    assert!(overlay.current()?.is_none());
+    assert!(overlay.next().await?.is_none());
     assert_eq!(preview, "ok");
     assert_eq!(turn.answer().unwrap().text(), Some("ok"));
     assert!(call.begin_input(nz(6)).is_err());
+    let audio_allowed = std::cell::Cell::new(true);
+    let (words, mut speech) = call.speech(&turn, 0, nz(10), |_, _, kind| {
+        if kind == ContentType::Audio && !audio_allowed.get() {
+            return Err(Error::Denied("muted"));
+        }
+        Ok(())
+    })?;
+    assert_eq!(words, "ok");
+    speech.queued_through(20)?;
+    audio_allowed.set(false);
+    assert!(speech.presented_through(1).is_err());
+    assert_eq!(speech.position(), 0);
     let allowed = std::cell::Cell::new(true);
     let (_, mut display) = call.present(&turn, 0, nz(9), |_, _, _| {
         allowed
@@ -218,6 +281,7 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
     take.push(window.id, stamp, video.clone())?;
     let turn = take.submit(stamp.duration).await?;
     assert_eq!(turn.record().id, 2);
+    assert!(call.speech(&turn, 0, nz(10), |_, _, _| Ok(())).is_err());
     assert_eq!(
         turn.answer().unwrap().parts().next().unwrap().kind(),
         ContentType::Video

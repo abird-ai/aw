@@ -237,6 +237,22 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     continue;
                 }
             }
+            #[cfg(feature = "realtime")]
+            let dispatch =
+                if spec.effect == ToolEffect::Write && crate::realtime::Guide::is(tool.as_ref()) {
+                    let mark = self
+                        .options
+                        .generation::<crate::realtime::Timeline>()?
+                        .filter(|_| approved.arguments == call.arguments)
+                        .and_then(|cut| cut.prepare_mark(&approved.name, &approved.arguments).ok());
+                    let Some(mark) = mark else {
+                        denied.insert(call.id.clone(), "invalid or expired guide target");
+                        continue;
+                    };
+                    tool::NativeDispatch::Guide(Arc::new(mark))
+                } else {
+                    dispatch
+                };
             let dispatch = if self.family.is_some()
                 && spec.effect == ToolEffect::Process
                 && matches!(dispatch, tool::NativeDispatch::Ordinary)

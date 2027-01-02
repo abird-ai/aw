@@ -1357,6 +1357,8 @@ impl std::ops::Deref for RegisteredTool {
 /// Selected at whole-batch preflight. Only ordinary calls can enter a wave.
 #[derive(Clone)]
 pub(crate) enum NativeDispatch<'a> {
+    #[cfg(feature = "realtime")]
+    Guide(Arc<crate::realtime::Mark>),
     Specialist(Arc<crate::agent::specialist::Prepared>),
     Component(Arc<dyn crate::resident::PreparedRead>),
     Ordinary,
@@ -1423,6 +1425,10 @@ impl CapturedTool {
         source: ToolSource,
         component_version: Option<ComponentVersion>,
     ) -> Result<Self> {
+        #[cfg(feature = "realtime")]
+        if !source.is_trusted_host() && crate::realtime::Guide::is(tool.as_ref()) {
+            return Err(Error::Denied("guide requires local host registration"));
+        }
         #[cfg(feature = "structured-output")]
         if !source.is_trusted_host()
             && tool.as_ref().type_id() == std::any::TypeId::of::<function::Factory>()

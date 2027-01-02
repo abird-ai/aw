@@ -7,6 +7,15 @@ use crate::{
 };
 use std::{num::NonZeroU32, sync::Weak, time::Duration};
 
+mod guide;
+pub use guide::{Guide, Mark, Overlay};
+
+// The drive, never a retained provider request or viewer, owns disclosure.
+#[derive(Default)]
+pub(super) struct Lease {
+    guide: Option<Box<guide::RoutePin>>,
+}
+
 /// One binding generation, not an OS device number or an access grant.
 pub type TrackId = NonZeroU64;
 
@@ -162,7 +171,7 @@ pub struct Timeline {
     points: Vec<Point>,
     end: Duration,
     key: NonZeroU64,
-    lease: Weak<()>,
+    lease: Weak<Lease>,
 }
 
 impl Timeline {
@@ -197,10 +206,14 @@ impl Timeline {
             .filter(|b| b.selected.same_selection(selected))
             .ok_or(Error::Denied("live binding changed"))?;
         binding.check()?;
-        self.lease
+        let lease = self
+            .lease
             .upgrade()
-            .map(|_| ())
-            .ok_or(Error::Denied("expired live disclosure"))
+            .ok_or(Error::Denied("expired live disclosure"))?;
+        if let Some(route) = &lease.guide {
+            route.check(&binding)?;
+        }
+        Ok(())
     }
 }
 
@@ -360,6 +373,40 @@ impl<'a> Conversation<'a> {
     where
         A: Fn(&InvocationIdentity, TrackId, ContentType) -> Result<()>,
     {
+        let (value, presentation) = self.endpoint(turn, part, endpoint, authorize)?;
+        presentation.check()?;
+        Ok((value, presentation))
+    }
+
+    /// Release final text to an application-selected synthesizer and speaker.
+    /// The callback must authorize this combined route for both the text and
+    /// resulting audio. No automatic synthesis, network request or playback.
+    pub fn speech<'t, A>(
+        &self,
+        turn: &'t Turn,
+        part: usize,
+        endpoint: TrackId,
+        authorize: A,
+    ) -> Result<(&'t str, Presentation<A>)>
+    where
+        A: Fn(&InvocationIdentity, TrackId, ContentType) -> Result<()>,
+    {
+        let (value, mut presentation) = self.endpoint(turn, part, endpoint, authorize)?;
+        let Part::Text(text) = value else {
+            return Err(Error::Denied("speech requires released text"));
+        };
+        presentation.speech = true;
+        presentation.check()?;
+        Ok((text, presentation))
+    }
+
+    fn endpoint<'t, A>(
+        &self,
+        turn: &'t Turn,
+        part: usize,
+        endpoint: TrackId,
+        authorize: A,
+    ) -> Result<(Part<'t>, Presentation<A>)> {
         let stop = self
             .playback
             .as_ref()
@@ -379,13 +426,13 @@ impl<'a> Conversation<'a> {
             binding: Arc::downgrade(binding),
             endpoint,
             kind: value.kind(),
+            speech: false,
             authorize,
             stop: stop.clone(),
             end: binding.end.clone(),
             queued: 0,
             presented: 0,
         };
-        presentation.check()?;
         Ok((value, presentation))
     }
 
@@ -401,6 +448,7 @@ impl<'a> Conversation<'a> {
         Ok(Take {
             call: self,
             key,
+            lease: Arc::default(),
             clips: vec![],
             windows: vec![],
             decoded_pixels: 0,
@@ -417,6 +465,7 @@ pub struct Presentation<A> {
     binding: Weak<Binding>,
     endpoint: TrackId,
     kind: ContentType,
+    speech: bool,
     authorize: A,
     stop: CancellationToken,
     end: CancellationToken,
@@ -437,9 +486,13 @@ impl<A: Fn(&InvocationIdentity, TrackId, ContentType) -> Result<()>> Presentatio
             return Err(Error::Cancelled);
         }
         let binding = self.binding.upgrade().ok_or(Error::Cancelled)?;
-        (self.authorize)(binding.selected.identity(), self.endpoint, self.kind)?;
+        let identity = binding.selected.identity();
+        (self.authorize)(identity, self.endpoint, self.kind)?;
+        if self.speech {
+            (self.authorize)(identity, self.endpoint, ContentType::Audio)?;
+        }
         binding.check()?;
-        if self.kind == ContentType::Audio {
+        if self.speech || self.kind == ContentType::Audio {
             let c = &binding.controller;
             c.with_runtime(|r| {
                 if !c.active_envelope(r)?.spec().speaker {
@@ -479,6 +532,7 @@ impl<A: Fn(&InvocationIdentity, TrackId, ContentType) -> Result<()>> Presentatio
 pub struct Take<'call, 'session> {
     call: &'call mut Conversation<'session>,
     key: NonZeroU64,
+    lease: Arc<Lease>,
     clips: Vec<(TrackId, Stamp, PromptMedia)>,
     windows: Vec<(TrackId, Vec<Duration>)>,
     decoded_pixels: u64,
@@ -674,7 +728,7 @@ impl<'call> Take<'call, '_> {
         };
         let prompt = crate::Input::from_parts(crate::Intent::Followup { after: None }, parts)?
             .bind_immediate(&mut options)?;
-        let lease = Arc::new(());
+        let lease = self.lease;
         let timeline = Timeline {
             binding: Arc::downgrade(binding),
             tracks: binding.tracks.clone(),

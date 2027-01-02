@@ -116,7 +116,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                             let rebuilt = agent
                                 .prepare_provider_projection(
                                     &self.active_selection,
-                                    self.tool_checks,
+                                    (self.tool_checks, options),
                                     &projection_input,
                                     Some((&self.turn.context_messages, &self.initial_context)),
                                     &self.machine,
