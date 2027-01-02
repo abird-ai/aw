@@ -184,9 +184,11 @@ impl AgentSessionController {
                 controller: self,
                 pin: None,
                 verify,
+                #[cfg(feature = "realtime")]
+                live: None,
             },
             cancel: None,
-            options: None,
+            request: None,
             event: |_| Ok(()),
             delivery: None,
         }
@@ -306,6 +308,28 @@ pub struct Managed<'a> {
     controller: &'a AgentSessionController,
     pin: Option<&'a JournalPin>,
     verify: &'a ClaimedInputVerification<'a>,
+    #[cfg(feature = "realtime")]
+    live: Option<Live<'a>>,
+}
+
+#[cfg(feature = "realtime")]
+struct Live<'a> {
+    _lease: Arc<()>,
+    end: &'a CancellationToken,
+    playback: &'a mut Option<CancellationToken>,
+}
+
+#[derive(Default)]
+struct Request {
+    options: crate::TurnOptions,
+    immediate: Option<(NonZeroU64, String)>,
+}
+
+async fn cancelled(stop: Option<&CancellationToken>) {
+    match stop {
+        Some(stop) => stop.cancelled().await,
+        None => std::future::pending().await,
+    }
 }
 
 #[must_use = "select run_next or resume to drive a Turn"]
@@ -314,7 +338,7 @@ pub struct TurnDrive<'a, O, E = Events, D = Events> {
     selection: Option<&'a ProviderSelection>,
     cancel: Option<&'a CancellationToken>,
     owner: O,
-    options: Option<Box<crate::TurnOptions>>,
+    request: Option<Box<Request>>,
     event: E,
     delivery: Option<D>,
 }
@@ -327,7 +351,7 @@ impl Agent {
             selection: Some(selection),
             cancel: None,
             owner: (),
-            options: None,
+            request: None,
             event: |_| Ok(()),
             delivery: None,
         }
@@ -350,7 +374,7 @@ impl<'a, O, E, D> TurnDrive<'a, O, E, D> {
             selection: self.selection,
             cancel: self.cancel,
             owner: self.owner,
-            options: self.options,
+            request: self.request,
             event,
             delivery: self.delivery,
         }
@@ -373,7 +397,7 @@ impl<'a, O, E, D> TurnDrive<'a, O, E, D> {
             selection: self.selection,
             cancel: self.cancel,
             owner: self.owner,
-            options: self.options,
+            request: self.request,
             event: self.event,
             delivery: Some(output),
         }
@@ -386,18 +410,12 @@ where
     D: FnMut(&AgentEvent) -> Result<()> + Send,
 {
     pub async fn resume(self, checkpoint: &Checkpoint, operation: &str) -> Result<Turn> {
-        let cancel = async {
-            match self.cancel {
-                Some(stop) => stop.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
         self.agent
             .resume_reads(
                 checkpoint,
                 operation,
                 self.selection.expect("explicit selection"),
-                cancel,
+                cancelled(self.cancel),
                 callbacks(self.event, self.delivery),
                 None,
             )
@@ -413,31 +431,82 @@ where
     /// already pin their own options and reject overrides before a claim.
     #[cfg(feature = "structured-output")]
     pub fn schema(mut self, schema: &crate::OutputSchema) -> Self {
-        self.options
+        self.request
             .get_or_insert_with(Default::default)
+            .options
             .output_schema = Some(schema.clone());
         self
     }
 
-    pub async fn run_next(self) -> Result<Option<Turn>> {
+    /// Claim this exact self-Input on an idle in-memory Session. Never
+    /// enqueue its text projection, overtake pending work or retarget it.
+    pub fn input(mut self, key: NonZeroU64, input: crate::Input) -> Result<Self> {
+        if self.owner.pin.is_none() || self.agent.is_journaled() {
+            return Err(Error::Unavailable(
+                "immediate Input requires an attached memory Session",
+            ));
+        }
+        let request = self.request.get_or_insert_with(Default::default);
+        if request.immediate.is_some() {
+            return Err(Error::Conflict("Input already bound"));
+        }
+        let prompt = input.bind_immediate(&mut request.options)?;
+        request.immediate = Some((key, prompt));
+        Ok(self)
+    }
+
+    pub async fn run_next(mut self) -> Result<Option<Turn>> {
         if let Some(pin) = self.owner.pin {
             pin.check(self.agent)?;
         }
-        self.owner
-            .controller
+        let controller = self.owner.controller;
+        let claim = match self.request.as_deref_mut() {
+            Some(Request {
+                immediate: Some(_), ..
+            }) if self.cancel.is_some_and(CancellationToken::is_cancelled) => {
+                return Err(Error::Cancelled)
+            }
+            Some(request) => match request.immediate.take() {
+                Some((key, payload)) => Claim::Immediate(key, payload, &request.options),
+                None => Claim::Next(Some(&request.options)),
+            },
+            None => Claim::Next(None),
+        };
+        let cancel = async {
+            #[cfg(feature = "realtime")]
+            if let Some(live) = &self.owner.live {
+                return tokio::select! {
+                    _ = live.end.cancelled() => (),
+                    _ = cancelled(self.cancel) => (),
+                };
+            }
+            cancelled(self.cancel).await
+        };
+        let result = controller
             .run_claim(
                 self.agent,
                 self.selection,
-                self.cancel,
+                cancel,
                 self.owner.verify,
-                Claim::Next(self.options.as_deref()),
+                claim,
                 callbacks(self.event, self.delivery),
             )
-            .await
+            .await?;
+        #[cfg(feature = "realtime")]
+        if let Some(live) = self.owner.live {
+            let mut turn = result.ok_or(Error::Conflict("live Input lost its claim"))?;
+            if turn.answer().is_some() && !turn.record().needs_reconciliation {
+                let generation = CancellationToken::new();
+                turn.playback = Some(generation.clone());
+                *live.playback = Some(generation);
+            }
+            return Ok(Some(turn));
+        }
+        Ok(result)
     }
 
     pub async fn resume(self, checkpoint: &Checkpoint, operation: &str) -> Result<Turn> {
-        if self.options.is_some() {
+        if self.request.is_some() {
             return Err(Error::Conflict("resume requires the original request"));
         }
         if let Some(pin) = self.owner.pin {
@@ -448,12 +517,36 @@ where
             .run_claim(
                 self.agent,
                 self.selection,
-                self.cancel,
+                cancelled(self.cancel),
                 self.owner.verify,
                 Claim::Resume(checkpoint, operation),
                 callbacks(self.event, self.delivery),
             )
             .await?
             .ok_or(Error::Conflict("original claim missing"))
+    }
+}
+
+#[cfg(feature = "realtime")]
+impl<'a> TurnDrive<'a, Managed<'a>> {
+    pub(super) fn live(
+        mut self,
+        key: NonZeroU64,
+        prompt: String,
+        options: crate::TurnOptions,
+        lease: Arc<()>,
+        end: &'a CancellationToken,
+        playback: &'a mut Option<CancellationToken>,
+    ) -> Self {
+        self.request = Some(Box::new(Request {
+            options,
+            immediate: Some((key, prompt)),
+        }));
+        self.owner.live = Some(Live {
+            _lease: lease,
+            end,
+            playback,
+        });
+        self
     }
 }

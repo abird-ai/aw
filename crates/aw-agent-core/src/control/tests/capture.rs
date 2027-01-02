@@ -25,7 +25,13 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
             Box::pin(async move {
                 call.require_admission()?.revalidate()?;
                 let request = call.request();
-                let cut = request.timeline().unwrap();
+                let Some(cut) = request.timeline() else {
+                    assert!(matches!(request.options().parts.as_slice(),
+                        [crate::PromptPart::Text(before), crate::PromptPart::Media(_), crate::PromptPart::Text(after)]
+                        if before == "first" && after == "last"));
+                    out.text("ordered")?;
+                    return Ok(crate::ModelReply::answer(crate::Usage::default()));
+                };
                 assert_eq!(cut.segments()[0].track, nz(1));
                 if cut.tracks().len() > 1 {
                     assert_eq!(cut.points()[0].at, cut.frames(nz(1)).unwrap()[0]);
@@ -149,10 +155,26 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
     ));
     let mut take = call.begin_input(nz(6))?;
     fill(&mut take)?;
-    let turn = take.submit(stamp.duration).await?;
+    let mut preview = String::new();
+    let turn = take
+        .seal(stamp.duration)?
+        .on_preview(|part| {
+            preview.push_str(part);
+            Ok(())
+        })
+        .run_next()
+        .await?
+        .unwrap();
+    assert_eq!(preview, "ok");
     assert_eq!(turn.answer().unwrap().text(), Some("ok"));
     assert!(call.begin_input(nz(6)).is_err());
-    let (_, mut display) = call.present(&turn, 0, nz(9), |_, _, _| Ok(()))?;
+    let allowed = std::cell::Cell::new(true);
+    let (_, mut display) = call.present(&turn, 0, nz(9), |_, _, _| {
+        allowed
+            .get()
+            .then_some(())
+            .ok_or(Error::Denied("endpoint revoked"))
+    })?;
     display.queued_through(3)?;
     assert!(display.presented_through(4).is_err());
     display.presented_through(1)?;
@@ -163,8 +185,16 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
         }])
         .is_err());
     display.check()?;
+    allowed.set(false);
+    assert!(matches!(
+        display.presented_through(2),
+        Err(Error::Denied(_))
+    ));
     call.select_inputs(&[window])?;
-    assert!(display.presented_through(2).is_err());
+    assert!(matches!(
+        display.presented_through(2),
+        Err(Error::Cancelled)
+    ));
     assert_eq!(display.position(), 1);
     assert!(call.select_inputs(&[window, mic]).is_err());
     assert!(call.present(&turn, 0, nz(9), |_, _, _| Ok(())).is_err());
@@ -204,5 +234,15 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
     })
     .await
     .unwrap()?;
+    drop(call);
+    let input = crate::Input::follow_up("first").attach(video).text("last");
+    let turn = session
+        .turn(&selected)
+        .input(nz(9), input)?
+        .run_next()
+        .await?
+        .unwrap();
+    assert_eq!(turn.record().prompt, "first\n[attachment video/webm]\nlast");
+    assert_eq!(turn.answer().unwrap().text(), Some("ordered"));
     Ok(())
 }

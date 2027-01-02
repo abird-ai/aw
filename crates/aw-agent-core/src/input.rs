@@ -57,7 +57,6 @@ impl Input {
 
     /// For an immediate Actor submission: bind the original parts and derive
     /// the matching Message payload. The owner still authorizes the claim.
-    #[cfg(feature = "prompt-image")]
     pub fn bind_immediate(self, options: &mut crate::TurnOptions) -> Result<String> {
         self.require_untargeted()?;
         if options.has_input_parts() || options.is_live() {
@@ -65,9 +64,13 @@ impl Input {
         }
         options.validate_input_parts()?;
         self.validate()?;
-        let prompt = crate::TurnOptions::project_input_parts(&self.parts);
-        options.parts = self.parts;
-        Ok(prompt)
+        #[cfg(feature = "prompt-image")]
+        if !matches!(self.parts.as_slice(), [InputPart::Text(_)]) {
+            let prompt = crate::TurnOptions::project_input_parts(&self.parts);
+            options.parts = self.parts;
+            return Ok(prompt);
+        }
+        Ok(self.into_text()?.1)
     }
 
     /// Local content bounds only. The delivery owner checks intent, custody and grants.
@@ -145,5 +148,77 @@ impl Input {
             return Generate::ordered(self.parts);
         }
         Ok(Generate::text(self.into_text()?.1))
+    }
+}
+
+/// One application-fed utterance. Partials replace the current span;
+/// confirmed spans are ordered from zero, including any separators.
+/// No recognizer, capture, storage or dispatch. Drop to cancel.
+#[derive(Default)]
+pub struct Transcript {
+    words: String,
+    ends: Vec<usize>,
+    failed: bool,
+}
+
+impl Transcript {
+    pub fn caption(&self) -> &str {
+        &self.words
+    }
+
+    /// Replace (or retract with "") the one unconfirmed overlay.
+    pub fn partial(&mut self, index: usize, text: &str) -> Result<()> {
+        self.update(index, text, false)
+    }
+
+    pub fn confirm(&mut self, index: usize, text: &str) -> Result<()> {
+        self.update(index, text, true)
+    }
+
+    fn update(&mut self, index: usize, text: &str, final_span: bool) -> Result<()> {
+        if self.failed {
+            return Err(Error::Conflict("invalid transcript"));
+        }
+        self.failed = true;
+        let start = self.ends.last().copied().unwrap_or(0);
+        if let Some(&end) = self.ends.get(index) {
+            let begin = if index == 0 { 0 } else { self.ends[index - 1] };
+            if !final_span || &self.words[begin..end] != text {
+                return Err(Error::Conflict("confirmed dictation changed"));
+            }
+        } else {
+            if index != self.ends.len() {
+                return Err(Error::Conflict("missing dictation span"));
+            }
+            if index >= 256 || text.len() > MAX_PROMPT_BYTES - start {
+                return Err(Error::Limit("dictation exceeds prompt bounds"));
+            }
+            if (final_span && text.is_empty())
+                || text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+            {
+                return Err(Error::Denied("invalid dictation span"));
+            }
+            self.words.truncate(start);
+            self.words.push_str(text);
+            if final_span {
+                self.ends.push(self.words.len());
+            }
+        }
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Return only confirmed words. A failed take, silence or leftover
+    /// partial is not a prompt, approval or implicit request to submit.
+    pub fn finish(self) -> Result<String> {
+        if self.failed
+            || self.words.trim().is_empty()
+            || self.ends.last() != Some(&self.words.len())
+        {
+            return Err(Error::Conflict("incomplete dictation"));
+        }
+        Ok(self.words)
     }
 }

@@ -38,7 +38,7 @@ pub mod hooks;
 pub use hooks::Hooks;
 mod input;
 pub mod input_history;
-pub use input::{Input, InputPart, Intent};
+pub use input::{Input, InputPart, Intent, Transcript};
 pub mod instructions;
 pub mod journal;
 pub mod json;

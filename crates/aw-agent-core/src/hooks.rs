@@ -79,6 +79,7 @@ pub struct Registration {
 }
 struct Entry {
     id: HookId,
+    recipient: Option<ActorKey>,
     owner: String,
     class: Class,
     capability: Capability,
@@ -112,6 +113,13 @@ impl HookPipeline {
         self.observe_failures.load(Ordering::Relaxed)
     }
     pub fn register(&mut self, spec: Registration) -> Result<HookId> {
+        self.register_for(None, spec)
+    }
+    pub(crate) fn register_for(
+        &mut self,
+        recipient: Option<ActorKey>,
+        spec: Registration,
+    ) -> Result<HookId> {
         authorize_message(spec.class, spec.capability)
             .map_err(|_| Error::Denied("invalid Runtime message hook capability"))?;
         if spec.owner.is_empty()
@@ -137,14 +145,22 @@ impl HookPipeline {
         self.sequence = id;
         self.version = version;
         let key = HookId(id);
-        self.handlers.push(Entry {
-            id: key,
-            owner: spec.owner,
-            class: spec.class,
-            capability: spec.capability,
-            priority: spec.priority,
-            handler: spec.handler,
-        });
+        // IDs are monotonic. Insert after ties once, not on every dispatch.
+        let at = self
+            .handlers
+            .partition_point(|e| e.priority <= spec.priority);
+        self.handlers.insert(
+            at,
+            Entry {
+                id: key,
+                recipient,
+                owner: spec.owner,
+                class: spec.class,
+                capability: spec.capability,
+                priority: spec.priority,
+                handler: spec.handler,
+            },
+        );
         Ok(key)
     }
     pub fn unregister(&mut self, key: HookId) -> bool {
@@ -158,6 +174,11 @@ impl HookPipeline {
         self.version = next;
         true
     }
+    // Release has already excluded pending work for this generation. No
+    // other recipient can see these entries or depend on their positions.
+    pub(crate) fn retire(&mut self, actor: ActorKey) {
+        self.handlers.retain(|e| e.recipient != Some(actor));
+    }
     pub fn has(&self, class: Class) -> bool {
         self.handlers.iter().any(|x| x.class == class)
     }
@@ -168,13 +189,17 @@ impl HookPipeline {
             && a.from == b.from
             && a.to == b.to
             && a.kind == b.kind
+            && a.content_type == b.content_type
             && a.turn == b.turn
             && a.priority == b.priority
             && a.source_sequence == b.source_sequence
     }
     pub fn dispatch(&self, ctx: Context, msg: ActorMessage, from_index: usize) -> Result<Dispatch> {
-        if ctx.class != msg.kind.class() || ctx.class == Class::Hook {
+        if ctx.actor != msg.to || ctx.class != msg.kind.class() || ctx.class == Class::Hook {
             return Err(Error::Denied("invalid Runtime message hook class"));
+        }
+        if self.handlers.is_empty() && from_index == 0 {
+            return Ok(Dispatch::Next(Some(msg)));
         }
         // This admission path is normally serialized by its Runtime owner,
         // but cap reentry and malicious synchronous recursion explicitly.
@@ -184,19 +209,16 @@ impl HookPipeline {
             })
             .map_err(|_| Error::Limit("Runtime hook recursion/concurrency ceiling"))?;
         let _depth = HookDispatchGuard(&self.active_dispatches);
-        // Snapshot stable order; a handler is invoked without holding mutable
-        // registration access. Owner teardown invalidates deferred version.
-        let mut ordered: Vec<&Entry> = self
+        let mut ordered = self
             .handlers
             .iter()
-            .filter(|e| e.class == ctx.class)
-            .collect();
-        ordered.sort_by_key(|e| (e.priority, e.id.0));
-        if from_index > ordered.len() {
+            .filter(|e| e.class == ctx.class && e.recipient.is_none_or(|key| key == ctx.actor))
+            .enumerate();
+        if from_index != 0 && ordered.nth(from_index - 1).is_none() {
             return Err(Error::Denied("stale hook continuation position"));
         }
         let mut current = msg;
-        for (i, e) in ordered.into_iter().enumerate().skip(from_index) {
+        for (i, e) in ordered {
             // A panicking host hook may not escape admission and leave an
             // unverifiable partial decision. Observe fails open; gates deny.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -262,7 +284,9 @@ impl HookPipeline {
         Ok(Dispatch::Next(Some(current)))
     }
     pub fn names(&self) -> Vec<String> {
-        self.handlers.iter().map(|e| e.owner.clone()).collect()
+        let mut registrations: Vec<_> = self.handlers.iter().collect();
+        registrations.sort_unstable_by_key(|e| e.id.0);
+        registrations.into_iter().map(|e| e.owner.clone()).collect()
     }
 }
 /// Single ordered async hook chain for Agent prompt/tool/decision views.

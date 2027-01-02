@@ -156,8 +156,7 @@ pub mod watcher;
 enum Claim<'a> {
     Next(Option<&'a crate::TurnOptions>),
     Resume(&'a crate::Checkpoint, &'a str),
-    #[cfg(feature = "realtime")]
-    Immediate(ActorMessage, &'a crate::TurnOptions),
+    Immediate(NonZeroU64, String, &'a crate::TurnOptions),
 }
 pub use session::{
     ApprovalDecision, BoundApprovals, BoundInputs, HookedController, Session, SessionAccess,
@@ -861,7 +860,7 @@ impl AgentSessionController {
         &self,
         agent: &mut Agent,
         selected: Option<&crate::ProviderSelection>,
-        parent_cancel: Option<&CancellationToken>,
+        parent_cancel: impl std::future::Future<Output = ()> + Send,
         verification: &ClaimedInputVerification<'_>,
         claim: Claim<'_>,
         callbacks: (F, bool),
@@ -886,8 +885,12 @@ impl AgentSessionController {
         let (resume, options) = match &claim {
             Claim::Next(options) => (None, *options),
             Claim::Resume(checkpoint, operation) => (Some((*checkpoint, *operation)), None),
-            #[cfg(feature = "realtime")]
-            Claim::Immediate(_, options) => (None, Some(*options)),
+            Claim::Immediate(_, _, options) => {
+                agent.check_immediate(
+                    selected.ok_or(Error::Unavailable("missing provider selection"))?,
+                )?;
+                (None, Some(*options))
+            }
         };
         if let Some(options) = options {
             if agent.is_journaled() {
@@ -895,14 +898,16 @@ impl AgentSessionController {
                     "managed journal requires original Turn options",
                 ));
             }
-            selected
-                .ok_or(Error::Unavailable("missing provider selection"))?
-                .validate_turn_options(options)?;
+            let provider = selected.ok_or(Error::Unavailable("missing provider selection"))?;
+            provider.validate_turn_options(options)?;
+            #[cfg(feature = "realtime")]
+            if let Some(timeline) = options.generation::<realtime::Timeline>()? {
+                timeline.check(provider)?;
+            }
         }
         let claimed = self.with_runtime(|r| match claim {
-            #[cfg(feature = "realtime")]
-            Claim::Immediate(message, _) => r
-                .claim_immediate(&self.principal, self.actor, turn_id, message)
+            Claim::Immediate(sequence, payload, _) => r
+                .claim_immediate(&self.principal, self.actor, turn_id, sequence, payload)
                 .map(Some),
             Claim::Resume(checkpoint, _)
                 if checkpoints && checkpoint.turn == turn_id && selected.is_some() =>
@@ -970,13 +975,9 @@ impl AgentSessionController {
         // No Runtime mutex is held during provider, tools, hooks or journal
         // awaits. Concurrent authenticated send/cancel/freeze/resume can run.
         let combined_cancel = async {
-            if let Some(parent) = parent_cancel {
-                tokio::select! {
-                    _=claimed.cancellation.cancelled()=>{},
-                    _=parent.cancelled()=>{},
-                }
-            } else {
-                claimed.cancellation.cancelled().await;
+            tokio::select! {
+                _ = claimed.cancellation.cancelled() => (),
+                _ = parent_cancel => (),
             }
         };
         let result = match resume {
@@ -1658,10 +1659,29 @@ mod tests {
         let mut verified = Vec::new();
         let mut session = ctrl
             .attach(agent, SessionJournal::Memory, |message, id| {
-                assert_eq!(message.payload, if id == 1 { "urgent" } else { "ordinary" });
+                assert_eq!(
+                    message.payload,
+                    match id {
+                        1 => "urgent",
+                        2 => "ordinary",
+                        _ => "inline",
+                    }
+                );
                 Ok(())
             })
             .unwrap();
+        let immediate = || crate::Input::follow_up("inline");
+        assert!(session
+            .turn(&selected)
+            .input(nz(3), immediate())
+            .unwrap()
+            .run_next()
+            .await
+            .is_err());
+        assert!(session
+            .turn(&selected)
+            .input(nz(3), crate::Input::steer(1, "not a prompt"))
+            .is_err());
         for (id, text) in [(1, "urgent"), (2, "ordinary")] {
             let mut preview = String::new();
             let turn = session
@@ -1686,7 +1706,23 @@ mod tests {
             assert_eq!(turn.record().id, id);
         }
         assert_eq!(verified, [1, 2]);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let turn = session
+            .turn(&selected)
+            .input(nz(3), immediate())
+            .unwrap()
+            .run_next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.answer().unwrap().text(), Some("inline"));
+        assert!(session
+            .turn(&selected)
+            .input(nz(3), immediate())
+            .unwrap()
+            .run_next()
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(session.turn(&selected).run_next().await.unwrap().is_none());
         assert_eq!(ctrl.pending().unwrap(), 0);
     }

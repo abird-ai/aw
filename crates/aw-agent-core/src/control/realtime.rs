@@ -2,7 +2,6 @@
 //! No device activation, provider fallback or implicit recording.
 use super::*;
 use crate::{
-    runtime::{MessageKind, TurnTarget},
     ContentType, InvocationIdentity, OutputSpec, Part, PromptMedia, PromptPart, ProviderSelection,
     TurnOptions,
 };
@@ -50,6 +49,7 @@ struct Binding {
     tracks: Arc<[Track]>,
     output: OutputSpec,
     selected: ProviderSelection,
+    site: Arc<str>,
     controller: AgentSessionController,
     authorize: Arc<Authorize>,
     end: CancellationToken,
@@ -98,17 +98,20 @@ impl Binding {
         }
         self.selected.revalidate()?;
         let c = &self.controller;
-        let site = c.with_runtime(|r| {
+        c.with_runtime(|r| {
             let env = c.active_envelope(r)?;
             if self.tracks.iter().any(|t| t.source == Source::Microphone) && !env.spec().microphone
             {
                 return Err(Error::Denied("microphone outside Actor Envelope"));
             }
-            Ok(env.site().to_owned())
+            if env.site() != &*self.site {
+                return Err(Error::Denied("live execution site changed"));
+            }
+            Ok(())
         })?;
         (self.authorize)(Route {
             identity: self.selected.identity(),
-            site: &site,
+            site: &self.site,
             tracks: &self.tracks,
             output: self.output,
         })?;
@@ -254,7 +257,7 @@ impl<'a> Builder<'a> {
         authorize: impl Fn(Route<'_>) -> Result<()> + Send + Sync + 'static,
     ) -> Result<Conversation<'a>> {
         self.controller.check_agent_binding(self.agent)?;
-        self.agent.check_capture(self.selected)?;
+        self.agent.check_immediate(self.selected)?;
         self.output.validate()?;
         if self.max_duration.is_zero()
             || self.max_duration > Duration::from_secs(120)
@@ -268,6 +271,7 @@ impl<'a> Builder<'a> {
             tracks: self.tracks.into(),
             output: self.output,
             selected: self.selected.clone(),
+            site: self.agent.tool_execution_site().into(),
             controller: self.controller.clone(),
             authorize: Arc::new(authorize),
             end: CancellationToken::new(),
@@ -325,7 +329,7 @@ impl<'a> Conversation<'a> {
             }
             highest = highest.max(track.id);
         }
-        self.agent.check_capture(&self.binding.selected)?;
+        self.agent.check_immediate(&self.binding.selected)?;
         let next = Binding {
             tracks: tracks.into(),
             ..(*self.binding).clone()
@@ -346,13 +350,16 @@ impl<'a> Conversation<'a> {
 
     /// Release one accepted part to an explicitly authorized endpoint. The
     /// endpoint must flush on interruption, even when no more data arrives.
-    pub fn present<'t>(
+    pub fn present<'t, A>(
         &self,
         turn: &'t Turn,
         part: usize,
         endpoint: TrackId,
-        authorize: impl FnOnce(&InvocationIdentity, TrackId, ContentType) -> Result<()>,
-    ) -> Result<(Part<'t>, Presentation)> {
+        authorize: A,
+    ) -> Result<(Part<'t>, Presentation<A>)>
+    where
+        A: Fn(&InvocationIdentity, TrackId, ContentType) -> Result<()>,
+    {
         let stop = self
             .playback
             .as_ref()
@@ -368,18 +375,11 @@ impl<'a> Conversation<'a> {
             .ok_or(Error::Conflict("missing released part"))?;
         let binding = &self.binding;
         binding.check()?;
-        authorize(binding.selected.identity(), endpoint, value.kind())?;
-        binding.check()?;
-        if value.kind() == ContentType::Audio {
-            let c = &binding.controller;
-            c.with_runtime(|r| {
-                if !c.active_envelope(r)?.spec().speaker {
-                    return Err(Error::Denied("speaker outside Actor Envelope"));
-                }
-                Ok(())
-            })?;
-        }
         let presentation = Presentation {
+            binding: Arc::downgrade(binding),
+            endpoint,
+            kind: value.kind(),
+            authorize,
             stop: stop.clone(),
             end: binding.end.clone(),
             queued: 0,
@@ -413,14 +413,18 @@ impl<'a> Conversation<'a> {
 
 /// One sink and part. Positions count the sink's samples or displayed frames,
 /// never received bytes or elapsed wall time. Stop does not undo past progress.
-pub struct Presentation {
+pub struct Presentation<A> {
+    binding: Weak<Binding>,
+    endpoint: TrackId,
+    kind: ContentType,
+    authorize: A,
     stop: CancellationToken,
     end: CancellationToken,
     queued: u64,
     presented: u64,
 }
 
-impl Presentation {
+impl<A: Fn(&InvocationIdentity, TrackId, ContentType) -> Result<()>> Presentation<A> {
     /// Observe withdrawal without gaining control of another sink.
     pub async fn interrupted(&self) {
         tokio::select! {
@@ -430,6 +434,21 @@ impl Presentation {
     }
     pub fn check(&self) -> Result<()> {
         if self.stop.is_cancelled() || self.end.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let binding = self.binding.upgrade().ok_or(Error::Cancelled)?;
+        (self.authorize)(binding.selected.identity(), self.endpoint, self.kind)?;
+        binding.check()?;
+        if self.kind == ContentType::Audio {
+            let c = &binding.controller;
+            c.with_runtime(|r| {
+                if !c.active_envelope(r)?.spec().speaker {
+                    return Err(Error::Denied("speaker outside Actor Envelope"));
+                }
+                Ok(())
+            })?;
+        }
+        if self.stop.is_cancelled() {
             return Err(Error::Cancelled);
         }
         Ok(())
@@ -468,7 +487,7 @@ pub struct Take<'call, 'session> {
     failed: bool,
 }
 
-impl Take<'_, '_> {
+impl<'call> Take<'call, '_> {
     fn track(&self, id: TrackId) -> Result<Track> {
         self.call
             .binding
@@ -593,7 +612,16 @@ impl Take<'_, '_> {
 
     /// Seal a half-open interval, then immediately claim it or decline.
     /// This never enqueues a projection for a different Turn to pick up.
-    pub async fn submit(mut self, end: Duration) -> Result<Turn> {
+    pub async fn submit(self, end: Duration) -> Result<Turn> {
+        self.seal(end)?
+            .run_next()
+            .await?
+            .ok_or(Error::Conflict("live Input lost its claim"))
+    }
+
+    /// Finish the cut without dispatch. Configure the ordinary borrowed
+    /// Turn callbacks, then run it while this conversation remains pinned.
+    pub fn seal(mut self, end: Duration) -> Result<TurnDrive<'call, session::Managed<'call>>> {
         self.start_edit()?;
         let binding = &self.call.binding;
         if end.is_zero() || end > self.call.max_duration {
@@ -659,34 +687,16 @@ impl Take<'_, '_> {
         };
         let options = options.with_generation(timeline);
         binding.check()?;
-        let owner = &binding.controller;
-        let message = ActorMessage {
-            id: self.key.get(),
-            source_sequence: self.key.get(),
-            from: owner.actor,
-            to: owner.actor,
-            turn: TurnTarget::Exact(self.call.agent.next_turn_id()),
-            priority: 0,
-            kind: MessageKind::Input,
-            payload: prompt,
-            content_type: ContentType::Text,
-        };
-        let mut turn = owner
-            .run_claim(
-                self.call.agent,
-                Some(&binding.selected),
-                Some(&binding.end),
-                self.call.verify,
-                Claim::Immediate(message, &options),
-                (|_| Ok(()), false),
-            )
-            .await?
-            .ok_or(Error::Conflict("live Input lost its claim"))?;
-        if turn.answer().is_some() && !turn.record().needs_reconciliation {
-            let generation = CancellationToken::new();
-            turn.playback = Some(generation.clone());
-            self.call.playback = Some(generation);
-        }
-        Ok(turn)
+        Ok(binding
+            .controller
+            .drive(self.call.agent, Some(&binding.selected), self.call.verify)
+            .live(
+                self.key,
+                prompt,
+                options,
+                lease,
+                &binding.end,
+                &mut self.call.playback,
+            ))
     }
 }

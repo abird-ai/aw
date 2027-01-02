@@ -716,6 +716,21 @@ impl HostRuntime {
         self.verify_owner(principal)?;
         self.hooks.register(registration)
     }
+    /// Host-only registration for one bound recipient. Never expose a
+    /// sibling's payload or carry the handler across Actor generation reuse.
+    /// Explicit edits fence continuations like any registry change.
+    pub fn add_actor_hook(
+        &mut self,
+        principal: &PrincipalId,
+        recipient: ActorKey,
+        epoch: Option<NonZeroU64>,
+        registration: Registration,
+    ) -> Result<HookId> {
+        if self.actor(principal, recipient, epoch)?.state.terminal() {
+            return Err(Error::Denied("closed Actor cannot register a hook"));
+        }
+        self.hooks.register_for(Some(recipient), registration)
+    }
     pub fn remove_hook(&mut self, principal: &PrincipalId, id: HookId) -> Result<bool> {
         self.verify_owner(principal)?;
         Ok(self.hooks.unregister(id))
@@ -1312,13 +1327,13 @@ impl HostRuntime {
 
     /// A transient take cannot become a queued text projection. Validate,
     /// run the ordinary Runtime gates and claim under one lock or decline.
-    #[cfg(feature = "realtime")]
     pub(crate) fn claim_immediate(
         &mut self,
         principal: &PrincipalId,
         key: ActorKey,
         turn: u64,
-        message: ActorMessage,
+        sequence: NonZeroU64,
+        payload: String,
     ) -> Result<ClaimedInput> {
         let record = self.bound(principal, key, None)?;
         if record.active.is_some()
@@ -1333,15 +1348,26 @@ impl HostRuntime {
                 "immediate Input requires an idle, unheld Actor",
             ));
         }
+        let message = ActorMessage {
+            id: sequence.get(),
+            source_sequence: sequence.get(),
+            from: key,
+            to: key,
+            turn: TurnTarget::Exact(turn),
+            priority: 0,
+            kind: MessageKind::Input,
+            payload,
+            content_type: ContentType::Text,
+        };
         let class = self.validate_message(principal, None, &message, turn)?;
         let token = self.mint_continuation(principal, key, None)?;
-        match self.apply_hooks(class, message.clone(), token, 0)? {
-            Dispatch::Next(Some(original)) if original == message => {}
-            _ => {
-                return Err(Error::Denied(
-                    "live Input requires unchanged synchronous admission",
-                ))
-            }
+        if self.hooks.has(class)
+            && !matches!(self.apply_hooks(class, message.clone(), token, 0)?,
+            Dispatch::Next(Some(original)) if original == message)
+        {
+            return Err(Error::Denied(
+                "immediate Input requires unchanged synchronous admission",
+            ));
         }
         self.finish_hook(
             principal,
@@ -1352,7 +1378,7 @@ impl HostRuntime {
             Dispatch::Next(Some(message)),
         )?;
         self.claim_next_input(principal, key, None, turn, false)?
-            .ok_or(Error::Conflict("live Input could not be claimed"))
+            .ok_or(Error::Conflict("immediate Input could not be claimed"))
     }
 
     /// Claim an Input only at a between-Turn safe point. It is removed from
@@ -2091,6 +2117,7 @@ impl HostRuntime {
         self.actors
             .release(key)
             .map_err(|_| Error::Conflict("Actor still has live descendants"))?;
+        self.hooks.retire(key);
         self.agents.remove(&key);
         Ok(())
     }
@@ -3135,8 +3162,10 @@ mod tests {
         r.record_state(&user(), root, Some(nz(1)), ActorState::Running)
             .unwrap();
         let hook = r
-            .add_hook(
+            .add_actor_hook(
                 &user(),
+                root,
+                Some(nz(1)),
                 Registration {
                     owner: "p".into(),
                     class: Class::Input,
@@ -3146,6 +3175,13 @@ mod tests {
                 },
             )
             .unwrap();
+        let peer = r
+            .bind_agent(&user(), session("other"), None, env(), "other")
+            .unwrap();
+        assert!(matches!(
+            r.send(&user(), Some(nz(1)), msg(peer, peer, 1, Kind::Input), 1),
+            Ok(Delivery::Queued(_))
+        ));
         let message = msg(root, root, 1, Kind::Input);
         let evidence = crate::AuthoritySegmentEvidence {
             actor: user(),

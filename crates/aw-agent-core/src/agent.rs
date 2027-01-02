@@ -2438,8 +2438,7 @@ impl Agent {
             .get_or_insert_with(|| broadcast::channel(128).0)
             .subscribe()
     }
-    #[cfg(feature = "realtime")]
-    pub(crate) fn check_capture(&self, selected: &ProviderSelection) -> Result<()> {
+    pub(crate) fn check_immediate(&self, selected: &ProviderSelection) -> Result<()> {
         if self.is_journaled()
             || self.needs_reconciliation()
             || self.executor.is_some()
@@ -2452,7 +2451,7 @@ impl Agent {
             || !selected.same_selection(&self.default_selection()?)
         {
             return Err(Error::Unavailable(
-                "capture requires an unfrozen in-memory owner",
+                "immediate Input requires an unfrozen in-memory owner",
             ));
         }
         Ok(())
@@ -2493,10 +2492,10 @@ impl Agent {
         // The runtime claimed the canonical text projection, not another
         // leading prompt. Supply the immutable parts exactly once.
         let prompt = input.0;
-        #[cfg(feature = "realtime")]
+        #[cfg(feature = "prompt-image")]
         let prompt = if !options.parts.is_empty() {
             if !options.matches_prompt_text(&prompt) {
-                return Err(Error::Conflict("live Input projection changed"));
+                return Err(Error::Conflict("immediate Input projection changed"));
             }
             String::new()
         } else {
