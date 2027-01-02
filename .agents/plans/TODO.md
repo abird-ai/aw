@@ -3,7 +3,7 @@
 ## Active
 
 - [~] P1 provider-contracts-2026-12-20 — @pvl — [finite response SDK](provider-contracts-2026-12-20/RESPONSES.md) and codec-only builds; sender and extended operations open — [TODO](provider-contracts-2026-12-20/TODO.md)
-- [~] P1 shared-agent-apis — @pvl — [shared SDK](shared-agent-apis/README.md): shared Session drive, keyed drafts and delivery, scoped hooks, bounded workers, finite media, MCP and SQL workflow links. [Remaining work and checks](shared-agent-apis/TODO.md); production recovery and erasure held.
+- [~] P1 shared-agent-apis — @pvl — [shared SDK](shared-agent-apis/README.md): shared Session drive, keyed drafts and delivery, scoped hooks, nested workers, finite media and guidance, MCP and SQL workflow links. [Remaining work and checks](shared-agent-apis/TODO.md); production recovery and erasure held.
 - [!] P1 session-workspace-ux — @pvl — local Graph conditions, foreground waits and file inspection checked; owner review, wider journeys and authority contracts open — [TODO](session-workspace-ux/TODO.md)
 - [~] P1 harness-trial-foundations-2026-12-20 — @pvl — **A1: Full installed on A1 and L5; real use open.** A2 offline trials passed. Preserve the daily build — [TODO](harness-trial-foundations-2026-12-20/TODO.md)
 - [~] P1 harness2-parity-2026-12-20 — @pvl — **B offline H1–H5 passed.** Native catalog only; H6 gated separately. Pi host integration remains independent — [TODO](harness2-parity-2026-12-20/TODO.md)

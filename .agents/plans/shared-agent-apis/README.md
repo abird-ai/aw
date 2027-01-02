@@ -76,8 +76,9 @@ needs current disclosure rights, not a microphone or a new model call.
 on that Session. The microphone, window and pointer are three tracks
 in one [take](REALTIME.md#what-does-this-mean). Sending the screen to
 a remote model requires a decision *before the first frame leaves*.
-“Show me where” permits neither a click nor a write. [Guidance and
-control](REALTIME.md#show-guide-or-act) have their own boundaries.
+“Show me where” permits no click or change to the application. A
+[guidance overlay](REALTIME.md#show-guide-or-act) requires its own
+explicit Write grant, separate from both observation and control.
 Authorizing the eventual prompt cannot retroactively authorize an upload.
 An incompatible route must explain what it cannot preserve, not quietly
 replace the demonstration with a caption.
@@ -211,9 +212,11 @@ private prompt media support does not imply queued or same-Turn support.
 
 [Conversation API](REALTIME.md) · [Work](TODO.md#live-multimodal) · [Checks](TODO.md#realtime-checks)
 
-The first [finite SDK profile](../../docs/SDK.md#submit-a-timed-demonstration)
-uses explicitly supplied clips and one in-memory Session claim. The
-broader experience below is the design target.
+The [finite SDK profile](../../docs/SDK.md#submit-a-timed-demonstration)
+uses explicitly supplied clips and one in-memory Session claim. A host
+can bind an indexed window to a highlight viewer and release final text
+for speech. Devices, rendering and synthesis stay with the application.
+The broader experience below is the design target.
 
 Show a camera, share a window, point, speak or type in one conversation.
 `session.conversation(&selection)` binds typed inputs and outputs; a
@@ -247,7 +250,8 @@ through an explicitly selected MCP projection. Compose focused specialists
 recursively without another execution loop.
 
 - `reviewer.as_tool(...)` offers a [fresh focused execution](COMPOSITION.md#fresh-focused-execution).
-  `reviewer_session.as_tool(...)` addresses a [persistent collaborator](COMPOSITION.md#continuing-an-existing-specialist).
+  For a [persistent collaborator](COMPOSITION.md#continuing-an-existing-specialist),
+  the [Host SDK](../../docs/SDK.md#continue-a-private-child) offers a keyed submission.
   Never copy a running Agent to implement the first, or start a second
   driver to implement the second.
 - [Named Tools and a catalog](COMPOSITION.md#named-tools-and-the-agent-constructor)
@@ -255,7 +259,8 @@ recursively without another execution loop.
   and an eligible capability, not the child's credentials or resource limits.
 - [Placement belongs to the binding](COMPOSITION.md#execution-environments-are-an-independent-choice).
   A reviewer can run with the parent while a researcher uses a private
-  worker. **Shared execution is not shared authority.** Workspace access,
+  worker. A [nested checker](../../docs/SDK.md#choose-a-worker) can share
+  that researcher's group. **Shared execution is not shared authority.** Workspace access,
   funding, physical limits and Session history remain distinct.
 - [MCP Tools, prompts, resources and skills](COMPOSITION.md#mcp-servers-prompts-skills-and-resources)
   retain source and trust boundaries. Discovery does not grant access or

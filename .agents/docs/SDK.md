@@ -238,6 +238,13 @@ let turn = take.submit(cut).await?;
   selection and endpoint. Flush on denial or
   `interrupted().await`: Stop, a new take, a route change or explicit
   `call.stop_playback()` fences the old response, not its settlement.
+- For a final text part, `call.speech(&turn, part_index, endpoint, authorize)?`
+  returns borrowed text and the same `Presentation`. Authorize the **combined**
+  synthesizer and speaker route for both `Text` and `Audio` on every check.
+  The Actor must allow a speaker. Recheck before synthesis and playback;
+  report actual sample positions. The application supplies the synthesizer,
+  consent, cancellation and any separate dispatch or payment record.
+  No preview, Tool result or implicit read-aloud.
 - A silent video needs no microphone or placeholder text. Choose
   `.response(spec)` for non-text output. The accepted Turn owns the
   answer, not an implicit speaker or recording. This finite path does
@@ -251,6 +258,40 @@ let turn = take.submit(cut).await?;
   rejoin with a fresh snapshot. Counts describe the Runtime inbox, not
   durable Queue contents. Use the Host Event and receipt APIs for history.
   Detaching the viewer cannot stop a Turn or acknowledge an effect.
+
+### Highlight one window without control
+
+Before attaching the Session, register `realtime::Guide::new("highlight")`
+under an exact trusted-host **Write** grant and matching Actor Envelope.
+After `take.push_window(...)`, opt in for this take only:
+
+```rust
+let mut overlay = take.guide("highlight", window.id)?;
+let (turn, ()) = tokio::join!(take.submit(cut), async move {
+    loop {
+        match overlay.next().await {
+            Ok(Some(mark)) if surface_still_matches(mark) => draw_highlight(mark),
+            Err(error) => { report_viewer_error(error); break; }
+            _ => break,
+        }
+    }
+    clear_overlay();
+});
+let turn = turn?; // a viewer failure doesn't abandon the Turn
+```
+
+- The admitted adapter uses `request.guide_window("highlight")` and
+  `request.timeline()` to identify the target. A proposal supplies the take
+  key, window ID, zero-based presentation frame and cropped pixel `x`, `y`.
+  A changed target, invalid frame or expired viewer cannot publish a mark.
+  The ordinary Tool receipt confirms queueing, **not** display. As with
+  other Tools, proposed arguments (including coordinates) enter in-memory
+  Turn history. Only offer guidance if that disclosure is authorized.
+- `next` coalesces replacements. Before deferred rendering, check
+  `overlay.current()?` again. Match the original timestamp, crop, scale and
+  focus. Clear and drop the viewer on dismissal, error or mapping change;
+  clear on Turn end. Don't cover consent or Stop, capture the overlay as
+  input, or convert a highlight to an application action.
 
 ## Inspect a contract without starting a host
 
@@ -766,9 +807,27 @@ Install the Tool under the parent's explicit Process grant. Opt the worker image
 
 `WithParent` reserves another lane of that same group. `Own` uses the
 selected private group; `Shared` uses the authorized group. A wrong or
-full group fails before execution. No listener fallback. This binding
-supports a fresh model-only reviewer, plain task input and an in-memory
-parent. The owner controls requests, receipts and result projection.
+full group fails before execution. No listener fallback. The owner controls
+requests, receipts and result projection.
+
+For a nested offer, build from the leaves up. Bind a fresh in-memory branch
+in its prepared group, install only independently placed specialists, then
+consume that branch once:
+
+```rust
+research_group.bind(&research, &mut researcher)?;
+let check = research_group.place(&researcher, &checker, &research_group,
+    check_source, checker_generation)?;
+researcher.register_host_tool(Arc::new(check))?;
+let offer = root_group.place_nested(&root, &research, &research_group,
+    researcher, ("research", "Check documentation"), research_generation)?;
+```
+
+Here the checker uses `WithParent`: its parent is **research**, not root.
+Register and grant the returned offer separately (named or in a catalog).
+The original Turn accounts for all attempts under each ancestor's limits.
+A spent branch releases unused reservations. No copying a live group,
+implicit replenishment, journal transfer or independent workspace claim.
 [Worker example](../../crates/aw-host/tests/component_workers.rs).
 
 ### Continue a private child

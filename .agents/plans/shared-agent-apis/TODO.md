@@ -57,6 +57,13 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   links and forks, connected MCP selections and native HTTP send hooks.
   [Local validation](#a1-integration-after-9c13c942). No backend enrollment.
 
+### `48a7a7c7` through `f9e9de2f` — ordered Inputs and exact delivery
+
+- [x] Immediate and sealed live Inputs use the same borrowed drive.
+  Precompiled Read factories, exact draft and child delivery, named MCP
+  template selection and retained PostgreSQL result inspection.
+  [Local checks](#a1-checkpoint-f9e9de2f). Signed and pushed on `main`.
+
 ## Current work
 
 - [x] **[Admitted text](README.md#selection-on-admitted-text).** Share
@@ -183,13 +190,16 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   typed data and live capture adapters remain open.
 - [~] **Conversation.** Manual takes and whole-route track changes
   between takes use the existing driver. Endpoint progress rechecks consent
-  and the Actor Envelope. Hands-free capture, composed
-  speech and synchronized device interruption remain open. Gate continuous
+  and the Actor Envelope. `call.speech` releases final text only to an
+  explicitly authorized synthesis and speaker route. Hands-free capture,
+  actual speech adapters and synchronized interruption remain open. Gate continuous
   context and native duplex on disclosure, usage, Tool custody and settlement.
-- [ ] **[Live tasks and guidance](REALTIME.md#talk-while-work-runs).**
-  Bind task revision, authorized progress, commentary and results. Let
-  an application offer frame-bound guidance without granting control.
-  Keep effectful drivers separate and off without specific qualification.
+- [~] **[Live tasks and guidance](REALTIME.md#talk-while-work-runs).**
+  `take.guide` binds an explicit host Write to one indexed window. An
+  [overlay](../../docs/SDK.md#highlight-one-window-without-control) receives
+  only the latest eligible highlight. Bind task revision, authorized
+  progress, commentary and results. Qualify the actual drawing surface
+  separately. No action driver.
 - [ ] **Qualification.** Keep hardware, browser permissions, live providers,
   transport changes, storage formats and deployment independently gated.
 
@@ -240,9 +250,10 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   reads are independent. No automatic foreground change or new wire.
 - [~] **Reusable bindings and placement.** Repeated `Group::place`
   reserves distinct Sessions in order. Batch preflight pins one lane per
-  call; no fallback on denial. Qualify recursive workers, on-demand
-  replenishment, additional factories and workspace waits.
-  Keep grants, budgets and identity through nesting. Negotiate additions
+  call; no fallback on denial. `place_nested` consumes a prepared branch,
+  preserving its immediate parent, distinct lanes and root accounting.
+  Ranking clones only winning definitions. On-demand replenishment,
+  additional factories and workspace waits remain open. Negotiate additions
   to the existing `agent` schema separately.
 - [x] **[Handoff](COMPOSITION.md#who-answers-next).** The [application
   coordinator](../../../examples/sdk-client/README.md#recover-a-handoff-between-two-children)
@@ -398,7 +409,25 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 
 ## Tests and verification
 
-### A1 working tree after `4e67bc19`
+### A1 working tree after `f9e9de2f`
+
+Linux, Rust 1.95, locked/offline Cargo. Overlapping local coverage.
+
+- [x] `cargo test --workspace --locked --offline --no-fail-fast` with
+  [test-only Git isolation](../../docs/BUILD-STATUS.md#validate-the-current-candidate):
+  177 libtest suites including Rustdoc; 3,676 passed, 0 failed, 27 ignored.
+  Both harness-free process suites passed.
+- [x] `cargo fmt --all -- --check`, `git diff --check` and strict Clippy
+  (`--all-targets --no-deps -- -D warnings`) for the workspace and
+  all-feature Core and Host passed.
+- [x] `cargo test -p aw-agent-core --all-features`: 393 passed, 1 ignored.
+  Core `--no-default-features` authoring, generation and specialists: 14 passed.
+  `cargo test -p aw-host --features worker --test component_workers` passed.
+- [x] Offline `bash scripts/bootstrap.sh`, release-output (8) and the six
+  [browser suites](../../docs/BUILD-STATUS.md#validate-the-current-candidate)
+  (206) passed. No hardware, live provider, schema or deployment change.
+
+### A1 checkpoint `f9e9de2f`
 
 Linux, Rust 1.95, locked/offline Cargo. Overlapping coverage, not additive.
 
@@ -601,8 +630,9 @@ outcomes are not current qualification.
 - [x] [Finite journey](../../../crates/aw-agent-core/src/control/tests/capture.rs):
   real Actor and scripted provider, original audio and window clips,
   pointer and typed text; microphone denial, held mailbox, incomplete
-  interval, stale key, cancellation, watcher gap, sink revocation and silent
-  video answer. The same Session accepts an ordinary ordered Input next.
+  interval, stale key, cancellation, watcher gap, separate caption and
+  speech revocation and silent video answer. The same Session accepts an
+  ordinary ordered Input next.
   This checks normalized input, not the capture device or a live service.
 
 Use bounded synthetic sources and real owners first.
@@ -618,8 +648,10 @@ Keep live provider, device, privacy and latency claims separate.
   and [delivery receipts](#durable-input-checks), not a second test harness.
   Also submit silent video and get a non-text answer. Reject missing
   tracks, incompatible combinations or ambiguous timing without substitution.
-- [ ] **Show, guide, act.** On that demonstration, draw a mark without
-  control. With a fake driver, change focus during review, take over
+- [~] **Show, guide, act.** The finite journey denied a nonexistent frame,
+  queued the corrected mark at the original timestamp and expired the
+  viewer at Turn end. The Tool was hidden on unbound Turns. Verify actual
+  rendering. With a fake driver, change focus during review, take over
   mid-batch and finish a superseded delegation late. No stale action,
   suppressed settlement, duplicate effect or stale success announcement.
   Reject a route that cannot withhold automatic speech or dispatch.
@@ -689,10 +721,11 @@ for the joint checks, not a new test matrix.
   Verify the query and exact diff each sees, permitted result and
   original Turn. No microphone, transcript, extra grants or ambient
   MCP credentials in either child.
-- [ ] **Recurse without widening.** Run a nested checker through named
-  and catalog offers. Check the same budget, policy and approval path.
-  Exhaust capacity, revoke an offer, change the harness or request an
-  incompatible placement. Never substitute the default or escape a limit.
+- [~] **Recurse without widening.** Native and sandboxed process fixtures:
+  catalog research called a named checker in the researcher's private
+  group, refused root substitution and returned an unused lane. Five
+  delegations, six child calls on one original Turn. Still check nested
+  approval, live revocation and harness replacement during work.
 - [ ] **Progress under contention.** With the parent holding its root,
   exercise a permitted immutable review and a conflicting write. No
   nested wait on the parent's own claim. Keep Stop responsive, preserve
