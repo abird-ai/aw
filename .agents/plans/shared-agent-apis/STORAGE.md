@@ -51,8 +51,9 @@ driver types and Rust signatures are not a compatibility promise.
 
 See [current SDK bindings](../../docs/SDK.md#choose-a-session-store) and
 [qualification](TODO.md#storage-checks). Local changes extract SQLite,
-share checked transitions and expose plain PostgreSQL Sessions and native
-SQL admission on application-owned projections. The comparison below
+share checked transitions and expose plain PostgreSQL Sessions, idle-head
+forks and native SQL admission on application-owned projections. A fenced
+workflow link records local intent, not live Queue publication. The comparison below
 describes the **pre-extraction** source, not current feature availability.
 
 Baseline: AW `6af45d4c`. See the [database design](../../docs/DATABASE-ARCHITECTURE.md), [current State](../../docs/STATE.md)

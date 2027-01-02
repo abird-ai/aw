@@ -3,12 +3,13 @@
 use super::{bounded, database, Postgres, Transaction};
 use aw_agent_core::{
     AdmittedInputSource, ContextCheck, Conversation, Error, HistoryState, InvocationScope,
-    InvocationStart, JournalAppend, JournalEntry, JournalFuture, Outcome, Result, ToolRecord,
-    TurnAdmission, TurnJournal, TurnRecord, TurnSettlement, TurnStart,
+    InvocationStart, JournalAppend, JournalEntry, JournalFuture, Result, ToolRecord, TurnAdmission,
+    TurnJournal, TurnRecord, TurnSettlement, TurnStart,
 };
 use aw_store_api::{
-    admission::Writer, transition, BranchInfo, OpenedBranch, PageSize, SessionBinding, SessionInfo,
-    SessionPage, SessionPosition, SessionView,
+    admission::Writer, transition, workflow::Fork, BranchInfo, OpenedBranch, PageSize,
+    SessionAccess, SessionBinding, SessionInfo, SessionPage, SessionPosition, SessionView,
+    StoreKind,
 };
 use std::{
     sync::Arc,
@@ -78,6 +79,25 @@ impl Postgres {
     }
 }
 
+impl super::Invocations<'_, '_> {
+    /// Lock the current writer for the outer transaction. Workflow access
+    /// and delivery remain separate owner checks.
+    pub async fn check_writer(&mut self, writer: &Writer) -> Result<()> {
+        bounded(self.store.sessions(writer)?.check(self.tx)).await
+    }
+
+    /// Provisional workflow link only. Roll back on error or abandonment;
+    /// open the destination separately after the outer commit is confirmed.
+    pub async fn fork(&mut self, writer: &Writer, request: &Fork) -> Result<InvocationScope> {
+        let sessions = self.store.sessions(writer)?;
+        let view = bounded(sessions.fork_in(self.tx, request)).await?;
+        Ok(InvocationScope {
+            session_id: view.session.id,
+            branch_id: view.branch.id,
+        })
+    }
+}
+
 impl Sessions {
     fn schema(&self) -> &str {
         &self.store.0.schema
@@ -132,44 +152,106 @@ impl Sessions {
             let mut client = self.client().await?;
             let tx = client.transaction().await.map_err(database)?;
             self.check(&tx).await?;
-            let schema = self.schema();
-            let at = now()?;
-            let session = SessionInfo {
-                id: id()?,
-                owner: self.writer.principal().clone(),
-                title: title.into(),
-                imported: false,
-                workspace_id: String::new(),
-                binding,
-                root_node: "root".into(),
-                next_turn: 1,
-                created_at: at,
-                updated_at: at,
-            };
-            let cursor = Cursor::new(self, &session.id)?;
-            one(tx
-                .execute(
-                    &format!(
-                        "INSERT INTO {schema}.aw_sessions
-                (store_id,tenant,principal,session_id,created_at,updated_at,info)
-                VALUES($1,$2,$3,$4,$5,$5,$6)"
-                    ),
-                    &[
-                        &self.store_id(),
-                        &self.tenant(),
-                        &self.actor(),
-                        &session.id,
-                        &at,
-                        &encode(&session)?,
-                    ],
-                )
-                .await
-                .map_err(database)?)?;
-            let opened = cursor.opened(session, HistoryState::default(), None)?;
+            let view = self
+                .insert(&tx, id()?, title, binding, HistoryState::default(), None)
+                .await?;
+            let opened = self.opened(view)?;
             tx.commit().await.map_err(database)?;
             Ok(opened)
         })
         .await
+    }
+
+    pub async fn fork(&self, request: &Fork) -> Result<OpenedBranch> {
+        bounded(async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.map_err(database)?;
+            let view = self.fork_in(&tx, request).await?;
+            let opened = self.opened(view)?;
+            tx.commit().await.map_err(database)?;
+            Ok(opened)
+        })
+        .await
+    }
+
+    async fn fork_in(&self, tx: &Transaction<'_>, request: &Fork) -> Result<SessionView> {
+        let source = request.source();
+        let view = self.load(tx, &source.session_id, &source.branch_id).await?;
+        // Writer and source remain share-locked through the owner's commit.
+        // On main both the exact head and revision derive from next_turn.
+        request.check(&view.branch, &view.history)?;
+        let dest = request.destination(StoreKind::Postgres)?;
+        self.insert(
+            tx,
+            dest.session_id,
+            request.title(),
+            view.session.binding,
+            view.history,
+            Some(&source.session_id),
+        )
+        .await
+    }
+
+    async fn insert(
+        &self,
+        tx: &Transaction<'_>,
+        session_id: String,
+        title: &str,
+        binding: SessionBinding,
+        history: HistoryState,
+        source: Option<&str>,
+    ) -> Result<SessionView> {
+        let schema = self.schema();
+        let at = now()?;
+        let session = SessionInfo {
+            id: session_id,
+            owner: self.writer.principal().clone(),
+            title: title.into(),
+            imported: false,
+            workspace_id: String::new(),
+            binding,
+            root_node: "root".into(),
+            next_turn: history.next_turn_id,
+            created_at: at,
+            updated_at: at,
+        };
+        // One write even for a borrowed transaction. Copy immutable history
+        // byte-for-byte, never the original Run, dispatch or inspection ledger.
+        let row = tx
+            .query_opt(
+                &format!(
+                    "WITH dest AS (
+                    INSERT INTO {schema}.aw_sessions
+                        (store_id,tenant,principal,session_id,created_at,updated_at,info,next_turn)
+                    VALUES($1,$2,$3,$4,$5,$5,$6,$7)
+                    ON CONFLICT (store_id,tenant,session_id) DO NOTHING
+                    RETURNING store_id,tenant,session_id
+                ), copied AS (
+                    INSERT INTO {schema}.aw_facts(store_id,tenant,session_id,turn_id,step,kind,fact)
+                    SELECT d.store_id,d.tenant,d.session_id,f.turn_id,f.step,f.kind,f.fact
+                    FROM dest d JOIN {schema}.aw_facts f USING(store_id,tenant)
+                    WHERE f.session_id=$8 AND f.kind='finish'
+                    RETURNING 1
+                ) SELECT (SELECT count(*) FROM copied) FROM dest"
+                ),
+                &[
+                    &self.store_id(),
+                    &self.tenant(),
+                    &self.actor(),
+                    &session.id,
+                    &at,
+                    &encode(&session)?,
+                    &(session.next_turn as i64),
+                    &source,
+                ],
+            )
+            .await
+            .map_err(database)?
+            .ok_or(Error::Conflict("Session identity already exists"))?;
+        if row.try_get::<_, i64>(0).map_err(database)? != history.turns.len() as i64 {
+            return Err(Error::Conflict("incomplete PostgreSQL fork"));
+        }
+        Ok(Self::view(session, history, false))
     }
 
     fn info(&self, row: &Row) -> Result<SessionInfo> {
@@ -226,112 +308,103 @@ impl Sessions {
     }
 
     pub async fn open(&self, session: &str, branch: &str) -> Result<OpenedBranch> {
-        if branch != MAIN || session.len() != 32 || !session.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(Error::Denied("invalid Session or branch"));
-        }
         bounded(async {
-            let cursor = Cursor::new(self, session)?;
             let mut client = self.client().await?;
             let tx = client.transaction().await.map_err(database)?;
-            self.check(&tx).await?;
-            let schema = self.schema();
-            let row = tx
-                .query_one(
-                    &format!(
-                        "SELECT session_id,created_at,updated_at,next_turn,info,
-                active IS NOT NULL AS busy,review FROM {schema}.aw_sessions
-                WHERE store_id=$1 AND tenant=$2 AND principal=$3 AND session_id=$4 FOR SHARE"
-                    ),
-                    &[&self.store_id(), &self.tenant(), &self.actor(), &session],
-                )
-                .await
-                .map_err(database)?;
-            let info = self.info(&row)?;
-            let busy: bool = row.try_get("busy").map_err(database)?;
-            let review: bool = row.try_get("review").map_err(database)?;
-            let mut history = HistoryState {
-                needs_reconciliation: busy || review,
-                ..Default::default()
-            };
-            let rows = cursor.read_facts(&tx, None).await?;
-            for row in rows {
-                let turn: TurnRecord = decode(&row, "fact")?;
-                if row.try_get::<_, i64>("turn_id").map_err(database)? != turn.id as i64
-                    || turn.id != history.next_turn_id
-                    || turn.actor.as_ref() != Some(self.writer.principal())
-                {
-                    return Err(Error::Storage("invalid PostgreSQL Turn sequence"));
-                }
-                history.turns.push(turn);
-                history.next_turn_id += 1;
-            }
-            if history.next_turn_id != info.next_turn {
-                return Err(Error::Storage("incomplete PostgreSQL history"));
-            }
-            Conversation::validate_history(&info.binding.system_prompt, &history)?;
-            let active = busy.then(|| format!("turn:{}", info.next_turn));
-            let opened = cursor.opened(info, history, active)?;
+            let view = self.load(&tx, session, branch).await?;
+            let opened = self.opened(view)?;
             tx.commit().await.map_err(database)?;
             Ok(opened)
         })
         .await
     }
-}
 
-struct Cursor {
-    sessions: Sessions,
-    session: String,
-    // The per-open identity fences other handles; disclosure is not authority.
-    nonce: String,
-    expected: std::sync::atomic::AtomicU64,
-}
-
-impl Cursor {
-    fn new(sessions: &Sessions, session: &str) -> Result<Self> {
-        Ok(Self {
-            sessions: sessions.clone(),
-            session: session.into(),
-            nonce: id()?,
-            expected: std::sync::atomic::AtomicU64::new(1),
-        })
+    async fn load(&self, tx: &Transaction<'_>, session: &str, branch: &str) -> Result<SessionView> {
+        if branch != MAIN || session.len() != 32 || !session.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Error::Denied("invalid Session or branch"));
+        }
+        self.check(tx).await?;
+        let schema = self.schema();
+        let row = tx
+            .query_opt(
+                &format!(
+                    "SELECT session_id,created_at,updated_at,next_turn,info,
+                (active IS NOT NULL OR active_generation IS NOT NULL) AS busy,review
+                FROM {schema}.aw_sessions
+                WHERE store_id=$1 AND tenant=$2 AND principal=$3 AND session_id=$4 FOR SHARE"
+                ),
+                &[&self.store_id(), &self.tenant(), &self.actor(), &session],
+            )
+            .await
+            .map_err(database)?
+            .ok_or(Error::Denied("Session unavailable to this writer"))?;
+        let info = self.info(&row)?;
+        let busy: bool = row.try_get("busy").map_err(database)?;
+        let review: bool = row.try_get("review").map_err(database)?;
+        let mut history = HistoryState {
+            needs_reconciliation: busy || review,
+            ..Default::default()
+        };
+        let rows = self.read_facts(tx, session, None).await?;
+        for row in rows {
+            let turn: TurnRecord = decode(&row, "fact")?;
+            if row.try_get::<_, i64>("turn_id").map_err(database)? != turn.id as i64
+                || turn.id != history.next_turn_id
+                || turn.actor.as_ref() != Some(self.writer.principal())
+            {
+                return Err(Error::Storage("invalid PostgreSQL Turn sequence"));
+            }
+            history.turns.push(turn);
+            history.next_turn_id += 1;
+        }
+        if history.next_turn_id != info.next_turn {
+            return Err(Error::Storage("incomplete PostgreSQL history"));
+        }
+        Conversation::validate_history(&info.binding.system_prompt, &history)?;
+        Ok(Self::view(info, history, busy))
     }
-    fn opened(
-        self,
-        session: SessionInfo,
-        history: HistoryState,
-        active_run: Option<String>,
-    ) -> Result<OpenedBranch> {
-        self.expected
-            .store(session.next_turn, std::sync::atomic::Ordering::Release);
+
+    fn view(session: SessionInfo, history: HistoryState, busy: bool) -> SessionView {
         let revision = session.next_turn - 1;
         let branch = BranchInfo {
             id: MAIN.into(),
             name: MAIN.into(),
             session_id: session.id.clone(),
             revision,
-            active_run,
+            active_run: busy.then(|| format!("turn:{}", session.next_turn)),
             head: if revision == 0 {
                 "root".into()
             } else {
                 format!("turn:{revision}")
             },
         };
-        OpenedBranch::new(
-            SessionView {
-                session,
-                branch,
-                history,
-            },
-            Arc::new(self),
-        )
+        SessionView {
+            session,
+            branch,
+            history,
+        }
+    }
+
+    fn opened(&self, view: SessionView) -> Result<OpenedBranch> {
+        let cursor = Cursor {
+            sessions: self.clone(),
+            session: view.session.id.clone(),
+            nonce: id()?,
+            expected: std::sync::atomic::AtomicU64::new(view.session.next_turn),
+        };
+        OpenedBranch::new(view, Arc::new(cursor))
     }
 
     /// The Session row is locked for this read. Never fetch an unbounded bytea
     /// vector into the client, even for a corrupt or over-cap projection.
-    async fn read_facts(&self, tx: &Transaction<'_>, turn: Option<i64>) -> Result<Vec<Row>> {
-        let s = &self.sessions;
-        let schema = s.schema();
+    async fn read_facts(
+        &self,
+        tx: &Transaction<'_>,
+        session: &str,
+        turn: Option<i64>,
+    ) -> Result<Vec<Row>> {
+        let schema = self.schema();
         let (kind, limit) = if turn.is_some() {
             ("entry", 512)
         } else {
@@ -342,7 +415,7 @@ impl Cursor {
             AND kind='{kind}' AND ($4::bigint IS NULL OR turn_id=$4)"
         );
         let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
-            &[&s.store_id(), &s.tenant(), &self.session, &turn];
+            &[&self.store_id(), &self.tenant(), &session, &turn];
         let totals = tx
             .query_one(
                 &format!("SELECT count(*),coalesce(sum(pg_catalog.octet_length(fact)),0) {filter}"),
@@ -362,6 +435,29 @@ impl Cursor {
         .await
         .map_err(database)
     }
+}
+
+impl SessionAccess for Sessions {
+    async fn create(&self, title: &str, binding: SessionBinding) -> Result<OpenedBranch> {
+        self.create(title, binding).await
+    }
+    async fn open(&self, session: &str, branch: &str) -> Result<OpenedBranch> {
+        self.open(session, branch).await
+    }
+    async fn list(&self, after: Option<&SessionPosition>, limit: usize) -> Result<SessionPage> {
+        self.list(after, limit).await
+    }
+    async fn fork(&self, request: &Fork) -> Result<OpenedBranch> {
+        self.fork(request).await
+    }
+}
+
+struct Cursor {
+    sessions: Sessions,
+    session: String,
+    // The per-open identity fences other handles; disclosure is not authority.
+    nonce: String,
+    expected: std::sync::atomic::AtomicU64,
 }
 
 enum Mutation {
@@ -455,7 +551,7 @@ impl Cursor {
                 if active != Some(&self.nonce) || epoch != Some(s.writer.generation()) {
                     return Err(Error::Conflict("not the original PostgreSQL Turn owner"));
                 }
-                let rows = self.read_facts(&tx, Some(turn)).await?;
+                let rows = s.read_facts(&tx, &self.session, Some(turn)).await?;
                 let mut prior = Vec::with_capacity(rows.len());
                 for row in &rows {
                     if row.try_get::<_, i32>("step").map_err(database)? != prior.len() as i32 + 1 {
@@ -473,22 +569,11 @@ impl Cursor {
                         let original=tx.query_one(&format!("SELECT fact FROM {schema}.aw_facts
                             WHERE store_id=$1 AND tenant=$2 AND session_id=$3 AND turn_id=$4 AND kind='begin'"),
                             &[&s.store_id(),&s.tenant(),&self.session,&turn]).await.map_err(database)?;
-                        transition::validate_finished(&decode(&original, "fact")?, &result)?;
-                        transition::validate_tool_declarations(&prior, &result)?;
-                        let receipts = aw_agent_core::journal::project_run_receipts(
-                            prior.into_iter().map(Ok),
-                        )?;
-                        if receipts.invocations != result.invocations
-                            || receipts.tool_records != result.tool_records
-                            || (result.outcome == Outcome::Completed
-                                && receipts.has_unfinished_effect)
-                        {
-                            return Err(Error::Denied(
-                                "Turn differs from original PostgreSQL receipts",
-                            ));
-                        }
-                        attach =
-                            Some(result.needs_reconciliation || receipts.has_unfinished_effect);
+                        attach = Some(transition::validate_settlement(
+                            &decode(&original, "fact")?,
+                            prior,
+                            &result,
+                        )?);
                         (
                             if current { "finish" } else { "detached" },
                             step,

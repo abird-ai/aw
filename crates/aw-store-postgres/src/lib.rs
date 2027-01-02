@@ -128,10 +128,7 @@ impl Postgres {
     }
 
     pub fn in_transaction<'a, 'c>(&'a self, tx: &'a mut Transaction<'c>) -> Invocations<'a, 'c> {
-        Invocations {
-            binding: &self.0,
-            tx,
-        }
+        Invocations { store: self, tx }
     }
 
     pub async fn status(&self, i: &Intent, reservation: &str) -> Result<AdmissionStatus> {
@@ -153,7 +150,7 @@ impl Postgres {
 }
 
 pub struct Invocations<'a, 'c> {
-    binding: &'a Binding,
+    store: &'a Postgres,
     tx: &'a mut Transaction<'c>,
 }
 
@@ -173,7 +170,7 @@ impl Invocations<'_, '_> {
         reservation: &str,
         write: bool,
     ) -> Result<AdmissionStatus> {
-        let b = self.binding;
+        let b = &self.store.0;
         i.check_reservation(&b.namespace, reservation)?;
         bounded(async {
             let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[

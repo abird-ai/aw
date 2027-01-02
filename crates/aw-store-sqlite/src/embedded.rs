@@ -1,7 +1,7 @@
 //! Embedded admission only. Never open an application database as a State
 //! directory. The owner provisions a compatible projection and holds the lock.
 use aw_agent_core::{Error, Result};
-use aw_store_api::admission::{AdmissionStatus, Intent, Namespace};
+use aw_store_api::admission::{AdmissionStatus, Intent, Namespace, Writer};
 use rusqlite::{params, Transaction, TransactionState};
 
 pub struct EmbeddedSqlite(Namespace);
@@ -24,9 +24,7 @@ pub struct Invocations<'a, 'c> {
 }
 
 impl Invocations<'_, '_> {
-    /// Returns a provisional result only. Roll back on any error. Only the
-    /// caller can acknowledge a definite commit; an unknown outcome needs lookup.
-    pub fn admit(&self, intent: &Intent, reservation: &str) -> Result<()> {
+    fn require_write(&self) -> Result<()> {
         if self.tx.is_autocommit()
             || self
                 .tx
@@ -38,6 +36,35 @@ impl Invocations<'_, '_> {
                 "admission requires an application write transaction",
             ));
         }
+        Ok(())
+    }
+
+    /// Hold the application writer fence for local workflow transitions.
+    /// Does not authorize access to a ticket, Session or delivery.
+    pub fn check_writer(&self, writer: &Writer) -> Result<()> {
+        self.require_write()?;
+        if self.namespace != writer.namespace() {
+            return Err(Error::Denied("writer belongs to another Store"));
+        }
+        self.tx
+            .query_one(
+                "SELECT 1 FROM main.aw_writers WHERE store_id=?1 AND tenant=?2
+            AND principal=?3 AND generation=?4 AND enabled=1 LIMIT 2",
+                params![
+                    self.namespace.store(),
+                    self.namespace.tenant(),
+                    writer.principal().as_str(),
+                    writer.generation()
+                ],
+                |_| Ok(()),
+            )
+            .map_err(|_| Error::Denied("application writer is not current"))
+    }
+
+    /// Returns a provisional result only. Roll back on any error. Only the
+    /// caller can acknowledge a definite commit; an unknown outcome needs lookup.
+    pub fn admit(&self, intent: &Intent, reservation: &str) -> Result<()> {
+        self.require_write()?;
         if self.status(intent, reservation)? != AdmissionStatus::Reserved {
             return Err(Error::Conflict("operation already admitted"));
         }

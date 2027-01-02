@@ -27,6 +27,11 @@ a replica or grant untrusted users control over the schema or search path.
   to its Run. A retired writer may deposit terminal facts but not attach
   the result to history. Reopening never inherits a live claim. An
   interrupted Run requires owner reconciliation. No recovery enrollment.
+- `sessions.fork(&request)` checks an exact idle head and copies only
+  completed Turns. For an application-owned workflow call
+  `store.in_transaction(&mut tx).fork(&writer, &request)` and link the
+  provisional destination before commit. Inspect that destination after
+  an uncertain commit. Never create a replacement on a missing reply.
 - Current bounds: one `main` branch per Session, 4,096 Turns, 512 journal
   entries per Turn, 2 MiB per fact, 32 MiB per history or Run projection.
   No automatic compaction, remote payment, backup or rich Host services.

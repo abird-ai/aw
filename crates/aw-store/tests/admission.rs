@@ -6,7 +6,9 @@ use aw_agent_core::{
     AccountOwner, BillingOwner, CredentialCustody, InvocationContext, InvocationIdentity,
     InvocationScope, InvocationStart, PrincipalId,
 };
-use aw_store::api::admission::{AdmissionStatus, Intent, Namespace, Writer};
+use aw_store::api::admission::{
+    AdmissionStatus, Intent, Namespace, SubmissionChange, WorkflowInput, Writer,
+};
 
 fn operation() -> Intent {
     let actor = PrincipalId::new("owner").unwrap();
@@ -59,9 +61,44 @@ INSERT INTO aw_writers VALUES('test','accounts','owner',5,true);
 CREATE TABLE aw_invocations(store_id text,tenant text,principal text,generation bigint,operation text,reservation text,
     session_id text,branch_id text,turn_id bigint,ordinal integer,request bytea,intent bytea,admitted boolean NOT NULL DEFAULT false,
     PRIMARY KEY(store_id,tenant,operation),UNIQUE(store_id,tenant,session_id,branch_id,turn_id,ordinal));
-CREATE TABLE workflow(operation text PRIMARY KEY);";
+CREATE TABLE workflow(ticket text PRIMARY KEY, operation text UNIQUE, session_id text, branch_id text, body text);
+INSERT INTO workflow VALUES('review',NULL,'s','b','check');";
 const RESERVE:&str="INSERT INTO aw_invocations VALUES('test','accounts','owner',5,'op','r','s','b',2,1,$1,$2,false)";
-const LINK: &str = "INSERT INTO workflow VALUES('op')";
+const ITEM: &str = "SELECT session_id,branch_id,body,operation FROM workflow WHERE ticket='review'";
+const LINK: &str = "UPDATE workflow SET operation=$1 WHERE ticket='review' AND operation IS NULL";
+
+// The application owns this private ticket, its immutable text and its CAS.
+// Neither the workflow nor its revision belongs to the invocation journal.
+fn link(
+    op: &Intent,
+    session_id: String,
+    branch_id: String,
+    text: String,
+    original: Option<String>,
+) -> Option<&str> {
+    let item = WorkflowInput {
+        writer: op.writer(),
+        scope: &InvocationScope {
+            session_id,
+            branch_id,
+        },
+        text: &text,
+        submission: original.as_deref(),
+    };
+    let check = |text| {
+        item.check_submission(
+            op.writer(),
+            op.scope(),
+            op.operation(),
+            &aw_agent_core::Input::follow_up(text),
+        )
+    };
+    assert!(check("different").is_err());
+    match check("check").unwrap() {
+        SubmissionChange::Link(key) => Some(key),
+        SubmissionChange::AlreadyLinked => None,
+    }
+}
 
 #[cfg(feature = "sqlite")]
 #[test]
@@ -69,6 +106,15 @@ fn sqlite_borrows_only_the_current_application_transaction() {
     use rusqlite::{params, Connection, TransactionBehavior};
     let op = operation();
     let store = aw_store::EmbeddedSqlite::new(op.writer().namespace().clone());
+    let inspect = |row: &rusqlite::Row<'_>| {
+        Ok(link(
+            &op,
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+        ))
+    };
     let mut db = Connection::open_in_memory().unwrap();
     db.execute_batch(APP).unwrap();
     db.pragma_update(None, "user_version", 712).unwrap();
@@ -82,7 +128,9 @@ fn sqlite_borrows_only_the_current_application_transaction() {
         assert!(pending.admit(&op, "wrong").is_err());
         pending.admit(&op, "r").unwrap();
         assert!(pending.admit(&op, "r").is_err());
-        tx.execute(LINK, []).unwrap();
+        pending.check_writer(op.writer()).unwrap();
+        let key = tx.query_row(ITEM, [], inspect).unwrap().unwrap();
+        assert_eq!(tx.execute(LINK, [key]).unwrap(), 1);
         if commit {
             tx.commit().unwrap()
         } else {
@@ -90,14 +138,21 @@ fn sqlite_borrows_only_the_current_application_transaction() {
         }
         for table in ["aw_invocations", "workflow"] {
             assert_eq!(
-                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
-                    .get::<_, i64>(0))
-                    .unwrap(),
+                db.query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE operation='op'"),
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
                 i64::from(commit)
             );
         }
     }
-    let tx = db.transaction().unwrap();
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    store.in_transaction(&tx).check_writer(op.writer()).unwrap();
+    assert!(tx.query_row(ITEM, [], inspect).unwrap().is_none());
     assert_eq!(
         store.in_transaction(&tx).status(&op, "r").unwrap(),
         AdmissionStatus::Admitted
@@ -105,6 +160,7 @@ fn sqlite_borrows_only_the_current_application_transaction() {
     tx.execute_batch("UPDATE aw_writers SET generation=6")
         .unwrap();
     assert!(store.in_transaction(&tx).status(&op, "r").is_err());
+    assert!(store.in_transaction(&tx).check_writer(op.writer()).is_err());
     tx.commit().unwrap();
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
@@ -185,11 +241,68 @@ async fn postgres_borrows_and_reconciles_across_two_instances() {
         .unwrap();
     let id = branch.view().session.id.clone();
     let stale = remote.open(&id, "main").await.unwrap();
+    let past = aw_store::Fork::new(stale.view(), "past", 1).unwrap();
     support::drive(branch).await;
     let reopened = remote.open(&id, "main").await.unwrap();
     assert_eq!(reopened.view().history.turns[0].answer, "kept");
     assert_eq!(reopened.view().history.turns[0].invocations.len(), 1);
     assert_eq!(remote.list(None, 1).await.unwrap().items[0].id, id);
+    assert!(sessions.fork(&past).await.is_err());
+    let request = aw_store::Fork::new(reopened.view(), "alternate", 2).unwrap();
+    for commit in [false, true] {
+        let mut tx = client.transaction().await.unwrap();
+        let dest = store
+            .in_transaction(&mut tx)
+            .fork(&writer, &request)
+            .await
+            .unwrap();
+        tx.execute(
+            "INSERT INTO aw.workflow(ticket,session_id) VALUES('fork',$1)",
+            &[&dest.session_id],
+        )
+        .await
+        .unwrap();
+        if commit {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        let other = remote.open(&dest.session_id, &dest.branch_id).await;
+        if !commit {
+            assert!(other.is_err());
+            continue;
+        }
+        let other = other.unwrap();
+        assert_eq!(
+            other.view().history.turns[0].invocations,
+            reopened.view().history.turns[0].invocations
+        );
+        assert!(sessions.fork(&request).await.is_err());
+        support::drive(other).await;
+        assert_eq!(
+            remote
+                .open(&dest.session_id, "main")
+                .await
+                .unwrap()
+                .view()
+                .history
+                .turns
+                .len(),
+            2
+        );
+        assert_eq!(
+            remote
+                .open(&id, "main")
+                .await
+                .unwrap()
+                .view()
+                .history
+                .turns
+                .len(),
+            1
+        );
+    }
+    let active = aw_store::Fork::new(reopened.view(), "busy", 3).unwrap();
     let aw_agent_core::SessionJournal::Recorded(_, stale) = stale.journal() else {
         unreachable!()
     };
@@ -223,6 +336,7 @@ async fn postgres_borrows_and_reconciles_across_two_instances() {
     };
     let (left, right) = tokio::join!(first.begin(input(2)), second.begin(input(2)));
     assert_ne!(left.is_ok(), right.is_ok());
+    assert!(sessions.fork(&active).await.is_err());
     assert!(
         sessions
             .open(&id, "main")
@@ -255,7 +369,13 @@ async fn postgres_borrows_and_reconciles_across_two_instances() {
         let mut aw = store.in_transaction(&mut tx);
         assert!(aw.admit(&op, "wrong").await.is_err());
         aw.admit(&op, "r").await.unwrap();
-        tx.execute(LINK, &[]).await.unwrap();
+        aw.check_writer(op.writer()).await.unwrap();
+        let row = tx
+            .query_one(&format!("{ITEM} FOR UPDATE"), &[])
+            .await
+            .unwrap();
+        let key = link(&op, row.get(0), row.get(1), row.get(2), row.get(3)).unwrap();
+        assert_eq!(tx.execute(LINK, &[&key]).await.unwrap(), 1);
         if commit {
             tx.commit().await.unwrap()
         } else {
@@ -264,7 +384,10 @@ async fn postgres_borrows_and_reconciles_across_two_instances() {
         for table in ["aw_invocations", "workflow"] {
             assert_eq!(
                 client
-                    .query_one(&format!("SELECT count(*) FROM aw.{table}"), &[])
+                    .query_one(
+                        &format!("SELECT count(*) FROM aw.{table} WHERE operation='op'"),
+                        &[]
+                    )
                     .await
                     .unwrap()
                     .get::<_, i64>(0),
@@ -278,6 +401,12 @@ async fn postgres_borrows_and_reconciles_across_two_instances() {
         AdmissionStatus::Admitted
     );
     let mut tx = client.transaction().await.unwrap();
+    peer.in_transaction(&mut tx)
+        .check_writer(op.writer())
+        .await
+        .unwrap();
+    let row = tx.query_one(ITEM, &[]).await.unwrap();
+    assert!(link(&op, row.get(0), row.get(1), row.get(2), row.get(3)).is_none());
     assert!(peer.in_transaction(&mut tx).admit(&op, "r").await.is_err());
     tx.rollback().await.unwrap();
     client

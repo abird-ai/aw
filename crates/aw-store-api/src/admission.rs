@@ -1,9 +1,9 @@
-//! Caller-owned reservation and intent. No grant, SQL transaction or dispatch permit.
+//! Caller-owned workflow and invocation intent. No grant, transaction or dispatch permit.
 //! Match the original operation and public request in the owner before constructing
 //! this preparation. Keep the reservation and workflow changes in one transaction.
 use aw_agent_core::{
-    Error, InvocationContext, InvocationPlan, InvocationPurpose, InvocationScope, InvocationStart,
-    JournalEntry, PrincipalId, Result,
+    Error, Input, InputPart, InvocationContext, InvocationPlan, InvocationPurpose, InvocationScope,
+    InvocationStart, JournalEntry, PrincipalId, Result,
 };
 use std::num::NonZeroI64;
 
@@ -65,6 +65,59 @@ impl Writer {
     }
     pub fn generation(&self) -> i64 {
         self.generation.get()
+    }
+}
+
+/// One immutable application-owned follow-up, read under current authorization
+/// and the writer fence. Keep the original writer and target on a linked row.
+pub struct WorkflowInput<'a> {
+    pub writer: &'a Writer,
+    pub scope: &'a InvocationScope,
+    pub text: &'a str,
+    pub submission: Option<&'a str>,
+}
+
+#[must_use]
+pub enum SubmissionChange<'a> {
+    /// Link this key once, atomically with the workflow change. Provisional until commit.
+    Link(&'a str),
+    /// Exact original link. No write, wake or execution.
+    AlreadyLinked,
+}
+
+impl WorkflowInput<'_> {
+    /// Check the exact workflow item in the caller's transaction. Enforce unique
+    /// operation keys in the namespace and CAS the unlinked row. After a lost
+    /// reply inspect by the original key; never apply a fresh link on a guess.
+    pub fn check_submission<'a>(
+        &self,
+        writer: &Writer,
+        scope: &InvocationScope,
+        operation: &'a str,
+        input: &Input,
+    ) -> Result<SubmissionChange<'a>> {
+        key(operation)?;
+        key(&scope.session_id)?;
+        key(&scope.branch_id)?;
+        if self.writer != writer || self.scope != scope {
+            return Err(Error::Conflict("workflow writer or target changed"));
+        }
+        input.validate()?;
+        let (aw_agent_core::Intent::Followup { after: None }, [InputPart::Text(text)]) =
+            (input.intent(), input.parts())
+        else {
+            return Err(Error::Unavailable(
+                "workflow requires one untargeted text follow-up",
+            ));
+        };
+        if text != self.text {
+            return Err(Error::Conflict("workflow input changed"));
+        }
+        match self.submission {
+            None => Ok(SubmissionChange::Link(operation)),
+            Some(original) if original == operation => Ok(SubmissionChange::AlreadyLinked),
+            Some(_) => Err(Error::Conflict("workflow input already linked")),
+        }
     }
 }
 

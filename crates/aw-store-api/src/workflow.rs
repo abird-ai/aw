@@ -52,6 +52,7 @@ impl Fork {
         let (session_id, branch_id) = match backend {
             StoreKind::Sqlite => (format!("s_{key:032x}"), format!("b_{key:032x}")),
             StoreKind::Jsonl => (format!("js_{key:032x}"), "main".into()),
+            StoreKind::Postgres => (format!("{key:032x}"), "main".into()),
             _ => return Err(Error::Unavailable("unsupported fork owner")),
         };
         Ok(InvocationScope {
