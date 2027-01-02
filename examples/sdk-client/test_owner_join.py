@@ -1,4 +1,4 @@
-"""Recover an application-owned handoff between two private children on a stock Linux owner."""
+"""Transfer the application's foreground between two private children on a stock Linux owner."""
 import argparse
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
@@ -61,8 +61,10 @@ def settled_answer(run, submission):
         raise ValueError("the original Input has not settled")
     turn = run["turn"]
     observed = turn["observation"] if turn is not None else None
-    if observed is None or observed["status"] != "completed":
-        raise ValueError("the original Turn has not completed")
+    if (observed is None or observed["status"] != "completed" or observed["provider_dispatch_unknown"]
+            or observed["attachment"] != "attached" or not submission.get("turn_id")
+            or turn["execution_ref"] != f"{run['agent_ref']}/t:{submission['turn_id']}"):
+        raise ValueError("the original Turn has not completed and attached")
     result = observed["result"]
     if result is None or result["answer_truncated"] or result["needs_reconciliation"]:
         raise ValueError("the original Turn has no complete answer ready to forward")
@@ -99,6 +101,16 @@ def destination_snapshot(client, origin, creation, agent_ref):
     return selected["binding"], snapshot["agent"]["revision"]
 
 
+def source_cut(origin, first):
+    admitted = first["admitted_harness"]
+    if (first["operation_ref"] != {"origin_agent_ref": origin, "operation_key": PLAN.name}
+            or not admitted or admitted["status"] != "bound" or admitted["binding"]["agent_ref"] != first["agent_ref"]):
+        raise ValueError("the planner's original bound Turn is unavailable")
+    return {"source_agent": first["agent_ref"], "source_operation": first["operation_ref"],
+            "source_input": first["submission"]["request_id"], "source_turn": first["turn"]["execution_ref"],
+            "source_harness": admitted}
+
+
 def choose_handoff(client, origin, destination_spec, next_task):
     with client.mcp(origin) as (read, _, _):
         limits = tool(read, "aw_system_describe")["limits"]
@@ -106,19 +118,18 @@ def choose_handoff(client, origin, destination_spec, next_task):
     first = client.rust(origin, "--resume-child", PLAN.name)
     text = handoff_text(settled_answer(first, settled), limits)
     second = client.rust(origin, "--recover-create", REVIEW.name)
-    if second is None or second["agent_ref"] is None:
-        raise ValueError("destination creation has no visible child at this parent")
+    if (not second or second["agent_ref"] in (None, first["agent_ref"], origin) or second.get("initial_input")):
+        raise ValueError("destination must be a distinct taskless child at this parent")
     binding, revision = destination_snapshot(client, origin, REVIEW.name, second["agent_ref"])
     if destination_spec is not None and destination_spec.get("harness_revision") != binding["revision"]:
         raise ValueError("destination's selected harness differs from the requested review revision")
-    intent = {"origin": origin, "source_operation": first["operation_ref"],
-              "source_input": settled["request_id"], "source_turn": first["turn"]["execution_ref"],
-              "source_harness": first["admitted_harness"], "destination_creation_key": REVIEW.name,
+    intent = {"origin": origin, **source_cut(origin, first), "foreground": first["agent_ref"],
+              "destination_creation_key": REVIEW.name, "destination_publication": second["request_id"],
               "destination_harness": binding,
               "request": {"operation_key": str(uuid4()), "agent_ref": second["agent_ref"], "text": text,
                           "expected_revision": revision}}
     if destination_spec is not None:
-        intent["reactivation"] = {"spec": destination_spec, "request_id": second["request_id"]}
+        intent["reactivation"] = destination_spec
     if next_task is not None:
         intent["next_request"] = {"operation_key": str(uuid4()), "agent_ref": second["agent_ref"],
                                   "text": handoff_text(next_task, limits)}
@@ -151,7 +162,21 @@ def saved_handoff(client, origin=None, destination_spec=None, next_task=None):
     intent = saved_decision(path, lambda: choose_handoff(client, origin, destination_spec, next_task))
     if intent["origin"] != origin:
         raise ValueError("this handoff belongs to a different parent")
+    if destination_spec is not None and intent.get("reactivation") != destination_spec:
+        raise ValueError("this handoff already selected a different creation request")
     return intent
+
+
+def change_foreground(client, intent, recipient, **proof):
+    # Consume the exact decision once. Never hold the application transaction over owner I/O.
+    updated = {**intent, "foreground": recipient, **proof}
+    path = client.root / "handoff.sqlite"
+    with sqlite3.connect(f"{path.absolute().as_uri()}?mode=rw", uri=True) as db:
+        changed = db.execute("UPDATE handoff SET intent = ? WHERE id = 1 AND intent = ?",
+                             (json.dumps(updated), json.dumps(intent)))
+        if changed.rowcount != 1:
+            raise ValueError("foreground changed; inspect the saved handoff")
+    return updated
 
 
 def send_receipt(found, request):
@@ -171,18 +196,26 @@ def inspect_handoff(client):
     key = request["operation_key"]
     with client.mcp(origin) as (read, _, _):
         receipt = send_receipt(tool(read, "aw_operations_get", operation_key=key), request)
-    return {"origin": origin, "agent_ref": request["agent_ref"], "operation_key": key, "receipt": receipt}
+    return {"origin": origin, "agent_ref": request["agent_ref"], "operation_key": key, "receipt": receipt,
+            "foreground": intent.get("foreground")}
+
+
+def check_children(client, intent):
+    origin = intent["origin"]
+    first = client.rust(origin, "--resume-child", intent["source_operation"]["operation_key"])
+    if (not first or settled_answer(first, first["submission"]) != decode_handoff_text(intent["request"]["text"])
+            or any(intent[k] != v for k, v in source_cut(origin, first).items())):
+        raise ValueError("source differs from the saved handoff")
+    original = client.rust(origin, "--recover-create", intent["destination_creation_key"])
+    if (not original or original["agent_ref"] != intent["request"]["agent_ref"]
+            or original["request_id"] != intent["destination_publication"]):
+        raise ValueError("destination publication differs from the saved handoff")
 
 
 def restore_destination(client, intent):
-    origin, creation = intent["origin"], intent["destination_creation_key"]
-    saved = intent["reactivation"]
-    original = client.rust(origin, "--recover-create", creation)
-    if (not original or original["agent_ref"] != intent["request"]["agent_ref"]
-            or original["request_id"] != saved["request_id"]):
-        raise ValueError("destination publication differs from the saved handoff")
-    replay = create_destination(client, origin, creation, saved["spec"])
-    if replay["agent_ref"] != original["agent_ref"]:
+    replay = create_destination(client, intent["origin"], intent["destination_creation_key"], intent["reactivation"])
+    # The create response is an Agent view. check_children verifies its publication receipt.
+    if replay["agent_ref"] != intent["request"]["agent_ref"]:
         raise ValueError("creation replay did not recover the original destination")
 
 
@@ -192,26 +225,33 @@ def send_attachment(client, intent, *, drive_pending=False):
                       "--mcp-child", intent["destination_creation_key"], *selection)
 
 
-def resume(client, *, lose_reply=False, drive_pending=False):
+def resume(client, *, submit=False, lose_reply=False, drive_pending=False):
     intent = saved_handoff(client)
     origin, creation, request = intent["origin"], intent["destination_creation_key"], intent["request"]
     key = request["operation_key"]
-    if not intent.get("destination_harness") or not request.get("expected_revision"):
-        raise ValueError("this checkpoint predates destination binding capture; use --inspect for its original receipt")
+    if "foreground" not in intent:
+        raise ValueError("this checkpoint predates foreground routing; use --inspect for its original receipt")
+    if submit != (intent["foreground"] == intent["source_agent"]):
+        raise ValueError("only the original foreground can initiate a handoff; use --inspect")
     with client.mcp(origin) as (read, _, _):
         def lookup(key):
             return tool(read, "aw_operations_get", operation_key=key)
 
         receipt = send_receipt(lookup(key), request)
-        if drive_pending and receipt is None:
-            raise ValueError("the saved send has no accepted Input to drive")
-        if receipt is None or (drive_pending and receipt["state"] == "pending"):
-            if "reactivation" in intent or drive_pending:
-                binding, revision = destination_snapshot(client, origin, creation, request["agent_ref"])
-                if binding != intent["destination_harness"]:
-                    raise ValueError("destination harness changed since the handoff was saved")
-                if receipt is None and revision != request["expected_revision"]:
+        if submit and receipt is not None:
+            raise ValueError("the transfer key was already used")
+        if not submit and receipt is None:
+            raise ValueError("no visible receipt for the saved send; foreground remains fenced")
+        check_children(client, intent)
+        if submit or (drive_pending and receipt["state"] == "pending"):
+            binding, revision = destination_snapshot(client, origin, creation, request["agent_ref"])
+            if binding != intent["destination_harness"]:
+                raise ValueError("destination harness changed since the handoff was saved")
+            if submit:
+                if revision != request["expected_revision"]:
                     raise ValueError("destination Agent revision changed since the handoff was saved")
+                # Even a crash before the write leaves no permission to send again.
+                intent = change_foreground(client, intent, None)
             if "reactivation" in intent:
                 restore_destination(client, intent)
             with send_attachment(client, intent, drive_pending=drive_pending) as (write, send, _):
@@ -226,16 +266,26 @@ def resume(client, *, lose_reply=False, drive_pending=False):
                     error = (result or {}).get("structuredContent", {})
                     outcome = f"{error['code']}/{error['effect_state']}" if "effect_state" in error else "an error"
                     raise ValueError(f"review submission returned {outcome}. Use --inspect to check the saved send key.")
+                if submit:
+                    return result["structuredContent"]
+            if result["structuredContent"]["request_id"] != receipt["request_id"]:
+                raise ValueError("pending drive returned a different Input")
         settled = settled_input(read, key)
 
     second = client.rust(origin, "--resume-child", creation, key)
-    if (second is None or second["agent_ref"] != request["agent_ref"]
+    if (settled["request_id"] != receipt["request_id"] or second is None or second["agent_ref"] != request["agent_ref"]
             or second["operation_ref"] != {"origin_agent_ref": origin, "operation_key": key}
             or second["submission"] != settled):
         raise ValueError("recovered review differs from the saved child and Input")
     if second["admitted_harness"] != {"status": "bound", "binding": intent["destination_harness"]}:
         raise ValueError("the review Turn was admitted under a different destination harness")
     settled_answer(second, settled)
+    if intent["foreground"] is None:
+        intent = change_foreground(client, intent, second["agent_ref"], destination_input=settled["request_id"],
+                                   destination_turn=second["turn"]["execution_ref"])
+    if (intent["foreground"] != second["agent_ref"] or intent["destination_input"] != settled["request_id"]
+            or intent["destination_turn"] != second["turn"]["execution_ref"]):
+        raise ValueError("the recovered Turn is not the foreground answer")
     return second
 
 
@@ -281,21 +331,15 @@ def foreground(client, provider, writes, *options):
         assert owner.returncode == 0, owner.stderr.read()
 
 
-def stop_with_pending_handoff(client, provider, origin, owner, destination_worker, request):
+def stop_with_pending_handoff(client, provider, origin, owner, destination_worker, request, command):
     key = request["operation_key"]
     try:
         client.rust(origin, "--send-child", PLAN.name, "source-follow-up", SOURCE_FOLLOW_UP)
         assert provider.blocker_entered.wait(10), "source child did not acquire the shared root"
-        with client.mcp(origin) as (read, _, _), client.mcp(
-            origin, "--mcp-profile", "work", "--mcp-writes", "agents.send", "--mcp-child", REVIEW.name
-        ) as (_, send, _):
-            submitted = submit_losing_reply(
-                send, lambda k: tool(read, "aw_operations_get", operation_key=k),
-                "agents.send", key, request, ready=lambda value: value.get("receipt") is not None,
-            )
+        client.run([*command, "--lose-reply"])
         accepted = client.rust(origin, "--operation", key)
         receipt = accepted["value"]["value"]["receipt"]
-        assert receipt == submitted["receipt"] and receipt["state"] == "pending" and receipt.get("turn_id") is None, receipt
+        assert receipt["state"] == "pending" and receipt.get("turn_id") is None, receipt
         assert destination_worker.exists() and provider.calls == 2
 
         owner.send_signal(signal.SIGINT)
@@ -311,12 +355,14 @@ def stop_with_pending_handoff(client, provider, origin, owner, destination_worke
 
 def exercise_pending(client, provider, intent, pending, command, drive_pending):
     request = intent["request"]
+    check_children(client, intent)
     restore_destination(client, intent)
     with send_attachment(client, intent) as (work, _, _):
         assert tool(work, "aw_agents_send", **request) == pending
         assert not provider.review_entered.wait(.25), "receipt replay dispatched the pending Input"
         assert send_receipt(tool(work, "aw_operations_get", operation_key=request["operation_key"]), request) == pending
         if not drive_pending:
+            # Independently authorized queued work; does not transfer the foreground.
             verification = intent["next_request"]
             assert verification["agent_ref"] == request["agent_ref"] and verification["operation_key"] != request["operation_key"]
             assert send_receipt(tool(work, "aw_operations_get", operation_key=verification["operation_key"]), verification) is None
@@ -388,7 +434,8 @@ def exercise(client, provider, restart_owner, restart_pending, drive_pending):
         assert request["text"].startswith(JSON_TEXT) and decode_handoff_text(request["text"]) == provider.plan
         assert client.rust(origin, "--operation", key) is None
         assert provider.calls == 1
-        inspection = {"origin": origin, "operation_key": key, "agent_ref": request["agent_ref"], "receipt": None}
+        inspection = {"origin": origin, "operation_key": key, "agent_ref": request["agent_ref"], "receipt": None,
+                      "foreground": children[PLAN.name]["agent_ref"]}
         assert json.loads(client.run([*command, "--inspect"])) == inspection
 
         if cold:
@@ -396,10 +443,10 @@ def exercise(client, provider, restart_owner, restart_pending, drive_pending):
             reopen = ("agents.create,agents.send", "--session-id", session,
                       "--server-control-create-harness", "--server-control-child-send", "--server-control-child-agents")
         if restart_pending:
-            accepted = stop_with_pending_handoff(client, provider, origin, owner, destination_worker, request)
+            accepted = stop_with_pending_handoff(client, provider, origin, owner, destination_worker, request, command)
             start("none", "--session-id", session)
             pending = accepted["value"]["value"]["receipt"]
-            assert json.loads(client.run([*command, "--inspect"])) == {**inspection, "receipt": pending}
+            assert json.loads(client.run([*command, "--inspect"])) == {**inspection, "receipt": pending, "foreground": None}
             assert client.rust(origin, "--operation", key) == accepted
             blocker = client.rust(origin, "--resume-child", PLAN.name, "source-follow-up")
             assert blocker["submission"]["state"] == "settled"
@@ -411,6 +458,7 @@ def exercise(client, provider, restart_owner, restart_pending, drive_pending):
             if restart_owner:
                 start(*reopen)
             client.run([*command, "--lose-reply"])
+            assert saved_handoff(client)["foreground"] is None
             accepted = client.rust(origin, "--operation", key)
         assert accepted["operation_ref"] == {"origin_agent_ref": origin, "operation_key": key}
         if cold:
@@ -418,7 +466,9 @@ def exercise(client, provider, restart_owner, restart_pending, drive_pending):
                 settled_input(read, key)
             start("none", "--session-id", session)
         second = json.loads(client.run([*command, "--resume"]))
-        assert json.loads(client.run([*command, "--inspect"])) == {**inspection, "receipt": second["submission"]}
+        assert json.loads(client.run([*command, "--inspect"])) == {
+            **inspection, "receipt": second["submission"], "foreground": request["agent_ref"]}
+        assert json.loads(client.run([*command, "--resume"])) == second
         assert second["operation_ref"] == accepted["operation_ref"]
         assert second["submission"]["request_id"] == accepted["value"]["value"]["receipt"]["request_id"]
 
@@ -469,8 +519,9 @@ if __name__ == "__main__":
     parser.add_argument("--next-task", metavar="TEXT", help="checkpoint a separate follow-up for the destination")
     step = parser.add_mutually_exclusive_group()
     step.add_argument("--checkpoint", metavar="PARENT")
-    step.add_argument("--lose-reply", action="store_true")
-    step.add_argument("--resume", action="store_true")
+    step.add_argument("--send", action="store_true", help="fence the planner and submit the saved handoff once")
+    step.add_argument("--lose-reply", action="store_true", help="as --send, dropping its reply")
+    step.add_argument("--resume", action="store_true", help="reconcile the saved transfer without a fresh send")
     step.add_argument("--inspect", action="store_true", help="read the saved handoff's current submission receipt")
     args = parser.parse_args()
     if args.drive_pending and not (args.restart_pending or args.resume):
@@ -478,7 +529,7 @@ if __name__ == "__main__":
     if args.next_task is not None and not args.checkpoint:
         parser.error("--next-task requires --checkpoint")
     aw, observer = args.aw.resolve(), args.observer.resolve()
-    if args.checkpoint or args.lose_reply or args.resume or args.inspect:
+    if args.checkpoint or args.send or args.lose_reply or args.resume or args.inspect:
         client = Clients(Path.cwd(), os.environ, aw, observer)
         try:
             if args.checkpoint:
@@ -486,7 +537,8 @@ if __name__ == "__main__":
             elif args.inspect:
                 value = inspect_handoff(client)
             else:
-                value = resume(client, lose_reply=args.lose_reply, drive_pending=args.drive_pending)
+                value = resume(client, submit=args.send or args.lose_reply, lose_reply=args.lose_reply,
+                               drive_pending=args.drive_pending)
         except ValueError as error:
             sys.exit(str(error))
         print(json.dumps(value))

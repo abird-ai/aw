@@ -45,8 +45,8 @@ def exercise(client, provider):
         try:
             client.rust(origin, "--send-child", PLAN.name, "hold-root", SOURCE_FOLLOW_UP)
             assert provider.blocker_entered.wait(8), "source follow-up did not acquire the shared root"
+            pending = json.loads(client.run([*command, "--send"]))
             with send_attachment(client, intent) as (work, _, _):
-                pending = tool(work, "aw_agents_send", **request)
                 assert pending["state"] == "pending" and pending.get("turn_id") is None
 
                 # A second independent application checkpoints while the first Input waits.
@@ -90,7 +90,7 @@ def exercise(client, provider):
             snapshot = tool(read, "aw_jobs_get", ref=turn)["value"]
             assert snapshot["job"] == run["turn"] and snapshot["admitted_harness"] == run["admitted_harness"]
         expect_refusal(client, [*command, "--resume"], "admitted under a different destination harness")
-        assert json.loads(client.run(checkpoint)) == intent
+        assert json.loads(client.run(checkpoint)) == {**intent, "foreground": None}
         assert json.loads(client.run([*command, "--inspect"]))["receipt"] == settled
         assert client.rust(origin, "--child-history", REVIEW.name, "2")["turns"] == [turn]
     assert provider.calls == 3, provider.calls
