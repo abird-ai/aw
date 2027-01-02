@@ -78,8 +78,10 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   release policies. Keep derive and remote dependencies optional.
 - [x] **Bound clients.** Attach scoped Inputs and approvals once. Take
   the private watcher before the Session drive. No ambient discovery.
-- [ ] **Remaining bindings.** Qualify reusable component factories and
-  additional delivery owners. Keep these off the standalone path.
+- [~] **Remaining bindings.** Direct and managed drives compose lifecycle
+  observation with one preview or combined sink. `tool::read_factory` binds
+  lazy local typed handlers per execution identity. Other component types,
+  delivery owners and allocation comparisons remain open.
 
 ### Managed Sessions
 
@@ -96,6 +98,9 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   and reservation. Share the fold and driver with direct journals. Migrate
   adapters, examples and SDK guidance; remove superseded entry points.
 - [x] Extract backend-neutral erasure without Host or SQLite dependencies.
+- [~] **Read recovery.** Pin the verified claim to its journal, scope,
+  incarnation and Tool issuer. Revalidate model Tool disclosure for enrolled
+  exchanges. No reconstruction after losing that live Runtime.
 - [ ] **Storage — independent.** Implement and qualify the Store adapter and
   independent suppression authority under separate backend approval.
 - [ ] **Consumer adoption — separate owner.** Demonstrate a smaller
@@ -126,15 +131,19 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 - [ ] **Empty selection.** A key can recover a transferred revision.
   No unobserved pop or durable empty outcome until its owner can record
   one without losing the original delivery. Keep autosave separate.
-- [ ] **Ordered content.** Reuse [model parts](../provider-contracts-2026-12-20/MULTIMODAL.md#small-rust-surface)
+- [~] **Ordered content.** Browser attachments and finite takes share
+  `Input::bind_immediate`; `replace_text` edits a UTF-8 range without
+  rebuilding media. SQLite v81 pending and draft custody holds a single
+  text payload; immediate web parts do not identify queued revisions.
+  No attaching by predecessor receipt or implicit format change. Reuse [model parts](../provider-contracts-2026-12-20/MULTIMODAL.md#small-rust-surface)
   and existing private media custody. Bind immutable attachments to each
   revision; cover authorization, quota, cleanup, suppression and restore.
   Qualify queued media first. Gate files, typed data and same-Turn media
   independently on complete support; no text-only fallback.
-- [ ] **[Exact delivery](INPUTS.md#wait-for-my-submission).** Add
-  keyed status and cancellable wait over committed dispositions. Share
-  the correlation path with child, live and store-only readers. Separate
-  content replacement from order-only revisions.
+- [~] **[Exact delivery](INPUTS.md#wait-for-my-submission).** Private
+  `status_keyed` and cancellable `wait_keyed` follow a self-Send across
+  moves; even equal-text replacement supersedes it. Share the correlation
+  path with child, live and additional store-only readers.
 - [ ] **Callers and backends.** Port SDK, terminal, browser and remote
   adapters to the same operations. Distinguish admission Hold, Stop,
   checkpoint resume and delivery reconciliation. Preserve existing
@@ -153,17 +162,19 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   references, timed points and a manual cut. One immediate Runtime
   claim or refusal. Return accepted parts to the caller. Private scoped
   watch over existing wake and Agent events, with gaps on stale cursors.
-- [ ] **Device and saved boundaries.** Bind revocable sources, playout
-  and presentations; verify device timing, exact frame identity and
-  decoded budgets. Save explicitly through qualified attachment custody.
-  Integrate durable Host Event checkpoints without a second event log.
+- [~] **Device and saved boundaries.** Finite takes accept a trusted
+  window index with point and pixel checks. Explicit endpoint release
+  tracks queued vs presented progress; cancellation, a fresh take or source
+  change interrupts old sinks. Verify actual devices, decoders and timing.
+  Save explicitly through qualified attachment custody. Integrate durable
+  Host Event checkpoints without a second event log.
 - [ ] **Composition.** Dictate into an exact draft revision. Save or
   queue admitted clips. Mix typed content, camera, screen and aligned
   pointer or typed data. Keep unsupported combinations explicit.
-- [ ] **Conversation.** Drive existing Turns, support manual and
-  hands-free capture, composed speech, dynamic track changes and
-  synchronized interruption. Gate continuous context and native duplex
-  on actual disclosure, usage, Tool custody and settlement evidence.
+- [~] **Conversation.** Manual takes and whole-route track changes
+  between takes use the existing driver. Hands-free capture, composed
+  speech and synchronized device interruption remain open. Gate continuous
+  context and native duplex on disclosure, usage, Tool custody and settlement.
 - [ ] **[Live tasks and guidance](REALTIME.md#talk-while-work-runs).**
   Bind task revision, authorized progress, commentary and results. Let
   an application offer frame-bound guidance without granting control.
@@ -187,13 +198,16 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   descriptors, approval, Tool group completion, specialist review and
   live compaction selectors. Preserve observer failures without giving
   observers a veto or a new dispatch path.
-- [ ] **Remaining hook owners.** Project existing Runtime and Event
-  bindings, the physical-send boundary and Host lifecycle. Port actual
+- [~] **Remaining hook owners.** Runtime deferral preserves the original
+  participant evidence. Native HTTP chat and standalone compaction support
+  metadata-only send veto, first poll and final metering. Project additional
+  senders and Runtime, Event and Host lifecycle bindings. Port actual
   handlers with exact registration and continuation custody. Reject
   unsupported required selectors before effects. Never defer Stop.
-- [ ] **[Review pending actions](HOOKS.md#review-pending-actions).**
-  Project authorized requests across nested calls; route each keyed
-  decision to the original service. Preserve live-only boundaries.
+- [~] **[Review pending actions](HOOKS.md#review-pending-actions).**
+  Explicitly composed live SQLite clients recheck private creation paths
+  and route decisions to the original service. Other specialist, worker and
+  browser approval owners remain separate.
 - [ ] **External adapters.** Qualify supervised commands with explicit
   trust, disclosure, resource and recovery rules. Keep other transports
   and side-effecting handlers separate until their owners can prove them.
@@ -212,15 +226,19 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   A private collaborator returns a keyed submission; inspect the same
   child delivery separately. Connected MCP Tools, prompts and resource
   reads are independent. No automatic foreground change or new wire.
-- [ ] **Reusable bindings and placement.** Go beyond the current fresh
-  configuration and single-use worker lane: qualify per-incarnation
-  component factories, recursive worker placement and workspace waits.
+- [~] **Reusable bindings and placement.** Repeated `Group::place`
+  reserves distinct Sessions in order. Batch preflight pins one lane per
+  call; no fallback on denial. Qualify recursive workers, on-demand
+  replenishment, additional factories and workspace waits.
   Keep grants, budgets and identity through nesting. Negotiate additions
   to the existing `agent` schema separately.
-- [ ] **[Handoff](COMPOSITION.md#who-answers-next).** Exercise an
-  application-owned change of recipient and reconcile interrupted
-  delivery without moving the live Session or inventing a second driver.
-- [ ] **MCP integration.** Use existing transports and grants. Compose
+- [x] **[Handoff](COMPOSITION.md#who-answers-next).** The [application
+  coordinator](../../../examples/sdk-client/README.md#recover-a-handoff-between-two-children)
+  fences its planner before the send and selects the reviewer only after
+  exact Turn and binding reconciliation. No Session or driver transfer.
+- [~] **MCP integration.** Pin connected selections to one source and
+  original revisions; recheck on peer entry and release. Explicit revoke
+  retires data and installed Tools. Compose
   Tools, prompt resolution, resource reads and approved local skills.
   Separate consuming remote content from serving an existing Agent.
   Gate richer media and server prompt publication on explicit support.
@@ -248,8 +266,10 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   claim consumption, reservations, application-transaction submission
   and forks under proven schema, writer and application ownership.
   A backend accepting ordinary Turns has not proven recovery.
-- [ ] **S4 · PostgreSQL.** Extend the `tokio-postgres` profile to forks
-  and workflow-linked submission. Resolve schema and migration approval.
+- [~] **S4 · PostgreSQL.** Standalone and borrowed forks copy only
+  settled history at an exact idle head. Both SQL adapters fence
+  application-owned workflow links; these are local intent, not delivered
+  Inputs. Resolve schema, Queue publication and migration approval.
   Implement the common contract on real PostgreSQL, including scoped pool
   reuse, concurrent access, fencing and ambiguous commit reconciliation.
   No claim of full Host support at this stage.
@@ -363,6 +383,52 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 
 ## Tests and verification
 
+### A1 integration after `9c13c942`
+
+Local Linux working tree, locked offline Cargo. The pinned Nix shell lacked
+its cached bootstrap dependency; used the available Rust 1.95 toolchain.
+No production schema, owner enrollment, paid provider or device activation.
+
+- [x] `bash scripts/bootstrap.sh`, `python3 tests/release_output.test.py`
+  (8) and the six [browser suites](../../docs/BUILD-STATUS.md#validate-the-current-candidate)
+  (206) passed.
+- [x] `cargo test --workspace --locked --offline --no-fail-fast`:
+  3,676 passed, 27 ignored, 0 failed, plus `session_residency` and
+  `component_workers`. Used [test-only Git isolation](../../docs/BUILD-STATUS.md#validate-the-current-candidate).
+  Without isolation 16 synthetic Git tests hit the missing signing socket;
+  the ABI 3 unsolicited-output assertion also failed once, then passed
+  unchanged. No signing configuration change or flake fix claimed.
+- [x] `cargo test -p aw-agent-core --all-features`: 393 passed, 1 ignored.
+  `cargo fmt --all -- --check`, `git diff --check` and strict
+  `cargo clippy --workspace --all-targets --no-deps -- -D warnings` passed;
+  also all-feature Clippy on Core, Store, SQLite, PostgreSQL, MCP and the SDK host.
+- [x] Reduced `cargo check --no-default-features`: kernel, embedded `alloc`,
+  stateless and minimal CLI, Store alone and each of `sqlite`, `jsonl`,
+  `postgres`, `erasure`. Normal dependency trees excluded unselected engines.
+  Core authoring, generation and specialists without defaults: 14 passed.
+- [x] `cargo run -p aw-sdk-example` with and without `--features media`:
+  one completed Turn each, the ordered request included the 501-byte WebM.
+  Default graph excluded media, HTTP, SQLite and schema derivation.
+- [x] `cargo test -p aw-store --all-features --test admission` and its
+  ignored PostgreSQL case on an isolated socket. Two services, independent
+  fork advancement, stale/busy source refusal, borrowed rollback and
+  same-key inspection. No fault injection or application migration.
+- [x] `cargo test -p aw-host --features worker --test component_workers`,
+  `cargo test -p aw-mcp --test connected -- --ignored` (local Node) and
+  `cargo test -p aw-cli --test http_providers` (68) passed. The worker
+  case exercised two reservations for the same Tool in one batch.
+- [x] `examples/sdk-client/test_owner_harness.py`: the warm worker initially
+  refused the changed Tool declarations after activation. Retire its old
+  image on install, not preparation. Fresh run: six Turns, nine fixture
+  calls; empty offer, sibling isolation, withdrawal and restart passed.
+- [x] [SDK handoff](../../../examples/sdk-client/README.md#recover-a-handoff-between-two-children):
+  `test_owner_join.py` default, `--restart-owner`, `--restart-pending`
+  with and without `--drive-pending`, and `test_owner_join_binding.py`
+  passed against local owners. Recheck the publication receipt, not the
+  create response's Agent view. A later admitted binding stays fenced.
+  `test_owner_siblings.py` and `test_owner_resume_run.py` also passed:
+  shared root, restart, exact child cancellation and successor isolation.
+
 ### Shared SDK checkpoint
 
 A1 Linux, combined source through `cbc8761f`. Suites overlap. Cargo ran
@@ -396,14 +462,12 @@ locked and offline. No hardware capture, live provider or deployment.
 
 ### Caller checks
 
-- [ ] **Public Rust examples first.** Use [one connected review](AUTHORING.md#follow-one-review-through-the-library)
-  as the caller's test. Port one small external-style
-  example from plain text to ordered media, cancellation and preview
-  without changing the final-result handling. Exercise direct, managed
-  and trusted entry points. No private imports, CLI, database, HTTP,
-  schema derivation or media dependencies on the text-only Core path.
-  Port a combined fallible callback; assert ordered events, one copy of
-  each permitted delta and the original error semantics at cancellation.
+- [~] **Public Rust examples.** The [SDK host](../../../examples/sdk-host/README.md)
+  shares cancellation, preview and final-result handling between text
+  and optional ordered media. Core tests exercise direct, managed and
+  trusted submission, ordered lifecycle callbacks and one preview copy.
+  Carry the [connected review](AUTHORING.md#follow-one-review-through-the-library)
+  through cancellation and fallible callbacks across the same journey.
 - [ ] **Keep the common path cheap.** Compare the same in-memory
   provider and Tool workload before and after migration: allocations,
   first released delta and total drive time with observation off and on.

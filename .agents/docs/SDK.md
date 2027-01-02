@@ -195,7 +195,10 @@ let turn = take.submit(cut).await?;
   eight tracks and 32 MiB of media. Supply normalized times relative to
   the take, exact cropped window geometry and pointer presentation time.
   The source adapter owns clock calibration, masking, encoded frame
-  validity and decoded limits. No inference from network arrival order.
+  validity and decoded limits. `push_window` additionally checks a trusted
+  complete frame index and aggregate pixel budget. Points on indexed windows
+  must match a presentation timestamp. `timeline.frames(id)` is absent for
+  an unindexed clip; bare timestamps do not prove decoded frame identity.
 - The provider must accept the combination in `preflight_capture`.
   Ordinary preflight still sees no prompt bytes or points. Use
   `call.request().timeline()` for the mapping into the original ordered
@@ -204,12 +207,18 @@ let turn = take.submit(cut).await?;
 - `sequence` belongs to the Actor's monotonic self-Message sequence,
   including controls. An idle, unheld mailbox and unchanged synchronous
   admission are required. No pending text fallback. A missing reply is
-  not permission to retry. Stop on consent loss; discard the binding
-  before changing devices. Use a new sequence for each take.
+  not permission to retry. Use a new sequence for each take. Between takes,
+  `select_inputs(&tracks)` rechecks the complete route; use fresh increasing
+  IDs for new sources. Cancel the binding immediately on consent loss.
+- `call.present(&turn, part_index, endpoint, authorize)?` borrows one
+  released part of the current answer after a separate sink check. Report
+  `queued_through` then `presented_through` in sink units. Flush on
+  `interrupted().await`: Stop, a new take, a route change or explicit
+  `call.stop_playback()` fences the old response, not its settlement.
 - A silent video needs no microphone or placeholder text. Choose
   `.response(spec)` for non-text output. The accepted Turn owns the
   answer, not an implicit speaker or recording. This finite path does
-  not enable browser capture, dictation, continuous sharing, remote
+  not enable browser capture, transcription, continuous sharing, remote
   duplex, queued media or paid transport.
   [Executable journey](../../crates/aw-agent-core/src/control/tests/capture.rs).
 - For an independent in-process view, take `session.watch()?` before
@@ -251,7 +260,7 @@ let turn = session.turn(&selection).run_next().await?;
 - `sessions.open(session_id, branch_id).await?` returns a checked view
   and its original journal. Consume them together with `branch.journal()`.
   No request disclosure, checkpoint recovery or automatic replay.
-- For a private SQLite or JSONL branch, prepare
+- For a private SQLite, JSONL or PostgreSQL branch, prepare
   `let request = aw_store::Fork::new(branch.view(), title, operation_key)?;`
   before consuming the branch. Use a fresh nonzero random 128-bit key.
   `sessions.fork(&request).await?` checks the exact idle source head and
@@ -263,13 +272,19 @@ let turn = session.turn(&selection).run_next().await?;
   `Postgres::from_pool(pool, namespace).schema("aw").open().await?`,
   then `store.sessions(&writer)?`. Only plain single-owner text Sessions
   on `main` are supported. No stock migration, queue, shared authority,
-  automatic failover or full Host parity.
+  automatic failover or full Host parity. For atomic workflow linkage,
+  `store.in_transaction(&mut tx).fork(&writer, &request).await?` returns
+  provisional coordinates. Open the new Session only after commit.
 - [Borrowed admission](../../crates/aw-store/tests/admission.rs) uses
   `EmbeddedSqlite::new(namespace).in_transaction(&tx)` or
   `postgres.in_transaction(&mut tx)`. The **application** owns reservation,
   grants, original request commitment, workflow, commit and reconciliation.
   `admit(&intent, reservation)` is provisional. On any failure roll back;
   after an uncertain commit inspect the exact operation, never send again.
+  `check_writer` holds the writer fence. For an application-owned ticket,
+  `WorkflowInput::check_submission` distinguishes a new local text link
+  from the same saved key. Lock the exact authorized ticket, CAS the link
+  and enforce key uniqueness. This is not a Queue receipt or a wake.
   Use [shared transitions](../../crates/aw-store-api/src/transition.rs)
   directly with other native records under the same lock or CAS.
 
@@ -503,7 +518,14 @@ let outcome = inputs.wait(&queued).cancel_on(&leave_view).await?;
   and waiting never start a driver. Do not wait in the only driving task.
   `handle.inputs(writer_epoch)?` is the independent Store client. Use
   `inputs.receipt("review-12").await?` to recover the original submission
-  after reconnecting. References don't cross client bindings.
+  after reconnecting. Or use `status_keyed(key).await?` and
+  `wait_keyed(key).cancel_on(&stop).await?` without a live reference.
+  Keys are scoped to the original self-Send, not an arbitrary child.
+- Edit a working copy with `input.replace_text(part, byte_range, words)?`;
+  commit with `inputs.edit(&observed_draft, input, key).await?`. Keep
+  provisional transcription local. A stale revision never retargets an edit.
+  For immediate ordered content, `input.bind_immediate(&mut options)?`
+  returns the matching Actor payload. This does not enable queued media.
 - `stage`, `drafts`, `read`, `edit` and `enqueue_draft` use plan revisions.
   `enqueue` combines a keyed Add and exact Send; interruption can leave
   an unsent draft. Reuse the same key and content. Only native singleton
@@ -606,6 +628,12 @@ An opposite vote, another binding or a closed pending request fails.
 The key identifies the original vote; the reviewer cannot mint another.
 Dropping `waiting` retires the display, not the durable admission.
 
+`parent.with_child(creation_key, child)?` composes explicitly supplied
+private reviewers from one live Store (up to 32 clients). Show
+`request.path()` with the action. Use the composed client for the vote;
+it checks each private creation edge and the original service again. No
+ambient discovery or delegation of the parent's approval rights.
+
 The executor checks `waiting.wait().await?`, revalidates Stop, live grants
 and the exact effective action, then uses the original
 `policy_admission_consume_approval_once` under its existing authority
@@ -653,6 +681,10 @@ for child in turn.delegations() {
   and `.schema(&contract).project(|r: &Review| ToolOutput::text(&r.summary))?`.
   The mapper sees the effective arguments once. A failed projection never
   justifies repeating the original work.
+- For per-Agent local state, `tool::read_factory(name, description, make, project)?`
+  takes a synchronous, effect-free constructor for a typed Read function.
+  The first authorized execution creates its handler. Fresh Agents keep
+  the original registration, schema and grants, not the handler instance.
 - Local definitions support nested specialists and explicitly reusable
   trusted function Reads. The parent and each subtree retain their own
   attempt and call ceilings. The maximum local depth is four. No journal,
@@ -668,8 +700,10 @@ Use the Host's `Child` offers and exact grant generation. Prepare a
 distinct child Session. Bind the parent to its actual group, then call
 `parent_group.place(&parent, &child, &target_group, review, generation)?`.
 The short `generation` callback returns the current authorized generation
-or an error. Install the resulting single-use Tool under the parent's
-explicit Process grant. Opt the worker image into `resident::WithSpecialists`.
+or an error. To authorize another call, pass the offer back to `place`
+with another prepared Session. Each call pins the next one-use lane
+before its batch starts. No substitution on denial or exhaustion.
+Install the Tool under the parent's explicit Process grant. Opt the worker image into `resident::WithSpecialists`.
 
 `WithParent` reserves another lane of that same group. `Own` uses the
 selected private group; `Shared` uses the authorized group. A wrong or
@@ -704,7 +738,9 @@ exact journaled Turn separately; check attachment, status, reconciliation,
 dispatch uncertainty and truncation before using a result. A missing
 receipt is not proof of non-dispatch. An edited Input cannot supply the
 original answer. Neither publication nor inspection switches the
-application's foreground recipient.
+application's foreground recipient. The [handoff example](../../examples/sdk-client/README.md#recover-a-handoff-between-two-children)
+fences the old recipient before sending and changes its own routing only
+when the original review is attached and verified.
 
 ## Select MCP capabilities independently
 
@@ -725,7 +761,9 @@ selected connection. Host resource reads are not model grants. Read
 only the selected names and URIs. Treat messages as untrusted data with
 their original roles and source. No automatic prompt injection, storage
 or model call. A change invalidates the original selection, not a reason
-to reconnect automatically. [Stdio example](../../crates/aw-mcp/tests/connected.rs).
+to reconnect automatically. `docs.source()` identifies the connection's
+Tool source. `docs.revoke()` invalidates selected data and installed Tools;
+it cannot undo an already dispatched effect. [Stdio example](../../crates/aw-mcp/tests/connected.rs).
 
 ## Inspect the current Agent's mailbox
 
@@ -2414,7 +2452,9 @@ let next = session.turn(&selection).cancel_on(&stop).on_event(report).run_next()
   already bound journal, or `Recorded(history, journal)` /
   `Requests(history, journal)` for a fresh Agent. Only the last variant
   newly enrolls public request disclosure. A verifier checks the actual
-  claimed Input once. Empty or paused: `Ok(None)`.
+  claimed Input once. Empty or paused: `Ok(None)`. As with direct prompts,
+  `.on_event` observes lifecycle facts before the optional `.on_preview`
+  or `.on_output` sink. Both callbacks may fail.
 - **Opt-in journals only.** Implement the [exchange protocol](../plans/shared-agent-apis/CONTINUITY.md#sealed-successor-not-transcript-replay)
   on the same owner. For a full successful group of versioned public Reads,
   commit the last receipt and checkpoint together. Inspect with
@@ -2422,7 +2462,8 @@ let next = session.turn(&selection).cancel_on(&stop).on_event(report).run_next()
   `session.turn(&selection).resume(&checkpoint, operation).await?`
   for the retained abandoned claim, or `agent.turn(&selection).resume(...)`
   for direct work. No mailbox reconstruction, repeated verification or new
-  Input. A claim must fence older writers. Commit its consumption,
+  Input. Only the verified claim on the original journal, scope, owner
+  incarnation and Tool issuer qualifies. A claim must fence older writers. Commit its consumption,
   `start.managed_admission()` if present, reservation and invocation start
   atomically at ordinary or request-aware admission.
 - **Enrolled hosts only.** Under quarantine, open
@@ -2602,6 +2643,13 @@ summary and routing classifier attempts, including child routing. This is
 [chat accounting](STATE.md#bounded-chat-spend), not a general billing limit.
 
 ## Meter HTTP attempts
+
+For native HTTP generation and standalone Responses compaction, configure
+`Meter::before_send` for a nonblocking metadata-only veto and `on_started`
+for first transport poll observation. A false or panicking gate withholds
+the send; it cannot approve, retry or bypass final authority checks. Join
+started and finished notifications by `AttemptId`, not model or Turn alone.
+A start is neither a server ACK nor evidence of a charge.
 
 Attach a trusted, nonblocking callback to `HttpProvider` or
 `LazyHttpProvider`. Example with a selected `profile`, `model: &str`
