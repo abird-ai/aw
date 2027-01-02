@@ -570,6 +570,14 @@ impl HttpProvider {
             .as_ref()
             .or(self.credential.as_ref())
             .map(|k| k.as_str());
+        let mut attempt = self
+            .meter
+            .as_ref()
+            .map(|meter| meter.prepare(&self.profile, model, turn, key));
+        if let Some(a) = &attempt {
+            call.revalidate()?;
+            a.check()?;
+        }
         if let Some(request) = AdmittedRequest::from_turn(options) {
             request.check_dispatch(key)?;
         }
@@ -578,13 +586,8 @@ impl HttpProvider {
         if let Some(round) = &mut round {
             round.dispatch()?;
         }
-        let mut attempt = self
-            .meter
-            .as_ref()
-            .map(|meter| meter.begin(&self.profile, model, turn, key));
         drop(selected);
-        let response = request
-            .send()
+        let response = crate::metering::send(request, attempt.as_mut())
             .await
             .map_err(|e| dispatch_error(e, round.is_some()))?;
         if !response.status().is_success() {

@@ -23,11 +23,17 @@ application without replacing the Agent loop.
 - [Native SDK selectors](../../docs/SDK.md#gate-an-action-and-observe-its-result)
   use the original control and Tool gates. Logical attempt preparation is
   distinct from physical sends. Whole-answer release currently requires
-  direct local text without Tools, journal or worker.
+  direct local text without Tools, journal or worker. Runtime deferral
+  preserves participant evidence through the one-shot continuation.
+- [Native HTTP](../../docs/SDK.md#meter-http-attempts) checks a metadata
+  veto before final dispatch checks and observes first poll and outcome
+  for generation and standalone Responses compaction.
 - [Independent private SQLite Asks](../../docs/SDK.md#review-one-private-action)
   expose the exact enrolled action and original policy decision, not
-  browser or provider approvals. The original executor retains consumption.
-- The broader catalog, nested aggregation, live media, durable command
+  browser or provider approvals. `with_child` composes explicitly bound
+  reviewers and verifies each private path on display and decision.
+  The original executor retains consumption.
+- The broader catalog, other review owners, live media, durable command
   delivery and attributed follow-ups below remain target behavior. Never
   infer support from the presence of a selector at another boundary.
 

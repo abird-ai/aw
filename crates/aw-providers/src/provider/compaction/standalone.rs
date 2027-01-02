@@ -124,15 +124,21 @@ impl ResponsesSession {
             .or(http.credential.as_ref())
             .map(|k| k.as_str());
         let request = http.adapter.authorize_http(request, key)?;
-        journal.check(&intent)?;
-        self.check_agent(agent, &state)?;
         let mut attempt = http.meter.as_ref().map(|meter| {
-            let mut pending = meter.begin(&http.profile, model, None, key);
+            let mut pending = meter.prepare(&http.profile, model, None, key);
             pending.compact(&intent);
             pending
         });
+        if let Some(a) = &attempt {
+            a.check()?;
+        }
+        journal.check(&intent)?;
+        self.check_agent(agent, &state)?;
         drop(selected);
-        let response = read(request).await?;
+        let response = crate::metering::send(request, attempt.as_mut())
+            .await
+            .map_err(crate::transport)?;
+        let response = read(response).await?;
         if let Some(a) = &mut attempt {
             a.observation().openai(&response, "", true);
         }
@@ -236,8 +242,7 @@ impl ResponsesSession {
     }
 }
 
-async fn read(request: reqwest::RequestBuilder) -> Result<Value> {
-    let response = request.send().await.map_err(crate::transport)?;
+async fn read(response: reqwest::Response) -> Result<Value> {
     if !response.status().is_success() {
         return Err(Error::http(response.status().as_u16()));
     }

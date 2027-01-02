@@ -150,6 +150,36 @@ impl Attempt {
     }
 }
 
+/// Metadata at the physical HTTP handoff. A proposal is not evidence of a
+/// send. Match it to the started and finished notifications by `id`.
+#[cfg(feature = "http")]
+#[derive(Clone, Copy)]
+pub struct SendRequest<'a> {
+    pub id: AttemptId,
+    pub connection: &'a str,
+    pub destination: Option<&'a str>,
+    pub model: &'a str,
+    pub context: Option<&'a InvocationContext>,
+    pub compaction: Option<&'a crate::provider::compaction::CompactIntent>,
+}
+
+#[cfg(feature = "http")]
+impl Attempt {
+    fn request(&self) -> SendRequest<'_> {
+        SendRequest {
+            id: self.id,
+            connection: &self.connection,
+            destination: self.destination.as_deref(),
+            model: &self.requested_model,
+            context: self.context.as_ref(),
+            compaction: self.compaction.as_deref(),
+        }
+    }
+}
+
+#[cfg(feature = "http")]
+type SendHook<T> = Arc<dyn Fn(SendRequest<'_>) -> T + Send + Sync>;
+
 /// One callback per attempted HTTP dispatch, including dropped futures.
 /// Use a nonblocking local sink. No credentials or response text are sent.
 #[derive(Clone)]
@@ -158,6 +188,10 @@ pub struct Meter {
     connection: String,
     rates: Arc<std::collections::BTreeMap<String, crate::catalog::PinnedQuote>>,
     notify: Arc<dyn Fn(Attempt) + Send + Sync>,
+    #[cfg(feature = "http")]
+    gate: Option<SendHook<bool>>,
+    #[cfg(feature = "http")]
+    started: Option<SendHook<()>>,
 }
 
 #[cfg(any(test, feature = "http"))]
@@ -167,8 +201,30 @@ impl Meter {
         Ok(Self {
             connection: connection.into(),
             notify: Arc::new(notify),
+            #[cfg(feature = "http")]
+            gate: None,
+            #[cfg(feature = "http")]
+            started: None,
             rates: Default::default(),
         })
+    }
+
+    /// Additional synchronous veto before final authority checks. No I/O,
+    /// deferral or retries. False or panic denies; true grants nothing.
+    #[cfg(feature = "http")]
+    pub fn before_send(
+        mut self,
+        gate: impl Fn(SendRequest<'_>) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.gate = Some(Arc::new(gate));
+        self
+    }
+
+    /// Nonblocking observation after first transport poll, not a veto or an ACK.
+    #[cfg(feature = "http")]
+    pub fn on_started(mut self, notify: impl Fn(SendRequest<'_>) + Send + Sync + 'static) -> Self {
+        self.started = Some(Arc::new(notify));
+        self
     }
 
     /// Explicit offline preparation. Never run from an Agent admission hook.
@@ -195,7 +251,20 @@ impl Meter {
         Ok(self)
     }
 
+    #[cfg(test)]
     pub(crate) fn begin(
+        &self,
+        profile: &Profile,
+        model: &str,
+        turn: Option<(&InvocationContext, &TurnOptions)>,
+        key: Option<&str>,
+    ) -> Pending<'_> {
+        let mut attempt = self.prepare(profile, model, turn, key);
+        attempt.start();
+        attempt
+    }
+
+    pub(crate) fn prepare(
         &self,
         profile: &Profile,
         model: &str,
@@ -225,7 +294,7 @@ impl Meter {
             requested_model: model.to_owned(),
             protocol: adapter.protocol,
             dialect: adapter.dialect,
-            started_at: crate::catalog::now().ok(),
+            started_at: None,
             outcome: Outcome::Unconfirmed,
             quote,
             observation: Observation {
@@ -237,6 +306,7 @@ impl Meter {
         Pending {
             meter: self,
             report: Some(Box::new(report)),
+            started: false,
         }
     }
 }
@@ -266,10 +336,29 @@ impl Breakdown {
 pub(crate) struct Pending<'a> {
     meter: &'a Meter,
     report: Option<Box<Attempt>>,
+    started: bool,
 }
 
 #[cfg(any(test, feature = "http"))]
 impl Pending<'_> {
+    fn start(&mut self) {
+        self.started = true;
+        self.report.as_mut().expect("live attempt").started_at = crate::catalog::now().ok();
+    }
+
+    #[cfg(feature = "http")]
+    pub(crate) fn check(&self) -> Result<()> {
+        if let Some(gate) = &self.meter.gate {
+            let request = self.report.as_ref().expect("live attempt").request();
+            if !std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gate(request)))
+                .unwrap_or(false)
+            {
+                return Err(Error::Denied("HTTP handoff withheld"));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "http")]
     pub(crate) fn compact(&mut self, intent: &crate::provider::compaction::CompactIntent) {
         let report = self.report.as_mut().expect("live attempt");
@@ -291,6 +380,9 @@ impl Pending<'_> {
 #[cfg(any(test, feature = "http"))]
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
+        if !self.started {
+            return;
+        }
         if let Some(mut report) = self.report.take() {
             report.observation.check_totals(report.outcome);
             // A failing observer must not replace an already paid answer.
@@ -299,4 +391,29 @@ impl Drop for Pending<'_> {
             }));
         }
     }
+}
+
+/// No application callback between final revalidation and transport entry.
+#[cfg(feature = "http")]
+pub(crate) async fn send(
+    request: reqwest::RequestBuilder,
+    attempt: Option<&mut Pending<'_>>,
+) -> reqwest::Result<reqwest::Response> {
+    use std::future::{poll_fn, Future};
+    let mut notify = attempt.and_then(|a| {
+        a.start();
+        a.meter
+            .started
+            .as_ref()
+            .map(|f| (f, a.report.as_ref().expect("live attempt").request()))
+    });
+    let mut response = std::pin::pin!(request.send());
+    poll_fn(move |cx| {
+        let poll = response.as_mut().poll(cx);
+        if let Some((f, request)) = notify.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(request)));
+        }
+        poll
+    })
+    .await
 }

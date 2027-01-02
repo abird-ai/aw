@@ -159,7 +159,13 @@ async fn meter_tracks_original_invocation_across_trailers_and_loss() {
     use std::sync::Arc;
     let trailer = r#"{"model":"routed","provider":"upstream","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":2},"cost":1.0001e-8,"cost_details":{"upstream_inference_cost":99}}}"#;
     let (tx, rx) = std::sync::mpsc::channel();
-    let meter = Meter::new("work", move |report| tx.send(report).unwrap()).unwrap();
+    let (starts, started) = std::sync::mpsc::channel();
+    let meter = Meter::new("work", move |report| tx.send(report).unwrap())
+        .unwrap()
+        .before_send(|send| {
+            send.model == "alias" && send.context.is_some_and(|ctx| ctx.ordinal <= 3)
+        })
+        .on_started(move |send| starts.send(send.id).unwrap());
     let actor = PrincipalId::new("tester").unwrap();
     let pool = ProviderAccounts::new("local").unwrap();
     let messages = [Message::text(1, Role::User, "private prompt")];
@@ -203,6 +209,20 @@ data: {trailer}
             purpose: Default::default(),
             scope: None,
         };
+        if ordinal == 1 {
+            let denied = InvocationContext {
+                ordinal: 4,
+                ..context.clone()
+            };
+            let result = provider
+                .invoke(
+                    ModelCall::bound(&denied, &messages, &[], &Default::default()),
+                    &mut ModelOutput::new(&mut |_| Ok(())),
+                )
+                .await;
+            assert!(matches!(result, Err(aw::Error::Denied(_))));
+            assert!(started.try_recv().is_err() && rx.try_recv().is_err());
+        }
         let result = provider
             .invoke(
                 ModelCall::bound(&context, &messages, &[], &Default::default()),
@@ -218,7 +238,8 @@ data: {trailer}
         }
         request.await.unwrap();
         let report = rx.try_recv().unwrap();
-        assert!(rx.try_recv().is_err());
+        assert_eq!(started.try_recv().unwrap(), report.id);
+        assert!(started.try_recv().is_err() && rx.try_recv().is_err());
         assert_eq!(report.context.as_ref().unwrap().ordinal, ordinal);
         assert_eq!(
             &report.context.as_ref().unwrap().identity,
