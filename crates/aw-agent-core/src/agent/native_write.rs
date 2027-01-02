@@ -168,7 +168,7 @@ impl TurnAccess<'_> {
         approval: &dyn crate::tool::NativeToolApproval,
         reader: &mut SelectionReader,
         invocation: &crate::InvocationContext,
-        call: &crate::ToolCall,
+        (call, call_index): (&crate::ToolCall, usize),
         revision: Option<RevisionEvidence<'_>>,
         result_budget_bytes: usize,
     ) -> Result<CapturedToolGrant> {
@@ -210,11 +210,42 @@ impl TurnAccess<'_> {
             binding,
             result_budget_bytes,
         })?;
+        let review = crate::hooks::Review {
+            turn_id: invocation.turn_id,
+            invocation: invocation.ordinal,
+            call_index,
+        };
+        if let Some(handlers) = agent.lifecycle() {
+            let spec = &agent
+                .tools
+                .get(&call.name)
+                .ok_or(Error::Denied("missing reviewed Tool"))?
+                .spec;
+            handlers.approval(
+                crate::HookContext::new(self.turn_id, self.identity),
+                call,
+                spec,
+            )?;
+            self.check(reader).await?;
+            self.check_tool(&call.name, revision)?;
+            authority.revalidate(actor, binding)?;
+        }
         tokio::select! {
             biased;
             () = authority.wait_until_not_live(actor, binding) =>
                 return Err(Error::Denied("native tool grant revoked during approval")),
-            decision = approval.approve(invocation, owner, call, binding) => decision?,
+            decision = async {
+                if let Some(handlers) = agent.lifecycle() {
+                    handlers.fact(crate::hooks::Fact::Requested(&review));
+                    authority.revalidate(actor, binding)?;
+                }
+                approval.approve(invocation, owner, call, binding).await
+            } => {
+                if let Some(handlers) = agent.lifecycle() {
+                    handlers.fact(crate::hooks::Fact::Resolved(&review, decision.is_ok()));
+                }
+                decision?;
+            },
         }
         self.check(reader).await?;
         self.check_tool(&call.name, revision)?;

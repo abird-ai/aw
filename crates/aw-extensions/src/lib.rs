@@ -1593,7 +1593,8 @@ mod tests {
             hooks: hooks.iter().map(|s| (*s).into()).collect(),
             ..Default::default()
         };
-        let mut agent = Agent::builder(Arc::new(NoModel), AgentOptions::new("fixture", "model"))
+        let mut agent = Agent::builder()
+            .model(Arc::new(NoModel), AgentOptions::new("fixture", "model"))
             .build()
             .unwrap();
         assert_eq!(

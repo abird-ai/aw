@@ -1000,10 +1000,10 @@ impl LiveAgentSignals {
 
     /// Retire only pre-settlement wake hints, never Inputs or Close. Call
     /// before releasing busy and publishing new events, not at the next claim.
-    pub fn settled(&mut self, result: &Result<aw_agent_core::Turn>) {
+    pub fn settled(&mut self, result: &Result<aw_agent_core::TurnRecord>) {
         if !result
             .as_ref()
-            .is_ok_and(aw_agent_core::Turn::can_advance_queue)
+            .is_ok_and(aw_agent_core::TurnRecord::can_advance_queue)
         {
             self.wakes = 0;
             self.pending_close |= self

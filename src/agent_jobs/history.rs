@@ -1,7 +1,7 @@
 //! Borrowed history selection. Build wire JSON only for a candidate page row.
 
 use super::{AgentJobRead, Error, Result};
-use aw_agent_core::{ToolRecord, Turn};
+use aw_agent_core::{ToolRecord, TurnRecord as Turn};
 use aw_store::TurnFactProvenance;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

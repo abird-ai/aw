@@ -5,7 +5,7 @@ use aw_agent_core::*;
 use aw_agent_kernel::turn::Event;
 use serde_json::{json, Value};
 use std::{
-    future::{pending, Future},
+    future::pending,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -42,7 +42,7 @@ impl Proof {
     fn entries(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
-    fn assert_declarations(&self, turn: &Turn) {
+    fn assert_declarations(&self, turn: &TurnRecord) {
         let actual = self.declared_tools.lock().unwrap();
         let expected = actual
             .iter()
@@ -419,19 +419,20 @@ fn setup_with_native(config: Config, native: Option<NativeSetup>) -> (Agent, Arc
             .permit_host(PrincipalId::new("local").unwrap(), name, effect)
             .unwrap();
     }
-    let mut builder = Agent::builder(
-        Arc::new(Script {
-            names: config
-                .names
-                .iter()
-                .map(|(name, effect, _)| (name.to_string(), effect.clone()))
-                .collect(),
-            requests: requests.clone(),
-            proof: proof.clone(),
-        }),
-        AgentOptions::new("p", "m"),
-    )
-    .tool_policy(policy);
+    let mut builder = Agent::builder()
+        .model(
+            Arc::new(Script {
+                names: config
+                    .names
+                    .iter()
+                    .map(|(name, effect, _)| (name.to_string(), effect.clone()))
+                    .collect(),
+                requests: requests.clone(),
+                proof: proof.clone(),
+            }),
+            AgentOptions::new("p", "m"),
+        )
+        .tool_policy(policy);
     if let Some(native) = &native {
         builder = builder.tool_policy_lifecycle(native.lifecycle.clone());
     }
@@ -463,8 +464,8 @@ fn setup_with_native(config: Config, native: Option<NativeSetup>) -> (Agent, Arc
         .unwrap();
     (agent, proof, requests)
 }
-fn prompt<'a>(agent: &'a mut Agent) -> impl Future<Output = Result<Turn>> + 'a {
-    agent.prompt("parallel", pending(), |_| Ok(()))
+async fn prompt(agent: &mut Agent) -> Result<TurnRecord> {
+    agent.prompt("parallel").await.map(Turn::into_record)
 }
 fn verify_context(requests: &Arc<Mutex<Vec<Vec<Message>>>>, expected: &[&str]) {
     let requests = requests.lock().unwrap();
@@ -504,7 +505,8 @@ async fn post_tool_retry_requires_the_original_grant_and_never_repeats_the_effec
             let actor = agent.actor().clone();
             let original = agent.permitted_tool_binding(&actor, "probe")?;
             let turn = agent
-                .prompt("retry answer", pending(), |event| {
+                .prompt("retry answer")
+                .on_output(|event| {
                     let AgentEvent::InvocationFinished { record, .. } = event else {
                         return Ok(());
                     };
@@ -518,7 +520,8 @@ async fn post_tool_retry_requires_the_original_grant_and_never_repeats_the_effec
                     }
                     Ok(())
                 })
-                .await?;
+                .await?
+                .into_record();
             proof.assert_declarations(&turn);
             assert_eq!(proof.effects.load(Ordering::SeqCst), 1);
             assert_eq!(turn.tool_records.len(), 1);
@@ -990,14 +993,14 @@ async fn native_loop_strategy_changes_original_read_waves_without_changing_grant
         proof.log.lock().unwrap().clear();
         let last_intent = if parallel { "r1" } else { "r0" };
         let turn = agent
-            .prompt("revoke after intent", pending(), |event| {
+            .prompt("revoke after intent").on_output(|event| {
                 if matches!(event, AgentEvent::ToolStarted { record, .. } if record.call.name == last_intent) {
                     proof.harness_revoked.store(true, Ordering::SeqCst);
                 }
                 Ok(())
             })
             .await
-            .unwrap();
+            .unwrap().into_record();
         assert_eq!(proof.effects.load(Ordering::SeqCst), 0);
         assert!(turn
             .error
@@ -1169,7 +1172,7 @@ async fn native_toolset_restricts_declarations_without_creating_or_revoking_gran
 
     fn assert_instruction_requests(
         requests: &Requests,
-        turn: &Turn,
+        turn: &TurnRecord,
         accepted: &mut Vec<Message>,
         visible: &str,
     ) {
@@ -1558,7 +1561,7 @@ async fn receipt_failure_after_concurrent_reads_prevents_next_model_and_no_auto_
     assert_eq!(proof.effects.load(Ordering::SeqCst), 2);
     assert_eq!(proof.provider_calls.load(Ordering::SeqCst), 1);
     assert!(agent.needs_reconciliation());
-    assert!(agent.prompt("retry", pending(), |_| Ok(())).await.is_err());
+    assert!(agent.prompt("retry").await.is_err());
     assert_eq!(proof.effects.load(Ordering::SeqCst), 2);
 }
 #[tokio::test]
@@ -1575,7 +1578,8 @@ async fn revocation_on_last_intent_never_dispatches_the_read_wave() {
     });
     let control = proof.clone();
     let turn = agent
-        .prompt("parallel", pending(), move |event| {
+        .prompt("parallel")
+        .on_output(move |event| {
             if let AgentEvent::ToolStarted { record, .. } = event {
                 if record.call.name == "b" {
                     control.denied.store(true, Ordering::SeqCst);
@@ -1584,7 +1588,8 @@ async fn revocation_on_last_intent_never_dispatches_the_read_wave() {
             Ok(())
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Failed);
     assert_eq!(proof.effects.load(Ordering::SeqCst), 0);
     assert!(
@@ -1676,7 +1681,7 @@ async fn completed_wave_callback_expires_while_sibling_is_still_running() {
         fail_intent: None,
         fail_receipt: None,
     });
-    let run = agent.prompt("parallel", pending(), |_| Ok(()));
+    let run = agent.prompt("parallel").into_future();
     tokio::pin!(run);
     let (first, second) = tokio::select! {
         pair = async { (first_rx.recv().await.unwrap(), second_rx.recv().await.unwrap()) } => pair,
@@ -1686,7 +1691,7 @@ async fn completed_wave_callback_expires_while_sibling_is_still_running() {
     assert!(matches!(first.check_cancellation(), Err(Error::Cancelled)));
     second.check_cancellation().unwrap();
     let (turn, _) = tokio::join!(run, release.wait());
-    let turn = turn.unwrap();
+    let turn = turn.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert!(matches!(second.check_cancellation(), Err(Error::Cancelled)));
     assert!(turn
@@ -1710,15 +1715,14 @@ async fn canceled_wave_leaves_no_detached_reads_or_followup_mutations() {
     });
     let turn = tokio::time::timeout(
         Duration::from_secs(1),
-        agent.prompt(
-            "parallel",
-            async { tokio::time::sleep(Duration::from_millis(35)).await },
-            |_| Ok(()),
-        ),
+        agent
+            .prompt("parallel")
+            .cancel_when(async { tokio::time::sleep(Duration::from_millis(35)).await }),
     )
     .await
     .unwrap()
-    .unwrap();
+    .unwrap()
+    .into_record();
     assert_eq!(turn.outcome, Outcome::Cancelled);
     assert_eq!(proof.active.load(Ordering::SeqCst), 0);
     assert_eq!(proof.writes.load(Ordering::SeqCst), 0);
@@ -1959,7 +1963,7 @@ async fn scoped_tool_hooks_use_actual_declarations_and_preserve_receipts() {
         }
     }
 
-    fn assert_receipts(turn: &Turn, proof: &Proof, count: usize) {
+    fn assert_receipts(turn: &TurnRecord, proof: &Proof, count: usize) {
         assert_eq!(turn.tool_records.len(), count);
         let log = proof.entries();
         assert_eq!(
@@ -2497,7 +2501,7 @@ async fn failed_model_selected_bash_wave_remains_uncertain_and_never_replays() {
     );
     assert!(agent.needs_reconciliation());
     let before = proof.effects.load(Ordering::SeqCst);
-    assert!(agent.prompt("retry", pending(), |_| Ok(())).await.is_err());
+    assert!(agent.prompt("retry").await.is_err());
     assert_eq!(proof.effects.load(Ordering::SeqCst), before);
 }
 
@@ -2563,9 +2567,10 @@ mod exchange {
     #[derive(Default)]
     struct Row {
         entries: Vec<JournalEntry>,
-        seal: Option<(ExchangeBinding, Turn, Instant)>,
+        seal: Option<(ExchangeBinding, TurnRecord, Instant)>,
         consumed: Option<ExchangeBinding>,
         starts: usize,
+        planned: usize,
         begins: usize,
         finishes: usize,
     }
@@ -2598,13 +2603,16 @@ mod exchange {
                 })
             })
         }
-        fn seal<'a>(&'a self, next: Successor<'a>) -> JournalFuture<'a, ExchangeBinding> {
+        fn complete<'a>(&'a self, next: CompletedReads<'a>) -> JournalFuture<'a, ExchangeBinding> {
             Box::pin(async move {
                 let binding =
                     ExchangeBinding::new(next.reference.clone(), "owner".into(), 1, "live".into())?;
                 {
                     let mut row = self.row.lock().unwrap();
-                    next.verify(&row.entries)?;
+                    let mut entries = row.entries.clone();
+                    entries.push(next.receipt()?);
+                    next.verify(&entries)?;
+                    row.entries = entries;
                     assert_eq!(row.starts, 1);
                     assert_eq!(next.reference.next_round, 2);
                     assert_eq!(next.reference.next_ordinal, 2);
@@ -2620,7 +2628,7 @@ mod exchange {
         }
         fn claim<'a>(
             &'a self,
-            expected: &'a ExchangeRef,
+            expected: &'a Checkpoint,
             operation: &'a str,
         ) -> JournalFuture<'a, ClaimedExchange> {
             Box::pin(async move {
@@ -2646,6 +2654,23 @@ mod exchange {
             (self.row.lock().unwrap().consumed.as_ref() == Some(binding))
                 .then_some(())
                 .ok_or(STALE)
+        }
+    }
+    impl RequestJournal for Owner {
+        fn start_planned_invocation<'a>(
+            &'a self,
+            plan: InvocationPlan<'a>,
+        ) -> JournalFuture<'a, JournalAppend> {
+            let id = plan.context().turn_id;
+            let ordinal = plan.start().ordinal();
+            assert_eq!(plan.start().exchange().is_some(), ordinal == 2);
+            let history = plan.request().messages();
+            assert_eq!(
+                history.iter().filter(|m| m.role == Role::Tool).count(),
+                if ordinal == 1 { 0 } else { 2 }
+            );
+            self.row.lock().unwrap().planned += 1;
+            self.start_invocation(id, plan.into_start())
         }
     }
     impl TurnJournal for Owner {
@@ -2690,6 +2715,11 @@ mod exchange {
                     row.consumed = Some(row.seal.take().unwrap().0);
                 }
                 row.starts += 1;
+                if let Some(admission) = start.managed_admission() {
+                    row.entries.push(JournalEntry::ModelInvocationAdmitted {
+                        admission: admission.clone(),
+                    });
+                }
                 row.entries.push(start.into_entry());
                 if self.lose_admission && row.starts == 2 {
                     return Err(Error::Storage("lost acknowledgement"));
@@ -2738,27 +2768,151 @@ mod exchange {
     ) -> Result<Agent> {
         let mut policy = ToolPolicy::default();
         policy.permit_host(PrincipalId::new("local")?, "lookup", &ToolEffect::Read)?;
-        let mut agent = Agent::builder(
-            Arc::new(Projected(Script {
-                names: vec![("lookup".into(), ToolEffect::Read); 2],
-                requests: requests.clone(),
-                proof: proof.clone(),
-            })),
-            AgentOptions::new("p", "m"),
-        )
-        .tool_policy(policy)
-        .versioned_tool(
-            Arc::new(FixtureTool {
-                name: "lookup".into(),
-                effect: ToolEffect::Read,
-                behavior,
-                proof: proof.clone(),
-            }),
-            ComponentVersion::new("lookup-v1", 1)?,
-        )
-        .build()?;
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(Projected(Script {
+                    names: vec![("lookup".into(), ToolEffect::Read); 2],
+                    requests: requests.clone(),
+                    proof: proof.clone(),
+                })),
+                AgentOptions::new("p", "m"),
+            )
+            .tool_policy(policy)
+            .versioned_tool(
+                Arc::new(FixtureTool {
+                    name: "lookup".into(),
+                    effect: ToolEffect::Read,
+                    behavior,
+                    proof: proof.clone(),
+                }),
+                ComponentVersion::new("lookup-v1", 1)?,
+            )
+            .build()?;
         agent.load_history(HistoryState::default(), Some(owner.clone()))?;
         Ok(agent)
+    }
+
+    #[tokio::test]
+    async fn managed_claim_keeps_the_followup_and_consumes_one_planned_successor() -> Result<()> {
+        use aw_agent_core::{control::AgentSessionController, runtime::*};
+        use aw_agent_kernel::capability::{Effect, SourceKind};
+        use std::num::NonZeroU64;
+        let principal = PrincipalId::new("local")?;
+        let key = RuntimeKey {
+            id: NonZeroU64::MIN,
+            generation: NonZeroU64::MIN,
+        };
+        let mut runtime = HostRuntime::new(principal.clone(), "local", key, 4, 2)?;
+        let actor = runtime.bind_agent(
+            &principal,
+            SessionBinding::from_trusted_host("session", None)?,
+            None,
+            EnvelopeSpec {
+                actor: "local".into(),
+                site: "local".into(),
+                revision: 1,
+                access: Access::ReadWrite,
+                network: Network::Deny,
+                process: false,
+                tty: false,
+                microphone: false,
+                speaker: false,
+                budget: Budget {
+                    max_model_rounds: 8,
+                    max_tool_calls: 128,
+                    max_children: 1,
+                    max_depth: 1,
+                    max_output_bytes: 524288,
+                },
+                grants: vec![ExactGrant {
+                    name: "lookup".into(),
+                    kind: SourceKind::Host,
+                    source: "trusted-host".into(),
+                    source_epoch: 1,
+                    effect: Effect::Read,
+                }],
+            },
+            "root",
+        )?;
+        runtime.record_state(&principal, actor, None, ActorState::Running)?;
+        let controller =
+            AgentSessionController::new(Arc::new(Mutex::new(runtime)), principal, actor, None)?;
+        for (id, text) in [(1, "parallel"), (2, "later")] {
+            controller.send(
+                ActorMessage {
+                    id,
+                    from: actor,
+                    to: actor,
+                    kind: MessageKind::Input,
+                    priority: 0,
+                    turn: TurnTarget::Auto,
+                    source_sequence: id,
+                    payload: text.into(),
+                    content_type: runtime::ContentType::Text,
+                },
+                1,
+            )?;
+        }
+        let owner = Arc::new(Owner {
+            interrupt: true,
+            ..Default::default()
+        });
+        let proof = Arc::new(Proof::default());
+        let requests = Requests::default();
+        let mut agent = open(&owner, &proof, &requests, Behavior::Immediate)?;
+        agent.load_history_with_requests(HistoryState::default(), owner.clone())?;
+        let selected = agent.default_selection()?;
+        let admitted = AtomicUsize::new(0);
+        let mut session = controller.attach(agent, SessionJournal::Attached, |message, id| {
+            assert_eq!((message.id, id), (1, 1));
+            admitted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })?;
+        tokio::select! {
+            t=session.turn(&selected).run_next()=>panic!("expected atomic cut: {t:?}"),
+            _=owner.sealed.notified()=>{assert!(controller.admit_authority_steer(1,"s1","not eligible").is_err())}
+        }
+        let checkpoint = owner.checkpoint(1).await?;
+        assert!(checkpoint.input.is_some());
+        let mut direct = open(&owner, &proof, &requests, Behavior::Immediate)?;
+        let direct_selection = direct.default_selection()?;
+        assert!(direct
+            .turn(&direct_selection)
+            .resume(&checkpoint, "wrong-owner")
+            .await
+            .is_err());
+        let turn = session
+            .turn(&selected)
+            .resume(&checkpoint, "continue")
+            .await?;
+        assert_eq!(turn.record().outcome, Outcome::Completed);
+        assert_eq!(controller.pending()?, 1);
+        assert_eq!(admitted.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            owner
+                .row
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .filter(|e| matches!(e, JournalEntry::ModelInvocationAdmitted { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(proof.effects.load(Ordering::SeqCst), 2);
+        let row = owner.row.lock().unwrap();
+        assert_eq!(
+            (row.begins, row.planned, row.starts, row.finishes),
+            (1, 2, 2, 1)
+        );
+        assert_eq!(
+            row.entries
+                .iter()
+                .filter(|e| matches!(e, JournalEntry::AuthoritySegmentStarted { .. }))
+                .count(),
+            1
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -2784,50 +2938,41 @@ mod exchange {
                     t=&mut original=>panic!("expected seal: {t:?}"),
                     _=owner.sealed.notified()=>{}
                 }
-                let ExchangeStatus::Sealed(reference) = owner.inspect(1).await? else {
-                    panic!()
-                };
+                let reference = owner.checkpoint(1).await?;
                 let mut fresh = open(&owner, &proof, &requests, Behavior::Immediate)?;
                 let selected = fresh.default_selection()?;
                 let cancel = CancellationToken::new();
                 cancel.cancel();
                 assert!(fresh
-                    .continue_exchange(&reference, "restart", &selected, cancel, |_| Ok(()))
+                    .turn(&selected)
+                    .cancel_on(&cancel)
+                    .resume(&reference, "restart")
                     .await
                     .is_err());
                 let result = fresh
-                    .continue_exchange(
-                        &reference,
-                        "restart",
-                        &selected,
-                        CancellationToken::new(),
-                        |e| {
-                            assert!(!matches!(
-                                e,
-                                AgentEvent::Started { .. }
-                                    | AgentEvent::ToolStarted { .. }
-                                    | AgentEvent::ToolFinished { .. }
-                            ));
-                            Ok(())
-                        },
-                    )
+                    .turn(&selected)
+                    .on_event(|e| {
+                        assert!(!matches!(
+                            e,
+                            AgentEvent::Started { .. }
+                                | AgentEvent::ToolStarted { .. }
+                                | AgentEvent::ToolFinished { .. }
+                        ));
+                        Ok(())
+                    })
+                    .resume(&reference, "restart")
                     .await;
                 if lose_admission {
                     assert!(result.is_err())
                 } else {
-                    assert_eq!(result?, *live.as_ref().unwrap())
+                    assert_eq!(result?.record(), live.as_ref().unwrap())
                 }
                 assert_eq!(owner.inspect(1).await?, ExchangeStatus::Advanced);
                 let mut other = open(&owner, &proof, &requests, Behavior::Immediate)?;
                 let selected = other.default_selection()?;
                 assert!(other
-                    .continue_exchange(
-                        &reference,
-                        "restart",
-                        &selected,
-                        CancellationToken::new(),
-                        |_| Ok(())
-                    )
+                    .turn(&selected)
+                    .resume(&reference, "restart")
                     .await
                     .is_err());
                 owner.release.notify_one();
@@ -2889,13 +3034,8 @@ mod exchange {
             &ToolSource::trusted_host(),
         )?;
         assert!(fresh
-            .continue_exchange(
-                &reference,
-                "restart",
-                &selected,
-                CancellationToken::new(),
-                |_| Ok(())
-            )
+            .turn(&selected)
+            .resume(&reference, "restart")
             .await
             .is_err());
         assert!(fresh.needs_reconciliation());
@@ -2906,3 +3046,4 @@ mod exchange {
         Ok(())
     }
 }
+use std::future::IntoFuture;

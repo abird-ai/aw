@@ -251,7 +251,7 @@ async fn independent_scorer_reads_an_original_turn_and_policy_cannot_retarget_it
     use aw_host::{CallContext, Service};
     use aw_store::{SessionBinding, SessionStore};
     use aw_store_api::SessionBackend;
-    use std::{future::pending, os::unix::fs::DirBuilderExt, path::PathBuf};
+    use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
 
     struct PrivateRoot(PathBuf);
     impl Drop for PrivateRoot {
@@ -290,7 +290,8 @@ async fn independent_scorer_reads_an_original_turn_and_policy_cannot_retarget_it
     ))
     .unwrap();
     let provider = Arc::new(Local::default());
-    let mut agent = Agent::builder(provider.clone(), AgentOptions::new("local", "m"))
+    let mut agent = Agent::builder()
+        .model(provider.clone(), AgentOptions::new("local", "m"))
         .account(
             AccountDescriptor::personal("local", caller.clone(), "here", ["m".into()]),
             caller.clone(),
@@ -327,7 +328,7 @@ async fn independent_scorer_reads_an_original_turn_and_policy_cannot_retarget_it
             },
         )?
         .revision;
-    let turn = agent.prompt("public task", pending(), |_| Ok(())).await?;
+    let turn = agent.prompt("public task").await?.into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     let execution = TurnRef::new(format!("{name}/t:{}", turn.id)).unwrap();
     let pin = h.for_turn(&context, execution.as_str())?.unwrap();

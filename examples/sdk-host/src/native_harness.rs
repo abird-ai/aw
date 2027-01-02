@@ -12,7 +12,7 @@ use aw_host::{ActivationRequest, CallContext, FrozenComponents, HarnessDefinitio
 use aw_store::{SessionBinding, SessionStore};
 use aw_store_api::SessionBackend as _;
 use fixture::LocalFixture;
-use std::{future::pending, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const OWNER: &str = "sdk.fixture";
@@ -126,7 +126,8 @@ fn receiver(
     let mut options = AgentOptions::new("fixture", "echo");
     options.system_prompt = INSTRUCTION.into();
     options.max_output_bytes = LIMITS.max_output_bytes as usize;
-    let mut agent = Agent::builder(provider, options)
+    let mut agent = Agent::builder()
+        .model(provider, options)
         .tool_policy(ToolPolicy {
             max_model_rounds: LIMITS.max_model_rounds,
             max_tool_calls: LIMITS.max_tool_calls,
@@ -150,7 +151,7 @@ fn receiver(
 }
 
 async fn prompt(agent: &mut Agent, expected_model: &str) -> Result<u64> {
-    let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+    let turn = agent.prompt("hello").await?.into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(
         turn.answer,

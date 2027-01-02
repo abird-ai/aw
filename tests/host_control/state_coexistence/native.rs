@@ -263,7 +263,8 @@ pub(super) fn install(
         writer: OnceLock::new(),
         hold: Mutex::new(hold),
     });
-    let mut agent = Agent::builder(provider, AgentOptions::new("fixture", "model"))
+    let mut agent = Agent::builder()
+        .model(provider, AgentOptions::new("fixture", "model"))
         .account(
             AccountDescriptor::personal("fixture", caller.clone(), "local", ["model".into()]),
             caller.clone(),

@@ -1205,7 +1205,7 @@ impl Router {
     fn turn_records<'a>(
         target: &Target,
         view: &'a SessionView,
-    ) -> Result<&'a [aw_agent_core::Turn]> {
+    ) -> Result<&'a [aw_agent_core::TurnRecord]> {
         match target {
             Target::Agent { .. } => Ok(&view.history.turns),
             Target::Turn { turn, .. } => view
@@ -3613,7 +3613,6 @@ mod tests {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use serde_json::{json, Value};
     use std::{
-        future::pending,
         path::PathBuf,
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -3735,7 +3734,7 @@ mod tests {
         options.selected_tools = vec!["read".into(), "batch".into(), "jobs_list".into()];
         options.agent_jobs.replace(router.clone()).unwrap();
         let configured = aw_tools_adapter::configure_with_runtime(
-            Agent::builder(
+            Agent::builder().model(
                 Arc::new(HistoryProvider),
                 AgentOptions::new("fixture", "model"),
             ),
@@ -3992,12 +3991,13 @@ mod tests {
         let (s, b) = store.create(&actor, "recipient", binding()).unwrap();
         let recipient = Router::canonical(&store.agent_binding(&actor, &s.id, &b.id).unwrap());
         let (view, journal) = store.activate(&actor, &s.id, &b.id).unwrap();
-        let mut agent = Agent::builder(
-            Arc::new(HistoryProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(HistoryProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .build()
+            .unwrap();
         agent
             .load_history(view.history, Some(Arc::new(journal)))
             .unwrap();
@@ -4203,22 +4203,23 @@ mod tests {
             .unwrap();
         assert!(group_grant_rev > initial_rev);
         let (view, handle) = store.activate(&alice, &session.id, &branch.id).unwrap();
-        let mut agent = Agent::builder(
-            Arc::new(HistoryProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .account(
-            aw_agent_core::AccountDescriptor::personal(
-                "fixture",
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(HistoryProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .account(
+                aw_agent_core::AccountDescriptor::personal(
+                    "fixture",
+                    alice.clone(),
+                    "local",
+                    ["model".into()],
+                ),
                 alice.clone(),
                 "local",
-                ["model".into()],
-            ),
-            alice.clone(),
-            "local",
-        )
-        .build()
-        .unwrap();
+            )
+            .build()
+            .unwrap();
         agent
             .load_history(view.history, Some(Arc::new(handle)))
             .unwrap();
@@ -4236,13 +4237,15 @@ mod tests {
             )
             .unwrap();
         agent
-            .prompt("first private-ish prompt", pending::<()>(), |_| Ok(()))
+            .prompt("first private-ish prompt")
             .await
-            .unwrap();
+            .unwrap()
+            .into_record();
         agent
-            .prompt("second public prompt", pending::<()>(), |_| Ok(()))
+            .prompt("second public prompt")
             .await
-            .unwrap();
+            .unwrap()
+            .into_record();
 
         agent.register_host_tool(Arc::new(SubscribeTool)).unwrap();
         agent
@@ -4482,12 +4485,13 @@ mod tests {
         let (s, b) = store.create(&actor, "stdio clock", binding()).unwrap();
         let origin = Router::canonical(&store.agent_binding(&actor, &s.id, &b.id).unwrap());
         let router = Router::new(store.clone(), actor.clone(), 8).unwrap();
-        let mut agent = Agent::builder(
-            Arc::new(HistoryProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(HistoryProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .build()
+            .unwrap();
         let (view, journal) = store.activate(&actor, &s.id, &b.id).unwrap();
         let journal = Arc::new(journal);
         agent
@@ -4647,7 +4651,7 @@ mod tests {
             opts.durable_jobs = true;
             opts.agent_jobs.replace(router.clone()).unwrap();
             let cfg = aw_tools_adapter::configure_with_runtime(
-                Agent::builder(
+                Agent::builder().model(
                     Arc::new(HistoryProvider),
                     AgentOptions::new("fixture", "model"),
                 ),
@@ -4870,7 +4874,7 @@ mod tests {
         tools.agent_jobs.replace(router.clone()).unwrap();
         let configure = || {
             aw_tools_adapter::configure_with_runtime(
-                Agent::builder(
+                Agent::builder().model(
                     Arc::new(HistoryProvider),
                     AgentOptions::new("fixture", "model"),
                 ),
@@ -5097,10 +5101,7 @@ mod tests {
             )
             .unwrap();
         for prompt in ["one", "two"] {
-            agent
-                .prompt(prompt, pending::<()>(), |_| Ok(()))
-                .await
-                .unwrap();
+            agent.prompt(prompt).await.unwrap().into_record();
         }
         let list = |cursor| {
             let mut request = aw_control::ListTurnsRequest::new(target_ref.clone(), 1);
@@ -5367,12 +5368,13 @@ mod tests {
         let store = SessionStore::in_memory().unwrap();
         let (session, branch) = store.create(&actor, "history Agent", binding()).unwrap();
         let (view, handle) = store.activate(&actor, &session.id, &branch.id).unwrap();
-        let mut agent = Agent::builder(
-            Arc::new(HistoryProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(HistoryProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .build()
+            .unwrap();
         agent
             .load_history(view.history, Some(Arc::new(handle)))
             .unwrap();
@@ -5390,14 +5392,8 @@ mod tests {
             )
             .unwrap();
 
-        agent
-            .prompt("first prompt", pending::<()>(), |_| Ok(()))
-            .await
-            .unwrap();
-        agent
-            .prompt("second prompt", pending::<()>(), |_| Ok(()))
-            .await
-            .unwrap();
+        agent.prompt("first prompt").await.unwrap().into_record();
+        agent.prompt("second prompt").await.unwrap().into_record();
 
         let router = Router::new(store.clone(), actor.clone(), 8).unwrap();
         let mut ctx = context(&actor, &binding, ToolEffect::Read);

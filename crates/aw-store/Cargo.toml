@@ -5,39 +5,31 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 publish = false
-description = "Explicit SQLite session trees and durable journal for the aw agent SDK"
+description = "Selectable storage backends for AW Sessions"
 
 [features]
-default = []
-structured-output = ["aw-agent-core/structured-output"]
-prompt-image = ["aw-agent-core/prompt-image"]
-multiplayer = ["dep:aw-collab"]
-pipelines = ["dep:aw-pipeline"]
-routing = ["dep:aw-routing", "aw-agent-core/routing"]
+default = ["sqlite"]
+sqlite = ["dep:aw-store-sqlite", "aw-store-api/blocking"]
+jsonl = ["dep:aw-store-jsonl", "aw-store-jsonl/blocking"]
+postgres = ["dep:aw-store-postgres"]
+erasure = ["aw-store-api/erasure"]
+structured-output = ["aw-agent-core/structured-output", "aw-store-sqlite?/structured-output"]
+prompt-image = ["aw-agent-core/prompt-image", "aw-store-sqlite?/prompt-image"]
+multiplayer = ["sqlite", "aw-store-sqlite/multiplayer"]
+pipelines = ["sqlite", "aw-store-sqlite/pipelines"]
+routing = ["sqlite", "aw-store-sqlite/routing"]
 
 [dependencies]
-aw-agent-kernel = { version = "=0.17.0", path = "../aw-agent-kernel" }
-aw-control = { version = "=0.17.0", path = "../aw-control", features = ["wire"] }
-aw-platform = { version = "=0.17.0", path = "../aw-platform" }
-aw-store-api = { version = "=0.17.0", path = "../aw-store-api" }
+aw-store-postgres = { version = "=0.17.0", path = "../aw-store-postgres", optional = true }
 aw-agent-core = { version = "=0.17.0", path = "../aw-agent-core" }
-aw-tools = { version = "=0.17.0", path = "../aw-tools", default-features = false, features = ["batch", "durable"] }
-aw-policy = { version = "=0.17.0", path = "../aw-policy" }
-aw-collab = { version = "=0.17.0", path = "../aw-collab", optional = true }
-aw-pipeline = { version = "=0.17.0", path = "../aw-pipeline", optional = true }
-aw-routing = { version = "=0.17.0", path = "../aw-routing", optional = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-rusqlite = { workspace = true, features = ["backup"] }
+aw-store-api = { version = "=0.17.0", path = "../aw-store-api" }
+aw-store-sqlite = { version = "=0.17.0", path = "../aw-store-sqlite", optional = true }
+aw-store-jsonl = { version = "=0.17.0", path = "../aw-store-jsonl", optional = true }
+
+[dev-dependencies]
+tokio = { version = "=1.48.0", default-features = false, features = ["rt", "macros"] }
 getrandom = "=0.3.4"
-sha2 = "=0.10.9"
-ring = "=0.17.14"
-zeroize = "=1.9.0"
-url = "=2.5.7"
-base64 = "=0.22.1"
-ed25519-dalek = "=3.0.0"
-fs2 = "=0.4.3"
-tokio = { version = "=1.48.0", default-features = false, features = ["rt", "sync", "macros", "time"] }
+rusqlite = { workspace = true }
 
 [lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
+unsafe_code = "forbid"

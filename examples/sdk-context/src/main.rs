@@ -20,11 +20,12 @@ impl Provider for Fixture {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let mut agent = Agent::builder(
-        Arc::new(Fixture),
-        AgentOptions::new("fixture", "fixture-model"),
-    )
-    .build()?;
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(Fixture),
+            AgentOptions::new("fixture", "fixture-model"),
+        )
+        .build()?;
     let store = SessionStore::in_memory()?;
     let actor = agent.actor().clone();
     let binding = SessionBinding {
@@ -38,9 +39,7 @@ async fn main() -> Result<()> {
     let (session, branch) = store.create(&actor, "SDK context example", binding)?;
     let (view, journal) = store.activate(&actor, &session.id, &branch.id)?;
     agent.load_history(view.history, Some(Arc::new(journal)))?;
-    let first = agent
-        .prompt("Record source findings.", pending::<()>(), |_| Ok(()))
-        .await?;
+    let first = agent.prompt("Record source findings.").await?.into_record();
     assert_eq!(first.outcome, Outcome::Completed);
     let source = store.context_target(&actor, &session.id, &branch.id)?;
     let target_branch = store.fork(&actor, &session.id, "implementation", &session.root_node)?;
@@ -91,12 +90,9 @@ async fn main() -> Result<()> {
     assert_eq!(view.history.context_blocks.len(), 1);
     agent.load_history(view.history, Some(Arc::new(handle)))?;
     let next = agent
-        .prompt(
-            "Continue using the attached findings.",
-            pending::<()>(),
-            |_| Ok(()),
-        )
-        .await?;
+        .prompt("Continue using the attached findings.")
+        .await?
+        .into_record();
     assert_eq!(next.outcome, Outcome::Completed);
     println!("SDK fixture only: source untouched, one summary invocation, one additive import, one new continuation. No provider secret or tool grant was transferred.");
     Ok(())

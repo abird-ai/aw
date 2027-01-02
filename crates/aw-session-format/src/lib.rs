@@ -3,7 +3,7 @@
 
 use aw_agent_core::{
     CompletionMeta, HistoryState, Outcome, ToolCall, ToolEffect, ToolOutput, ToolRecord,
-    ToolStatus, Turn, Usage,
+    ToolStatus, TurnRecord as Turn, Usage,
 };
 use aw_store_api::{PortableSession, PortableSessionSource, StoreKind};
 use serde::{Deserialize, Serialize};

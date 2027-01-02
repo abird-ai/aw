@@ -52,7 +52,8 @@ async fn inventory(
 }
 
 fn make() -> Agent {
-    Agent::builder(Arc::new(NoInference), AgentOptions::new("fixture", "model"))
+    Agent::builder()
+        .model(Arc::new(NoInference), AgentOptions::new("fixture", "model"))
         .build()
         .unwrap()
 }
@@ -328,9 +329,7 @@ async fn process_inspection_borrows_one_native_view_not_a_visibility_grant(
         visibility: authority.authorize_tool_visibility(&names)?,
     }))?;
     assert!(matches!(
-        agent
-            .prompt("inspect", std::future::pending(), |_| Ok(()))
-            .await,
+        agent.prompt("inspect").await,
         Err(Error::Denied("inspection complete"))
     ));
     assert!(agent.turns().is_empty());

@@ -1,0 +1,189 @@
+use super::*;
+
+const CATALOG: usize = 256;
+const OFFER: usize = 32;
+
+/// A host-selected, bounded catalog. Only selected public names and
+/// descriptions may enter an offer. No ambient registry or role text.
+#[derive(Default)]
+pub struct Agents(BTreeMap<String, Specialist>);
+impl Agents {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Insert one explicitly named capability. Duplicate identities fail.
+    pub fn insert(mut self, member: Specialist) -> Result<Self> {
+        if self.0.len() >= CATALOG
+            || self.0.contains_key(&member.spec.name)
+            || !matches!(member.target, Target::Fresh(_))
+        {
+            return Err(Error::Conflict("invalid or duplicate specialist"));
+        }
+        self.0.insert(member.spec.name.clone(), member);
+        Ok(self)
+    }
+    pub fn select(&self, names: &[&str]) -> Result<Self> {
+        if names.is_empty() || names.len() > CATALOG {
+            return Err(Error::Limit("expected 1..256 specialists"));
+        }
+        names.iter().try_fold(Self::new(), |set, name| {
+            set.insert(
+                self.0
+                    .get(*name)
+                    .ok_or(Error::Denied("specialist not selected"))?
+                    .clone(),
+            )
+        })
+    }
+    /// Rank only the exact authorized set. Higher scores win; ties use the
+    /// original name. Omit the Tool on no matches. The scorer is local and
+    /// effect-free; it receives only public metadata, never a live Agent.
+    pub fn ranked(
+        &self,
+        allowed: &[&str],
+        limit: usize,
+        mut score: impl FnMut(&str, &str) -> Option<u32>,
+    ) -> Result<Self> {
+        let selected = self.select(allowed)?;
+        let ranked = selected.top(limit, |spec| score(&spec.name, &spec.description))?;
+        ranked
+            .into_iter()
+            .try_fold(Self::new(), |set, member| set.insert(member.clone()))
+    }
+
+    fn top(
+        &self,
+        limit: usize,
+        mut score: impl FnMut(&ToolSpec) -> Option<u32>,
+    ) -> Result<Vec<&Specialist>> {
+        if !(1..=OFFER).contains(&limit) {
+            return Err(Error::Limit("expected 1..32 ranked specialists"));
+        }
+        let mut ranked = Vec::with_capacity(limit);
+        for member in self.0.values() {
+            if let Some(value) = score(&member.spec) {
+                let pos = ranked.partition_point(|&(other, _)| other >= value);
+                if pos < limit {
+                    if ranked.len() == limit {
+                        ranked.pop();
+                    }
+                    ranked.insert(pos, (value, member));
+                }
+            }
+        }
+        Ok(ranked.into_iter().map(|(_, member)| member).collect())
+    }
+
+    /// A separate, explicitly granted metadata Read. No member becomes
+    /// callable: offer a later selection through `as_tool` or named Tools.
+    pub fn search_tool(
+        &self,
+        allowed: &[&str],
+        name: &str,
+        description: &str,
+        limit: usize,
+    ) -> Result<impl Tool> {
+        if !(1..=OFFER).contains(&limit) {
+            return Err(Error::Limit("expected 1..32 ranked specialists"));
+        }
+        let members = self.select(allowed)?;
+        Ok(Search {
+            members,
+            limit,
+            spec: ToolSpec {
+                name: name.into(),
+                description: description.into(),
+                effect: ToolEffect::Read,
+                parameters: json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":128}},"required":["query"],"additionalProperties":false}),
+            },
+        })
+    }
+
+    /// The compact catalog accepts only the common task input. Use
+    /// AgentBuilder::tools for named members with individual argument schemas.
+    pub fn as_tool(self) -> Result<Specialist> {
+        let placed = self.0.values().any(|s| s.placement.is_some());
+        if self.0.is_empty()
+            || self.0.len() > OFFER
+            || self
+                .0
+                .values()
+                .any(|s| s.input.is_some() || s.placement.is_some() != placed)
+        {
+            return Err(Error::Unavailable(
+                "catalog requires named text-task specialists",
+            ));
+        }
+        let mut description = String::from("Delegate one task:");
+        for (name, s) in &self.0 {
+            description.push_str(&format!("\n{name}: {}", s.spec.description));
+            if description.len() > 8192 {
+                return Err(Error::Limit("catalog description exceeds Tool budget"));
+            }
+        }
+        let parameters = json!({"type":"object","properties":{"agent":{"type":"string","enum":self.0.keys().collect::<Vec<_>>()},"task":{"type":"string","minLength":1}},"required":["agent","task"],"additionalProperties":false});
+        Specialist::new(
+            "delegate",
+            &description,
+            Target::Catalog(Arc::new(self.0)),
+            parameters,
+        )
+    }
+}
+impl IntoIterator for Agents {
+    type Item = Specialist;
+    type IntoIter = std::collections::btree_map::IntoValues<String, Specialist>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_values()
+    }
+}
+
+struct Search {
+    members: Agents,
+    limit: usize,
+    spec: ToolSpec,
+}
+
+impl Tool for Search {
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+    fn validate(&self, args: &Value) -> Result<()> {
+        if args.as_object().is_some_and(|o| o.len() == 1)
+            && args["query"]
+                .as_str()
+                .is_some_and(|q| !q.trim().is_empty() && q.len() <= 128)
+        {
+            Ok(())
+        } else {
+            Err(ARGUMENTS)
+        }
+    }
+    fn execute<'a>(&'a self, ctx: ToolContext, args: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async move {
+            ctx.check_cancellation()?;
+            self.validate(args)?;
+            let query = args["query"].as_str().ok_or(ARGUMENTS)?.trim();
+            let ranked = self.members.top(self.limit, |s| {
+                if s.name == query {
+                    Some(3)
+                } else if s.name.contains(query) {
+                    Some(2)
+                } else if s.description.contains(query) {
+                    Some(1)
+                } else {
+                    None
+                }
+            })?;
+            let mut rows = Vec::with_capacity(ranked.len());
+            for member in ranked {
+                member.check_disclosure()?;
+                rows.push(json!({"name":member.spec.name,"description":member.spec.description}));
+            }
+            let output = ToolOutput::text(Value::Array(rows).to_string());
+            output.require_exact(ctx.result_budget_bytes)?;
+            ctx.check_cancellation()?;
+            Ok(output)
+        })
+    }
+}

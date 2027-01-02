@@ -268,7 +268,8 @@ mod tests {
         let temp = Temp::new();
         let provider = Arc::new(crate::UnconfiguredProvider);
         let make_agent = || {
-            let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
+            let mut agent = Agent::builder()
+                .model(provider.clone(), AgentOptions::new("fixture", "model"))
                 .build()
                 .unwrap();
             agent.register_host_tool(Arc::new(RemoteBashTool)).unwrap();

@@ -28,7 +28,12 @@ impl<'a> ModelIntent<'a> {
             source: options,
             #[cfg(feature = "prompt-image")]
             controls: options.has_input_parts().then(|| TurnOptions {
-                generation: options.generation.clone(),
+                // A timed take can include private coordinates and samples.
+                generation: if options.is_live() {
+                    None
+                } else {
+                    options.generation.clone()
+                },
                 #[cfg(feature = "structured-output")]
                 output_schema: options.output_schema.clone(),
                 output: options.output,
@@ -188,6 +193,12 @@ impl<'a> ModelRequest<'a> {
     pub fn model(&self) -> &'a str {
         self.model
     }
+    /// Timed data is available only to the admitted finite adapter.
+    #[cfg(feature = "realtime")]
+    pub fn timeline(&self) -> Option<&'a crate::realtime::Timeline> {
+        self.options.generation().ok().flatten()
+    }
+
     pub fn messages(&self) -> &'a [Message] {
         self.messages
     }

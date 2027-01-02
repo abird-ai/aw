@@ -1,5 +1,5 @@
 use aw::{agent_jobs, headless};
-use aw_agent_core::{AgentEvent, CancellationToken, Error, Result, Turn};
+use aw_agent_core::{AgentEvent, CancellationToken, Error, Result, TurnRecord as Turn};
 #[cfg(feature = "client")]
 use aw_control::AgentRef;
 use aw_host::Control;

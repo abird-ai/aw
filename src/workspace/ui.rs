@@ -106,7 +106,7 @@ Dashboard: /dashboard shows the latest Agent report. In Activity press w for Now
 Files: f Touched / All files · c check edits (Linux, matching Agent folder) · / filter · t list/tree. Local prompts only. In an observed File: a Activity · Esc Back.
 Sessions: / search · t list/tree · o inspect branch · Space select · Delete archive · r recent tabs · a Archive. In Archive, Delete restores. Esc returns to Sessions. Use F1 → #automation for automated work.
 F1 → & searches relatives. Ctrl+O inspects; Enter focuses or resumes. In a local read-only tab, & follows its family and Esc goes back.
-Saved Agent: /queue KEY TEXT saves without sending. /pending lists IDs and revisions for edit, move, pull, drop and run-id. Pull returns unsent text; // quotes a literal leading slash. F1 → Recover Draft if a newer draft exists.
+Saved Agent: /queue KEY TEXT saves without sending. /pending lists IDs and revisions for edit, move, pull, drop and run-id. Pull saves an unsent Agent draft. /pending saved ID REV reopens it; // quotes a literal leading slash. F1 → Recover Draft if a newer draft exists.
 Type / in the Agent composer for agent/session commands. Use Ctrl+Shift+P or F1 for the workspace command palette. Ordinary keys stay with an embedded terminal when it has focus, except those explicit global UI chords.
 ";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,0 +1,312 @@
+#![cfg(any(feature = "sqlite", all(unix, feature = "postgres")))]
+#[cfg(all(unix, feature = "postgres"))]
+mod support;
+
+use aw_agent_core::{
+    AccountOwner, BillingOwner, CredentialCustody, InvocationContext, InvocationIdentity,
+    InvocationScope, InvocationStart, PrincipalId,
+};
+use aw_store::api::admission::{AdmissionStatus, Intent, Namespace, Writer};
+
+fn operation() -> Intent {
+    let actor = PrincipalId::new("owner").unwrap();
+    let writer = Writer::new(
+        Namespace::new("test", "accounts").unwrap(),
+        actor.clone(),
+        5,
+    )
+    .unwrap();
+    let identity = InvocationIdentity {
+        actor: actor.clone(),
+        account_id: "test".into(),
+        account_owner: AccountOwner::User(actor.clone()),
+        payer: BillingOwner::User(actor),
+        credential_custody: CredentialCustody::UserDevice("local".into()),
+        credential_version: None,
+        inference_executor: "local".into(),
+        model: "m".into(),
+        grant_revision: 1,
+    };
+    let scope = InvocationScope {
+        session_id: "s".into(),
+        branch_id: "b".into(),
+    };
+    let context = InvocationContext {
+        purpose: Default::default(),
+        scope: Some(scope.clone()),
+        turn_id: 2,
+        ordinal: 1,
+        identity: identity.clone(),
+    };
+    let intent = Intent::new(
+        &writer,
+        "op",
+        [11; 32],
+        &context,
+        InvocationStart::new(1, identity, None).unwrap(),
+    )
+    .unwrap();
+    intent.check(&writer, &scope, 2, &[]).unwrap();
+    assert!(intent.check(&writer, &scope, 3, &[]).is_err());
+    intent
+}
+
+// Fixture only: the application owns these relations, constraints and grants.
+const APP:&str="
+CREATE TABLE aw_writers(store_id text,tenant text,principal text,generation bigint,enabled boolean,
+    PRIMARY KEY(store_id,tenant,principal));
+INSERT INTO aw_writers VALUES('test','accounts','owner',5,true);
+CREATE TABLE aw_invocations(store_id text,tenant text,principal text,generation bigint,operation text,reservation text,
+    session_id text,branch_id text,turn_id bigint,ordinal integer,request bytea,intent bytea,admitted boolean NOT NULL DEFAULT false,
+    PRIMARY KEY(store_id,tenant,operation),UNIQUE(store_id,tenant,session_id,branch_id,turn_id,ordinal));
+CREATE TABLE workflow(operation text PRIMARY KEY);";
+const RESERVE:&str="INSERT INTO aw_invocations VALUES('test','accounts','owner',5,'op','r','s','b',2,1,$1,$2,false)";
+const LINK: &str = "INSERT INTO workflow VALUES('op')";
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_borrows_only_the_current_application_transaction() {
+    use rusqlite::{params, Connection, TransactionBehavior};
+    let op = operation();
+    let store = aw_store::EmbeddedSqlite::new(op.writer().namespace().clone());
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(APP).unwrap();
+    db.pragma_update(None, "user_version", 712).unwrap();
+    for commit in [false, true] {
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(RESERVE, params![op.request(), op.entry()])
+            .unwrap();
+        let pending = store.in_transaction(&tx);
+        assert!(pending.admit(&op, "wrong").is_err());
+        pending.admit(&op, "r").unwrap();
+        assert!(pending.admit(&op, "r").is_err());
+        tx.execute(LINK, []).unwrap();
+        if commit {
+            tx.commit().unwrap()
+        } else {
+            tx.rollback().unwrap()
+        }
+        for table in ["aw_invocations", "workflow"] {
+            assert_eq!(
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                i64::from(commit)
+            );
+        }
+    }
+    let tx = db.transaction().unwrap();
+    assert_eq!(
+        store.in_transaction(&tx).status(&op, "r").unwrap(),
+        AdmissionStatus::Admitted
+    );
+    tx.execute_batch("UPDATE aw_writers SET generation=6")
+        .unwrap();
+    assert!(store.in_transaction(&tx).status(&op, "r").is_err());
+    tx.commit().unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        712
+    );
+}
+
+#[cfg(all(feature = "postgres", unix))]
+#[tokio::test]
+#[ignore = "requires an explicitly provisioned private disposable PostgreSQL cluster"]
+async fn postgres_borrows_and_reconciles_across_two_instances() {
+    use aw_store::{
+        postgres::{driver::NoTls, Config, Manager, Pool},
+        Postgres,
+    };
+    let socket = std::path::PathBuf::from(
+        std::env::var_os("AW_TEST_POSTGRES_SOCKET").expect("private PostgreSQL fixture"),
+    );
+    assert!(
+        socket.is_absolute()
+            && socket
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("aw-pg-test.")
+    );
+    let mut cfg = Config::new();
+    cfg.host_path(&socket).user("fixture").dbname("postgres");
+    let pool = Pool::builder(Manager::new(cfg.clone(), NoTls))
+        .max_size(3)
+        .build()
+        .unwrap();
+    let mut client = pool.get().await.unwrap();
+    assert_eq!(
+        client
+            .query_one("SHOW data_directory", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        socket.join("data").to_str().unwrap()
+    );
+    client
+        .batch_execute("CREATE SCHEMA aw; SET search_path=aw,pg_catalog")
+        .await
+        .unwrap();
+    client.batch_execute(APP).await.unwrap();
+    client.batch_execute("
+        INSERT INTO aw_writers VALUES('test','accounts','local',5,true);
+        CREATE TABLE aw_sessions(store_id text,tenant text,principal text NOT NULL,session_id text,
+            created_at bigint NOT NULL,updated_at bigint NOT NULL,info bytea NOT NULL,active text,active_generation bigint,
+            next_turn bigint NOT NULL DEFAULT 1,review boolean NOT NULL DEFAULT false,PRIMARY KEY(store_id,tenant,session_id));
+        CREATE TABLE aw_facts(store_id text,tenant text,session_id text,turn_id bigint,step integer,kind text NOT NULL,
+            fact bytea NOT NULL,PRIMARY KEY(store_id,tenant,session_id,turn_id,step),
+            FOREIGN KEY(store_id,tenant,session_id) REFERENCES aw_sessions);
+        SET search_path=pg_catalog;").await.unwrap();
+    let op = operation();
+    let namespace = op.writer().namespace().clone();
+    let store = Postgres::from_pool(pool.clone(), namespace.clone())
+        .schema("aw")
+        .open()
+        .await
+        .unwrap();
+    let peer = Postgres::connect(cfg, namespace).await.unwrap();
+    assert!(
+        Postgres::from_pool(pool.clone(), Namespace::new("test", "other").unwrap())
+            .open()
+            .await
+            .is_err()
+    );
+    let local = PrincipalId::new("local").unwrap();
+    let writer = Writer::new(op.writer().namespace().clone(), local, 5).unwrap();
+    let sessions = store.sessions(&writer).unwrap();
+    let remote = peer.sessions(&writer).unwrap();
+    let branch = sessions
+        .create("Fixture", support::binding(&socket))
+        .await
+        .unwrap();
+    let id = branch.view().session.id.clone();
+    let stale = remote.open(&id, "main").await.unwrap();
+    support::drive(branch).await;
+    let reopened = remote.open(&id, "main").await.unwrap();
+    assert_eq!(reopened.view().history.turns[0].answer, "kept");
+    assert_eq!(reopened.view().history.turns[0].invocations.len(), 1);
+    assert_eq!(remote.list(None, 1).await.unwrap().items[0].id, id);
+    let aw_agent_core::SessionJournal::Recorded(_, stale) = stale.journal() else {
+        unreachable!()
+    };
+    let mut detached = reopened.view().history.turns[0].clone();
+    detached.id = 2;
+    detached.prompt = "race".into();
+    let identity = reopened.view().history.turns[0].invocations[0]
+        .identity
+        .clone();
+    let input = |turn_id| {
+        aw_agent_core::TurnStart {
+            turn_id,
+            identity: identity.clone(),
+            prompt: "race".into(),
+        }
+        .into()
+    };
+    assert!(stale.begin(input(1)).await.is_err());
+    assert!(store
+        .sessions(op.writer())
+        .unwrap()
+        .open(&id, "main")
+        .await
+        .is_err());
+    let other = sessions.open(&id, "main").await.unwrap();
+    let aw_agent_core::SessionJournal::Recorded(_, first) = reopened.journal() else {
+        unreachable!()
+    };
+    let aw_agent_core::SessionJournal::Recorded(_, second) = other.journal() else {
+        unreachable!()
+    };
+    let (left, right) = tokio::join!(first.begin(input(2)), second.begin(input(2)));
+    assert_ne!(left.is_ok(), right.is_ok());
+    assert!(
+        sessions
+            .open(&id, "main")
+            .await
+            .unwrap()
+            .view()
+            .history
+            .needs_reconciliation
+    );
+    let winner = if left.is_ok() { first } else { second };
+    let receipt = detached.invocations[0].clone();
+    winner
+        .start_invocation(
+            2,
+            InvocationStart::new(1, identity.clone(), receipt.tool_declarations).unwrap(),
+        )
+        .await
+        .unwrap()
+        .require_commit()
+        .unwrap();
+    client
+        .batch_execute("SET search_path=aw,pg_catalog")
+        .await
+        .unwrap();
+    for commit in [false, true] {
+        let mut tx = client.transaction().await.unwrap();
+        tx.execute(RESERVE, &[&op.request(), &op.entry()])
+            .await
+            .unwrap();
+        let mut aw = store.in_transaction(&mut tx);
+        assert!(aw.admit(&op, "wrong").await.is_err());
+        aw.admit(&op, "r").await.unwrap();
+        tx.execute(LINK, &[]).await.unwrap();
+        if commit {
+            tx.commit().await.unwrap()
+        } else {
+            tx.rollback().await.unwrap()
+        }
+        for table in ["aw_invocations", "workflow"] {
+            assert_eq!(
+                client
+                    .query_one(&format!("SELECT count(*) FROM aw.{table}"), &[])
+                    .await
+                    .unwrap()
+                    .get::<_, i64>(0),
+                i64::from(commit)
+            );
+        }
+    }
+    // Discard the response. A second service inspects rather than dispatching.
+    assert_eq!(
+        peer.status(&op, "r").await.unwrap(),
+        AdmissionStatus::Admitted
+    );
+    let mut tx = client.transaction().await.unwrap();
+    assert!(peer.in_transaction(&mut tx).admit(&op, "r").await.is_err());
+    tx.rollback().await.unwrap();
+    client
+        .execute("UPDATE aw.aw_writers SET generation=6", &[])
+        .await
+        .unwrap();
+    assert!(store.status(&op, "r").await.is_err());
+    assert!(sessions.open(&id, "main").await.is_err());
+    winner
+        .append(
+            2,
+            aw_agent_core::JournalEntry::InvocationFinished { record: receipt },
+        )
+        .await
+        .unwrap();
+    assert!(winner.finish(detached.into()).await.is_err());
+    assert_eq!(client.query_one("SELECT count(*) FROM aw.aw_facts WHERE session_id=$1 AND kind='detached' AND turn_id=2",&[&id])
+        .await.unwrap().get::<_,i64>(0),1);
+    let successor = Writer::new(writer.namespace().clone(), writer.principal().clone(), 6).unwrap();
+    let blocked = peer
+        .sessions(&successor)
+        .unwrap()
+        .open(&id, "main")
+        .await
+        .unwrap();
+    assert_eq!(blocked.view().history.turns.len(), 1);
+    assert!(blocked.view().history.needs_reconciliation);
+    assert!(winner
+        .start_invocation(2, InvocationStart::new(2, identity, None).unwrap())
+        .await
+        .is_err());
+}

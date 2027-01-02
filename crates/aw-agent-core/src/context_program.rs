@@ -989,16 +989,16 @@ mod tests {
             let entered = Arc::new(Notify::new());
             let mut options = AgentOptions::new("personal", "model");
             options.request_timeout = Duration::from_millis(30);
-            let mut agent =
-                Agent::builder(Arc::new(UnusedProvider(provider_calls.clone())), options)
-                    .context_program(Program {
-                        wait: case >= 3,
-                        calls: calls.clone(),
-                        dropped: dropped.clone(),
-                        entered: entered.clone(),
-                    })
-                    .build()
-                    .unwrap();
+            let mut agent = Agent::builder()
+                .model(Arc::new(UnusedProvider(provider_calls.clone())), options)
+                .context_program(Program {
+                    wait: case >= 3,
+                    calls: calls.clone(),
+                    dropped: dropped.clone(),
+                    entered: entered.clone(),
+                })
+                .build()
+                .unwrap();
             agent
                 .load_history(
                     HistoryState::default(),
@@ -1012,10 +1012,11 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             let result = if case == 4 {
                 agent
-                    .prompt("original", async { entered.notified().await }, |_| Ok(()))
+                    .prompt("original")
+                    .cancel_when(async { entered.notified().await })
                     .await
             } else {
-                agent.prompt("original", pending::<()>(), |_| Ok(())).await
+                agent.prompt("original").await
             };
             match case {
                 0 => assert!(matches!(

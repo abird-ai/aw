@@ -12,12 +12,9 @@ use aw_agent_core::{
     ToolEffect, ToolFuture, ToolSpec, TurnOptions, Usage,
 };
 use serde_json::Value;
-use std::{
-    future::pending,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 #[derive(Default)]
 struct ProviderFixture {
@@ -189,7 +186,7 @@ fn agent(
     });
     let mut options = AgentOptions::new("p", "m");
     options.retry = aw_agent_core::PreDispatchRetryPolicy::new(retries).unwrap();
-    let mut host = Agent::builder(provider, options).build().unwrap();
+    let mut host = Agent::builder().model(provider, options).build().unwrap();
     host.load_history(
         aw_agent_core::HistoryState::default(),
         Some(Arc::new(Journal(audit.clone(), false))),
@@ -210,7 +207,7 @@ async fn planned_attempts_are_opt_in_and_uncertain_admission_never_dispatches() 
         assert!(host
             .load_history_with_requests(HistoryState::default(), Arc::new(Journal::default()))
             .is_err());
-        let turn = host.prompt(prompt, pending(), |_| Ok(())).await?;
+        let turn = host.prompt(prompt).await?.into_record();
         let log = audit.lock().unwrap().clone();
         assert_eq!(log[1], format!("plan:1:{prompt}"));
         assert!(!log.iter().any(|s| s.starts_with("start:")));
@@ -223,7 +220,7 @@ async fn planned_attempts_are_opt_in_and_uncertain_admission_never_dispatches() 
             assert!(log.iter().any(|s| s == "plan:2:hello"));
             assert_eq!(count.load(Ordering::SeqCst), 2);
             host.load_history(HistoryState::default(), Some(journal))?;
-            host.prompt("plain", pending(), |_| Ok(())).await?;
+            host.prompt("plain").await?.into_record();
             assert!(audit.lock().unwrap().iter().any(|s| s == "start:1"));
         }
     }
@@ -238,9 +235,8 @@ async fn generation_override_is_not_accepted_by_a_journal() {
     let mixed = Generate::text("no").output(OutputSpec::allow([ContentType::Image]));
     for submission in [request.generate("no"), mixed] {
         assert!(durable
-            .generate(submission, pending(), |_| panic!(
-                "no event before admission"
-            ))
+            .generate(submission)
+            .on_event(|_| panic!("no event before admission"))
             .await
             .is_err());
     }
@@ -269,7 +265,9 @@ impl Tool for Status {
 #[test]
 fn revocation_in_protocol_check_stops_before_model_metadata() -> Result<()> {
     let provider = Arc::new(ProviderFixture::default());
-    let live = Agent::builder(provider.clone(), AgentOptions::new("p", "m")).build()?;
+    let live = Agent::builder()
+        .model(provider.clone(), AgentOptions::new("p", "m"))
+        .build()?;
     let selected = live.default_selection()?;
     assert!(matches!(
         selected.supports_tools(),
@@ -296,20 +294,38 @@ async fn generation_override_retries_without_metadata_until_tools_are_visible() 
     });
     let mut options = AgentOptions::new("p", "m");
     options.retry = aw_agent_core::PreDispatchRetryPolicy::new(1)?;
-    let mut live = Agent::builder(provider.clone(), options).build()?;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let prepare = seen.clone();
+    let handlers = aw_agent_core::Hooks::new().before(
+        aw_agent_core::hooks::model::prepare(),
+        move |cx, attempt| {
+            prepare
+                .lock()
+                .unwrap()
+                .push((cx.turn_id(), attempt.ordinal));
+            Ok(cx.next())
+        },
+    );
+    let mut live = Agent::builder()
+        .model(provider.clone(), options)
+        .hooks(handlers)?
+        .build()?;
     let turn = live
-        .generate(request.generate("hello"), pending(), |_| {})
+        .generate(request.generate("hello"))
         .await?
-        .into_turn();
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(provider.attempts.load(Ordering::SeqCst), 2);
     assert_eq!(provider.metadata_reads.load(Ordering::SeqCst), 0);
 
+    assert_eq!(&*seen.lock().unwrap(), &[(1, 1), (1, 2)]);
     live.register_host_tool(Arc::new(Status))?;
     assert_eq!(live.tool_specs().len(), 1);
     let result = live
-        .generate(request.generate("status"), pending(), |event| {
+        .generate(request.generate("status"))
+        .on_event(|event| {
             assert!(!matches!(event, AgentEvent::Started { .. }));
+            Ok(())
         })
         .await;
     assert!(matches!(
@@ -323,7 +339,7 @@ async fn generation_override_retries_without_metadata_until_tools_are_visible() 
 #[tokio::test]
 async fn user_opted_pre_dispatch_attempts_are_individually_journaled_and_bound() {
     let (mut host, count, history) = agent(2, false, false, 2);
-    let turn = host.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    let turn = host.prompt("hello").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(turn.answer, "complete");
     assert_eq!(count.load(Ordering::SeqCst), 3);
@@ -397,15 +413,20 @@ async fn cancelling_backoff_never_starts_the_next_attempt() -> Result<()> {
         initial_delay_ms: 60_000,
     })?;
     let cancel = aw_agent_core::CancellationToken::new();
-    let run = host.prompt("hello", cancel.cancelled(), |event| {
-        if matches!(event, AgentEvent::InvocationFinished { .. }) {
-            cancel.cancel();
-        }
-        Ok(())
-    });
+    let run = host
+        .prompt("hello")
+        .cancel_when(cancel.cancelled())
+        .on_output(|event| {
+            if matches!(event, AgentEvent::InvocationFinished { .. }) {
+                cancel.cancel();
+            }
+            Ok(())
+        })
+        .into_future();
     let turn = tokio::time::timeout(std::time::Duration::from_secs(2), run)
         .await
-        .expect("long backoff must be interruptible")?;
+        .expect("long backoff must be interruptible")?
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Cancelled);
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -418,12 +439,12 @@ async fn cancelling_backoff_never_starts_the_next_attempt() -> Result<()> {
 #[tokio::test]
 async fn default_retry_off_and_after_exhaustion_are_not_silent() {
     let (mut host, count, _) = agent(2, false, false, 0);
-    let turn = host.prompt("x", pending(), |_| Ok(())).await.unwrap();
+    let turn = host.prompt("x").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Failed);
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(turn.invocations.len(), 1);
     let (mut host, count, _) = agent(3, false, false, 1);
-    let turn = host.prompt("x", pending(), |_| Ok(())).await.unwrap();
+    let turn = host.prompt("x").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Failed);
     assert_eq!(count.load(Ordering::SeqCst), 2);
     assert_eq!(turn.invocations.len(), 2);
@@ -432,7 +453,7 @@ async fn default_retry_off_and_after_exhaustion_are_not_silent() {
 async fn streaming_fragments_and_ambiguous_transport_never_auto_retry() {
     for (partial, ambiguous) in [(true, false), (false, true), (true, true)] {
         let (mut host, count, _) = agent(4, partial, ambiguous, 2);
-        let turn = host.prompt("x", pending(), |_| Ok(())).await.unwrap();
+        let turn = host.prompt("x").await.unwrap().into_record();
         assert_eq!(turn.outcome, Outcome::Failed);
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert_eq!(turn.invocations.len(), 1);
@@ -446,3 +467,4 @@ async fn streaming_fragments_and_ambiguous_transport_never_auto_retry() {
         }
     }
 }
+use std::future::IntoFuture;

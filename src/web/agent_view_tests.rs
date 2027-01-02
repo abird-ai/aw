@@ -56,7 +56,7 @@ fn read_fixture_with_storage(durable: bool) -> ReadFixture {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut options = AgentOptions::new("ollama", "test-model");
     options.system_prompt = settings.system_prompt.clone();
-    let agent = Agent::builder(Arc::new(Echo(calls.clone())), options)
+    let agent = Agent::builder().model(Arc::new(Echo(calls.clone())), options)
         .account(
             aw_agent_core::AccountDescriptor::personal(
                 "ollama",
@@ -475,7 +475,7 @@ async fn first_prompt_admits_original_unsaved_target_and_retries_without_another
     };
     let mut options = AgentOptions::new("ollama", "test-model");
     options.system_prompt = local.settings.system_prompt.clone();
-    let restarted_agent = Agent::builder(Arc::new(Echo(f.calls.clone())), options)
+    let restarted_agent = Agent::builder().model(Arc::new(Echo(f.calls.clone())), options)
         .account(
             aw_agent_core::AccountDescriptor::personal(
                 "ollama",

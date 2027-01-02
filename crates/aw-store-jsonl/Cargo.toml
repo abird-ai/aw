@@ -7,6 +7,9 @@ publish = false
 license = "MIT"
 description = "Append-only single-user JSONL session backend for aw"
 
+[features]
+blocking = ["aw-store-api/blocking"]
+
 [dependencies]
 aw-agent-core = { path = "../aw-agent-core", version = "=0.17.0" }
 aw-store-api = { path = "../aw-store-api", version = "=0.17.0" }

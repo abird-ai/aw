@@ -92,7 +92,7 @@ impl crate::headless::Driver for AttachedDriver {
         _: String,
         _: CancellationToken,
         _: &mut (dyn FnMut(&aw_agent_core::AgentEvent) -> Result<()> + Send),
-    ) -> Result<aw_agent_core::Turn> {
+    ) -> Result<aw_agent_core::TurnRecord> {
         Err(Error::Denied("fixture exposes original typed control only"))
     }
 
@@ -108,7 +108,7 @@ impl crate::headless::Driver for AttachedDriver {
         }
     }
 
-    fn turns(&self) -> &[aw_agent_core::Turn] {
+    fn turns(&self) -> &[aw_agent_core::TurnRecord] {
         &[]
     }
 
@@ -278,7 +278,8 @@ async fn original_root_driver_coalesces_wakes_and_detaches_without_cancelling_wo
         models: models.clone(),
     });
     let load_agent = || {
-        let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
+        let mut agent = Agent::builder()
+            .model(provider.clone(), AgentOptions::new("fixture", "model"))
             .hook(NativePromptHook {
                 name: "host",
                 prefix: "",

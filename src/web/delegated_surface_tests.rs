@@ -9,7 +9,7 @@ fn persistent_surface_app(
 ) {
     let root = SurfaceFixture::new();
     let calls = Arc::new(AtomicUsize::new(0));
-    let agent = Agent::builder(
+    let agent = Agent::builder().model(
         Arc::new(Echo(calls.clone())),
         AgentOptions::new("fixture", "test-model"),
     )

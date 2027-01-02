@@ -3,13 +3,14 @@
 use crate::tool::{CapturedToolGrant, ToolBindingAuthority};
 use crate::{
     Agent, CancellationToken, Error, HistoryState, JournalFuture, Result, Tool, ToolCall,
-    ToolContext, ToolOutput, ToolSpec, Turn,
+    ToolContext, ToolOutput, ToolSpec, TurnRecord as Turn,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 
 mod guest;
+pub use crate::agent::specialist::WithSpecialists;
 pub use guest::serve;
 
 /// Trusted launch policy. Each open must allocate a private lease, not a
@@ -275,6 +276,7 @@ pub(crate) struct Residence {
 /// These borrows are constructed after intent ACK and never leave the owner.
 pub(crate) enum Dispatch<'call, 'turn> {
     Ordinary,
+    Specialist(crate::ToolFuture<'call>),
     Write(Box<crate::NativeToolCall<'call>>),
     Authored(&'call mut crate::NativeReadPort<'turn>),
 }
@@ -447,6 +449,21 @@ impl Residence {
             }
             recheck(&ctx)?;
             let value = match port {
+                Dispatch::Specialist(child) => {
+                    if !arguments.is_null() {
+                        return Err(UNEXPECTED);
+                    }
+                    // Only the prepared owner call may produce the factual
+                    // result. The guest acknowledges it, never replaces it.
+                    let output = child.await?;
+                    self.send(&Response::Effect(Value::Null)).await?;
+                    return match self.next().await? {
+                        Request::Result(Some(ack)) if ack == ToolOutput::text("received") => {
+                            Ok(output)
+                        }
+                        _ => Err(UNEXPECTED),
+                    };
+                }
                 Dispatch::Write(write) => {
                     tool.worker_write(*write, &call.arguments, &arguments)
                         .await?

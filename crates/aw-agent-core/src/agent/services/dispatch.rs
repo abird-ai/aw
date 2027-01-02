@@ -139,6 +139,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     );
                     self.turn.context_messages.push(steering.clone());
                     self.messages.push(steering);
+                    agent.batch_finished(id, round + 1, batch.len());
                     self.admitted = None;
                     return Ok(Step::Superseded);
                 }
@@ -488,6 +489,9 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                             },
                         );
                     }
+                    if cursor + wave_size == batch.len() {
+                        agent.batch_finished(id, round + 1, batch.len());
+                    }
                     return Err(error);
                 }
             };
@@ -507,7 +511,25 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     ToolStatus::Succeeded
                 };
                 self.turn.tool_records[index].output = Some(output.clone());
-                if let Some(j) = &agent.journal {
+                if let Some(exchange) = self
+                    .exchange
+                    .as_mut()
+                    .filter(|_| cursor + ordinal + 1 == batch.len())
+                {
+                    exchange
+                        .complete(
+                            exchange::ReadCut {
+                                agent,
+                                prefix: &self.turn,
+                                messages: &self.messages,
+                                segment: self.journaled_authority_segment.as_ref(),
+                                declarations: self.tool_declarations,
+                                answer_limit: self.answer_limit,
+                            },
+                            wave_start,
+                        )
+                        .await?;
+                } else if let Some(j) = &agent.journal {
                     controlled(
                         j.append(
                             id,
@@ -522,6 +544,9 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 }
                 self.portable_trace
                     .push(portable_step(self.machine.wave_receipt_recorded())?);
+            }
+            if cursor + wave_size == batch.len() {
+                agent.batch_finished(id, round + 1, batch.len());
             }
             // Only after all receipts are persisted may ordered
             // post-tool hooks and model-visible outputs be exposed.
@@ -618,7 +643,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                         approval,
                         &mut self.selection_reader,
                         invocation_context,
-                        &call,
+                        (&call, first),
                         revision,
                         result_budget,
                     ),
@@ -762,6 +787,22 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                         if let tool::NativeDispatch::Component(component) = &dispatch {
                             return component.execute(context, &call.arguments).await;
                         }
+                        if let tool::NativeDispatch::Specialist(plan) = &dispatch {
+                            let family = self.family.as_ref().ok_or(UNEXPECTED)?;
+                            if let Some(worker) = &mut self.residence {
+                                let child = plan.invoke(agent, context.clone(), family);
+                                return worker
+                                    .execute(
+                                        &agent.binding_authority,
+                                        tool.as_ref(),
+                                        context,
+                                        &call,
+                                        resident::Dispatch::Specialist(child),
+                                    )
+                                    .await;
+                            }
+                            return plan.invoke(agent, context, family).await;
+                        }
                         let write = reviewed.is_some()
                             || (context.effect == ToolEffect::Write
                                 && agent
@@ -830,7 +871,22 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                         ToolStatus::Succeeded
                     };
                     self.turn.tool_records[index].output = Some(output.clone());
-                    if let Some(j) = &agent.journal {
+                    if let Some(exchange) = self.exchange.as_mut().filter(|_| cursor == batch.len())
+                    {
+                        exchange
+                            .complete(
+                                exchange::ReadCut {
+                                    agent,
+                                    prefix: &self.turn,
+                                    messages: &self.messages,
+                                    segment: self.journaled_authority_segment.as_ref(),
+                                    declarations: self.tool_declarations,
+                                    answer_limit: self.answer_limit,
+                                },
+                                index,
+                            )
+                            .await?;
+                    } else if let Some(j) = &agent.journal {
                         j.append(
                             id,
                             JournalEntry::ToolFinished {
@@ -849,6 +905,24 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                             record: self.turn.tool_records[index].clone(),
                         },
                     );
+                    if cursor == batch.len() {
+                        agent.batch_finished(id, round + 1, batch.len());
+                    }
+                    if matches!(dispatch, tool::NativeDispatch::Specialist(_)) {
+                        if let Some(handlers) = agent.lifecycle().filter(|r| r.accepts_children()) {
+                            controlled(
+                                access.check(&mut self.selection_reader),
+                                cancel.as_mut(),
+                                deadline,
+                            )
+                            .await?;
+                            access.check_tool(&call.name, revision)?;
+                            handlers.accept_child(
+                                HookContext::new(id, &self.identity),
+                                &output.content,
+                            )?;
+                        }
+                    }
                     let public = controlled(
                         access.project_result(
                             &mut self.selection_reader,
@@ -889,6 +963,9 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                             record: self.turn.tool_records[index].clone(),
                         },
                     );
+                    if cursor == batch.len() {
+                        agent.batch_finished(id, round + 1, batch.len());
+                    }
                     return Err(e);
                 }
             }

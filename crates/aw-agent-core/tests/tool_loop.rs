@@ -116,29 +116,30 @@ fn setup_with_entry(
     if slow && entered.is_none() {
         policy.timeout = Duration::from_millis(5);
     }
-    let a = Agent::builder(
-        Arc::new(Script {
-            calls,
-            requests: requests.clone(),
-        }),
-        AgentOptions::new("p", "m"),
-    )
-    .tool(Counter {
-        count: count.clone(),
-        effect,
-        fail,
-        slow,
-        entered,
-    })
-    .tool_policy(policy)
-    .build()
-    .unwrap();
+    let a = Agent::builder()
+        .model(
+            Arc::new(Script {
+                calls,
+                requests: requests.clone(),
+            }),
+            AgentOptions::new("p", "m"),
+        )
+        .tool(Counter {
+            count: count.clone(),
+            effect,
+            fail,
+            slow,
+            entered,
+        })
+        .tool_policy(policy)
+        .build()
+        .unwrap();
     (a, count, requests)
 }
 #[tokio::test]
 async fn complete_loop_records_tools_and_each_model_invocation() {
     let (mut a, n, requests) = setup(vec![call("c1", "count")], ToolEffect::Read, false, false);
-    let t = a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    let t = a.prompt("hello").await.unwrap().into_record();
     assert_eq!(t.outcome, Outcome::Completed);
     assert_eq!(n.load(Ordering::SeqCst), 1);
     assert_eq!(t.invocations.len(), 2);
@@ -162,12 +163,14 @@ async fn denied_proposal_cannot_introduce_forbidden_tool_history() -> Result<()>
             calls: vec![call("c1", "not_allowed")],
             requests: requests.clone(),
         };
-        let mut agent = Agent::builder(Arc::new(provider), AgentOptions::new("p", "m")).build()?;
+        let mut agent = Agent::builder()
+            .model(Arc::new(provider), AgentOptions::new("p", "m"))
+            .build()?;
         let options = TurnOptions::default().with_generation((limit, required));
         let turn = agent
-            .generate(options.generate("hello"), pending(), |_| {})
+            .generate(options.generate("hello"))
             .await?
-            .into_turn();
+            .into_record();
         assert_eq!(requests.lock().unwrap().len(), rounds);
         assert_eq!(turn.invocations.len(), rounds);
         assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);
@@ -184,7 +187,7 @@ async fn unknown_tool_never_executes() {
         false,
         false,
     );
-    let t = a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    let t = a.prompt("hello").await.unwrap().into_record();
     assert_eq!(t.outcome, Outcome::Completed);
     assert_eq!(t.tool_records.len(), 1);
     assert_eq!(t.tool_records[0].status, ToolStatus::Denied);
@@ -199,7 +202,7 @@ async fn validate_entire_batch_before_first_effect() {
         false,
         false,
     );
-    let turn = a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    let turn = a.prompt("hello").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(n.load(Ordering::SeqCst), 0);
     assert_eq!(turn.tool_records.len(), 2);
@@ -238,7 +241,7 @@ async fn invalid_argument_blocks_before_execute() {
     let mut c = call("c1", "count");
     c.arguments = json!({"value":"bad"});
     let (mut a, n, _) = setup(vec![c], ToolEffect::Write, false, false);
-    a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    a.prompt("hello").await.unwrap().into_record();
     assert_eq!(n.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
@@ -249,13 +252,13 @@ async fn duplicate_ids_block_whole_batch() {
         false,
         false,
     );
-    a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    a.prompt("hello").await.unwrap().into_record();
     assert_eq!(n.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
 async fn tool_error_is_paired_then_model_can_explain() {
     let (mut a, n, r) = setup(vec![call("c", "count")], ToolEffect::Read, true, false);
-    let t = a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    let t = a.prompt("hello").await.unwrap().into_record();
     assert_eq!(n.load(Ordering::SeqCst), 1);
     assert_eq!(t.outcome, Outcome::Completed);
     assert!(r.lock().unwrap()[1][2].content.starts_with("ERROR:"));
@@ -263,13 +266,13 @@ async fn tool_error_is_paired_then_model_can_explain() {
 #[tokio::test]
 async fn interrupted_write_requires_inspection_even_after_reset() {
     let (mut a, n, _) = setup(vec![call("c", "count")], ToolEffect::Write, false, true);
-    let t = a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    let t = a.prompt("hello").await.unwrap().into_record();
     assert_eq!(n.load(Ordering::SeqCst), 1);
     assert!(t.needs_reconciliation);
     assert!(a.retryable_prompt().is_none());
     a.reset().unwrap();
     assert!(a.needs_reconciliation());
-    assert!(a.prompt("new", pending(), |_| Ok(())).await.is_err());
+    assert!(a.prompt("new").await.is_err());
     a.acknowledge_interrupted_tools().unwrap();
     assert!(!a.needs_reconciliation());
 }
@@ -292,7 +295,7 @@ async fn causal_owner_cancels_the_original_agent_and_peer_admission() {
     let binding = authority
         .permitted_binding(&PrincipalId::new("local").unwrap(), "count")
         .unwrap();
-    let run = a.prompt("hello", pending(), |_| Ok(()));
+    let run = a.prompt("hello").into_future();
     tokio::pin!(run);
     let ctx = tokio::select! {
         ctx = entered.recv() => ctx.unwrap(),
@@ -364,7 +367,7 @@ async fn causal_owner_cancels_the_original_agent_and_peer_admission() {
         }),
         Err(Error::Cancelled)
     ));
-    let turn = run.await.unwrap();
+    let turn = run.await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Cancelled);
     assert_eq!(turn.tool_records[0].status, ToolStatus::Interrupted);
     assert!(turn.needs_reconciliation);
@@ -392,7 +395,7 @@ async fn original_tool_context_expires_on_return_and_cancelled_scope_never_dispa
         ExecutionOwnershipScope::from_trusted_host("/causal-test", token.clone()).unwrap(),
     )
     .unwrap();
-    let turn = a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    let turn = a.prompt("hello").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     let ctx = entered.try_recv().unwrap();
     assert!(!token.is_cancelled());
@@ -405,10 +408,7 @@ async fn original_tool_context_expires_on_return_and_cancelled_scope_never_dispa
     ));
 
     token.cancel();
-    assert!(matches!(
-        a.prompt("again", pending(), |_| Ok(())).await,
-        Err(Error::Cancelled)
-    ));
+    assert!(matches!(a.prompt("again").await, Err(Error::Cancelled)));
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(requests.lock().unwrap().len(), 2);
 }
@@ -459,29 +459,27 @@ async fn extension_gate_can_deny_before_effect() {
             &ToolEffect::Write,
         )
         .unwrap();
-    let mut a = Agent::builder(
-        Arc::new(Script {
-            calls: vec![call("x", "count")],
-            requests: Arc::new(Mutex::new(Vec::new())),
-        }),
-        AgentOptions::new("p", "m"),
-    )
-    .tool(Counter {
-        count: count.clone(),
-        effect: ToolEffect::Write,
-        fail: false,
-        slow: false,
-        entered: None,
-    })
-    .tool_policy(policy)
-    .hook(DenyTool)
-    .build()
-    .unwrap();
+    let mut a = Agent::builder()
+        .model(
+            Arc::new(Script {
+                calls: vec![call("x", "count")],
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
+            AgentOptions::new("p", "m"),
+        )
+        .tool(Counter {
+            count: count.clone(),
+            effect: ToolEffect::Write,
+            fail: false,
+            slow: false,
+            entered: None,
+        })
+        .tool_policy(policy)
+        .hook(DenyTool)
+        .build()
+        .unwrap();
     assert_eq!(
-        a.prompt("hello", pending(), |_| Ok(()))
-            .await
-            .unwrap()
-            .outcome,
+        a.prompt("hello").await.unwrap().into_record().outcome,
         Outcome::Completed
     );
     assert_eq!(count.load(Ordering::SeqCst), 0);
@@ -489,23 +487,24 @@ async fn extension_gate_can_deny_before_effect() {
 #[tokio::test]
 async fn no_default_tool_grant() {
     let count = Arc::new(AtomicUsize::new(0));
-    let mut a = Agent::builder(
-        Arc::new(Script {
-            calls: vec![call("x", "count")],
-            requests: Arc::new(Mutex::new(Vec::new())),
-        }),
-        AgentOptions::new("p", "m"),
-    )
-    .tool(Counter {
-        count: count.clone(),
-        effect: ToolEffect::Read,
-        fail: false,
-        slow: false,
-        entered: None,
-    })
-    .build()
-    .unwrap();
-    a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    let mut a = Agent::builder()
+        .model(
+            Arc::new(Script {
+                calls: vec![call("x", "count")],
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
+            AgentOptions::new("p", "m"),
+        )
+        .tool(Counter {
+            count: count.clone(),
+            effect: ToolEffect::Read,
+            fail: false,
+            slow: false,
+            entered: None,
+        })
+        .build()
+        .unwrap();
+    a.prompt("hello").await.unwrap().into_record();
     assert_eq!(count.load(Ordering::SeqCst), 0);
 }
 
@@ -518,3 +517,4 @@ fn tool_result_cannot_smuggle_nested_tool_calls() {
     b.tool_calls = vec![call("y", "count")];
     assert!(validate_messages(&[a, b]).is_err());
 }
+use std::future::IntoFuture;

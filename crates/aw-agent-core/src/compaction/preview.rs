@@ -1,5 +1,5 @@
 use super::{digest, CompactionPolicy, HistoryState};
-use crate::{Error, Outcome, Result, Turn};
+use crate::{Error, Outcome, Result, TurnRecord as Turn};
 
 /// Public attempt fields only: no journal, private continuation or uncut tail.
 pub struct PrefixTurn<'a> {

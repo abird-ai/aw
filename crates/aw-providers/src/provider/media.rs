@@ -286,11 +286,12 @@ mod tests {
         use aw_agent_core::{Agent, AgentOptions, InvocationContext, ModelReply, ToolCall};
         let profile = builtins().remove("ollama").unwrap();
         let http = HttpProvider::new(profile.clone(), Duration::from_secs(1))?;
-        let agent = Agent::builder(
-            std::sync::Arc::new(http),
-            AgentOptions::new("work", "fixture"),
-        )
-        .build()?;
+        let agent = Agent::builder()
+            .model(
+                std::sync::Arc::new(http),
+                AgentOptions::new("work", "fixture"),
+            )
+            .build()?;
         let context = InvocationContext {
             identity: agent.default_selection()?.identity().clone(),
             turn_id: 1,

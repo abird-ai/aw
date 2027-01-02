@@ -34,7 +34,7 @@ pub(super) async fn drive_bound(
     source: &PromptSource,
     cancel: aw::CancellationToken,
     event: impl FnMut(&aw::AgentEvent) -> Result<()> + Send,
-) -> Result<aw_agent_core::Turn> {
+) -> Result<aw_agent_core::TurnRecord> {
     let permit = if let PromptSource::Queued(sent) = source {
         if agent.needs_reconciliation() || cancel.is_cancelled() {
             return Err(Error::Conflict(
@@ -653,23 +653,23 @@ impl Host {
                 ));
                 return Ok(text);
             }
-            [action @ ("pull" | "recover"), id, revision] => (*action, *id, *revision),
+            [action @ ("pull" | "recover" | "saved"), id, revision] => (*action, *id, *revision),
             _ => {
                 return Err(Error::Config(
-                    "/pending pull ID REV, /pending recover ID REV or /pending recover steer|interrupt TURN KEY".into(),
+                    "/pending pull ID REV, /pending saved ID REV, /pending recover ID REV or /pending recover steer|interrupt TURN KEY".into(),
                 ))
             }
         };
         let revision = number(revision)?;
         let handle = &self.stored()?.handle;
         let epoch = self.pending_writer_epoch()?;
-        let text = if action == "recover" {
-            handle.recover_unstarted_input(id, revision, epoch)?
-        } else {
-            handle.pull_pending_input(id, revision, epoch)?
+        let text = match action {
+            "saved" => handle.saved_input_draft(id,revision,epoch)?,
+            "recover" => handle.recover_unstarted_input(id, revision, epoch)?,
+            _ => handle.pull_pending_input(id, revision, epoch)?,
         };
         feedback.line(format_args!(
-            "Pulled {} rev {revision} · unsent draft",
+            "Unsent Agent draft · reopen with /pending saved {} {revision}",
             terminal::safe_text(id)
         ));
         Ok(text)

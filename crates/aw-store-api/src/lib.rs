@@ -4,12 +4,19 @@
 //! network or platform-specific code. Backends declare capabilities explicitly;
 //! callers must not infer authority/durability from a backend name.
 
+pub mod admission;
+pub mod transition;
+pub mod workflow;
+
+#[cfg(feature = "erasure")]
+pub mod erasure;
+
 use aw_agent_core::{
     AgentExecutionBinding, CompactionPlan, HistoryState, PrincipalId, Result, SummaryJournal,
     TurnJournal,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use std::{collections::BTreeSet, future::Future, path::PathBuf, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +85,71 @@ pub struct StoreDescriptor {
     pub name: String,
     pub durable: bool,
     pub capabilities: StoreCapabilities,
+}
+
+/// Keyset in immutable creation order, not a snapshot or an access token.
+/// Reauthorize on every page. A concurrent addition can appear on a later page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionPosition {
+    pub created_at: i64,
+    pub id: String,
+}
+
+impl SessionPosition {
+    pub fn of(session: &SessionInfo) -> Self {
+        Self {
+            created_at: session.created_at,
+            id: session.id.clone(),
+        }
+    }
+    pub fn precedes(&self, session: &SessionInfo) -> bool {
+        (self.created_at, &self.id) < (session.created_at, &session.id)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PageSize(usize);
+impl PageSize {
+    pub fn new(n: usize) -> Result<Self> {
+        if !(1..=128).contains(&n) {
+            return Err(aw_agent_core::Error::Limit(
+                "Session page size must be 1..128",
+            ));
+        }
+        Ok(Self(n))
+    }
+    pub fn get(self) -> usize {
+        self.0
+    }
+}
+
+pub struct SessionPage {
+    pub items: Vec<SessionInfo>,
+    pub next: Option<SessionPosition>,
+}
+impl SessionPage {
+    /// Supply one lookahead row under the same authorized read.
+    pub fn from_ordered(mut items: Vec<SessionInfo>, size: PageSize) -> Result<Self> {
+        if items.len() > size.get() + 1
+            || items
+                .windows(2)
+                .any(|w| (w[0].created_at, &w[0].id) >= (w[1].created_at, &w[1].id))
+        {
+            return Err(aw_agent_core::Error::Storage("invalid Session page"));
+        }
+        let next = (items.len() > size.get()).then(|| SessionPosition::of(&items[size.get() - 1]));
+        items.truncate(size.get());
+        Ok(Self { items, next })
+    }
+}
+
+pub trait SessionListing: StoreBackend {
+    fn page(
+        &self,
+        actor: &PrincipalId,
+        after: Option<&SessionPosition>,
+        size: PageSize,
+    ) -> Result<SessionPage>;
 }
 
 pub trait StoreBackend: Send + Sync {
@@ -232,6 +304,67 @@ pub trait SessionCursor: Send + Sync {
     }
 }
 
+/// One authorized snapshot and the original writer for exactly that branch.
+/// Not serializable; the journal must still fence each admission.
+pub struct OpenedBranch {
+    view: SessionView,
+    owner: Arc<dyn TurnJournal>,
+}
+
+impl OpenedBranch {
+    pub fn new(view: SessionView, owner: Arc<dyn TurnJournal>) -> Result<Self> {
+        let scope = owner
+            .invocation_scope()?
+            .ok_or(aw_agent_core::Error::Denied("missing branch journal scope"))?;
+        if view.session.id != view.branch.session_id
+            || scope.session_id != view.session.id
+            || scope.branch_id != view.branch.id
+            || scope.session_id.is_empty()
+            || scope.branch_id.is_empty()
+        {
+            return Err(aw_agent_core::Error::Conflict(
+                "journal differs from authorized branch",
+            ));
+        }
+        Ok(Self { view, owner })
+    }
+
+    pub fn view(&self) -> &SessionView {
+        &self.view
+    }
+
+    /// Transfer history and its owner together. Never enroll request disclosure.
+    pub fn journal(self) -> aw_agent_core::SessionJournal {
+        aw_agent_core::SessionJournal::Recorded(self.view.history, self.owner)
+    }
+}
+
+/// Static, bounded Session support. The host supplies already scoped access;
+/// implementations recheck the current owner at each I/O boundary.
+pub trait SessionAccess: Sync {
+    fn create(
+        &self,
+        title: &str,
+        binding: SessionBinding,
+    ) -> impl Future<Output = Result<OpenedBranch>> + Send;
+    fn open(
+        &self,
+        session: &str,
+        branch: &str,
+    ) -> impl Future<Output = Result<OpenedBranch>> + Send;
+    fn list(
+        &self,
+        after: Option<&SessionPosition>,
+        limit: usize,
+    ) -> impl Future<Output = Result<SessionPage>> + Send;
+    fn fork(&self, request: &workflow::Fork) -> impl Future<Output = Result<OpenedBranch>> + Send;
+}
+
+/// Blocking owners must reauthorize and compare the exact source inside the write.
+pub trait SessionFork: StoreBackend {
+    fn fork_at(&self, actor: &PrincipalId, request: &workflow::Fork) -> Result<OpenedBranch>;
+}
+
 /// Common single-user session operations. Richer backends expose extra service
 /// APIs separately, guarded by StoreCapabilities.
 pub trait SessionBackend: StoreBackend {
@@ -287,4 +420,28 @@ pub trait SessionBackend: StoreBackend {
         document: PortableSession,
         binding: SessionBinding,
     ) -> Result<(SessionInfo, BranchInfo, Arc<dyn SessionCursor>)>;
+}
+
+/// Submit a bounded local I/O operation. Cancellation detaches the waiter;
+/// already entered writes still require inspection at the original owner.
+#[cfg(feature = "blocking")]
+pub async fn blocking<T: Send + 'static>(
+    op: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    // Bound submitted jobs, including abandoned waiters. Only the worker releases its slot.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let slot = SLOTS
+        .acquire()
+        .await
+        .map_err(|_| aw_agent_core::Error::Unavailable("local storage closing"))?;
+    tokio::runtime::Handle::try_current()
+        .map_err(|_| aw_agent_core::Error::Unavailable("local storage requires a Tokio runtime"))?
+        .spawn_blocking(move || {
+            let _slot = slot;
+            op()
+        })
+        .await
+        .map_err(|_| {
+            aw_agent_core::Error::Storage("storage task lost; inspect original operation")
+        })?
 }

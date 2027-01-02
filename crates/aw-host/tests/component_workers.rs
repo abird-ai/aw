@@ -10,9 +10,7 @@ use aw_host::execution::{
     Child, Children, Execution, Supervisor, Worker,
 };
 use std::{
-    env,
-    future::pending,
-    process,
+    env, process,
     sync::{Arc, Barrier},
     thread,
     time::Duration,
@@ -23,10 +21,14 @@ fn main() -> Result<()> {
     match (args.next().as_deref(), args.next()) {
         (Some("__aw-component-worker-v1"), None) => team::serve(false, handler()),
         (Some("__aw-component-worker-v1-sandboxed"), None) => team::serve(true, handler()),
-        (Some("__aw-agent-group-v1"), None) => agents::serve(false, Arc::new(WorkerImage::new())),
-        (Some("__aw-agent-group-v1-sandboxed"), None) => {
-            agents::serve(true, Arc::new(WorkerImage::new()))
-        }
+        (Some("__aw-agent-group-v1"), None) => agents::serve(
+            false,
+            Arc::new(aw_agent_core::resident::WithSpecialists(WorkerImage::new())),
+        ),
+        (Some("__aw-agent-group-v1-sandboxed"), None) => agents::serve(
+            true,
+            Arc::new(aw_agent_core::resident::WithSpecialists(WorkerImage::new())),
+        ),
         (Some(arg), _) if arg.starts_with("__aw-") => panic!("unexpected worker entry: {arg}"),
         _ => run(),
     }
@@ -144,7 +146,7 @@ impl Provider for PairedEcho {
 }
 
 async fn ask(agent: &mut Agent, prompt: &str, expected: &str) -> Result<()> {
-    let turn = agent.prompt(prompt, pending(), |_| Ok(())).await?;
+    let turn = agent.prompt(prompt).await?.into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.answer, expected);
     Ok(())
@@ -169,7 +171,11 @@ async fn shared_agents(worker: Worker) -> Result<()> {
 
     let group = agents::Group::start(&first, &env::current_exe()?).await?;
     let provider = Arc::new(PairedEcho(tokio::sync::Barrier::new(2)));
-    let build = || Agent::builder(provider.clone(), AgentOptions::new("test", "echo")).build();
+    let build = || {
+        Agent::builder()
+            .model(provider.clone(), AgentOptions::new("test", "echo"))
+            .build()
+    };
     let (mut a, mut b) = (build()?, build()?);
     group.bind(&first, &mut a)?;
     group.bind(&second, &mut b)?;
@@ -184,17 +190,168 @@ async fn shared_agents(worker: Worker) -> Result<()> {
     let resume = async {
         let cancel = CancellationToken::new();
         let turn = a
-            .prompt("abandoned", cancel.cancelled(), |event| {
+            .prompt("abandoned")
+            .cancel_when(cancel.cancelled())
+            .on_output(|event| {
                 if matches!(event, AgentEvent::Started { .. }) {
                     cancel.cancel();
                 }
                 Ok(())
             })
-            .await?;
+            .await?
+            .into_record();
         assert_eq!(turn.outcome, Outcome::Cancelled);
         ask(&mut a, "a2", "a1 a2").await
     };
     tokio::try_join!(resume, ask(&mut b, "b2", "b1 b2"))?;
+    Ok(())
+}
+
+struct Delegate;
+impl Provider for Delegate {
+    fn preflight(
+        &self,
+        intent: aw_agent_core::ModelIntent<'_>,
+    ) -> Result<aw_agent_core::RequestSupport> {
+        intent.text(true)
+    }
+    fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
+        Box::pin(async move {
+            call.revalidate()?;
+            let request = call.request();
+            let last = request.messages().last().unwrap();
+            if request.tools().is_empty() {
+                assert!(matches!(
+                    last.content.as_str(),
+                    "exact diff" | "documentation query"
+                ));
+                assert!(request
+                    .messages()
+                    .iter()
+                    .all(|m| m.content != "private parent"));
+                out.text("checked")?;
+            } else if last.role == Role::Tool {
+                assert_eq!(last.content, "checked");
+                out.text("done")?;
+            } else {
+                assert_eq!(request.tools().len(), 3);
+                return ModelReply::calls(
+                    request
+                        .tools()
+                        .iter()
+                        .map(|spec| aw_agent_core::ToolCall {
+                            id: spec.name.clone(),
+                            name: spec.name.clone(),
+                            arguments: match spec.name.as_str() {
+                                "delegate" => serde_json::json!({"agent":"research", "task":"documentation query"}),
+                                "review" | "verify" => serde_json::json!({"task":"exact diff"}),
+                                _ => panic!("unexpected offer"),
+                            },
+                        })
+                        .collect::<Vec<_>>(),
+                    Default::default(),
+                );
+            }
+            Ok(ModelReply::answer(Default::default()))
+        })
+    }
+}
+
+async fn placed_specialists(worker: Worker) -> Result<()> {
+    use aw_agent_core::{AccountDescriptor, PrincipalId, ProviderAccounts};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let worker = worker.threads(2)?;
+    let supervisor = Supervisor::new().support(worker.clone());
+    let cohort = supervisor.cohort();
+    let shared = supervisor.agent_group(&cohort, worker.clone())?;
+    let choices = Children::new(Child::WithParent)
+        .offer("own", Child::Own(worker.clone()))?
+        .offer("shared", Child::Shared(shared))?;
+    let plan = Execution::per_session(worker).children(choices);
+    let session = |id: &str| {
+        AgentExecutionBinding::from_trusted_host(format!("/d:test/i:host/a:{id}"), id, "main")
+            .map(|s| cohort.session(s))
+    };
+    let root = session("root")?;
+    let parent = supervisor.prepare(&plan, &[], &root)?;
+    let grants = parent
+        .child_offers()
+        .map(|o| o.grant(None, 7))
+        .collect::<Result<Vec<_>>>()?;
+    let bind = |label| parent.resolve_child(None, label, 7, &grants);
+    let (local, own, grouped) = (session("review")?, session("research")?, session("verify")?);
+    let left = bind(None)?.prepare(&[], &local)?;
+    let right = bind(Some("own"))?.prepare(&[], &own)?;
+    let shared = bind(Some("shared"))?.prepare(&[], &grouped)?;
+    let exe = env::current_exe()?;
+    let workers = agents::Group::start(&parent, &exe).await?;
+    let own_group = agents::Group::start(&right, &exe).await?;
+    let shared_group = agents::Group::start(&shared, &exe).await?;
+    let accounts = ProviderAccounts::new("local")?;
+    let actor = PrincipalId::new("local")?;
+    accounts.register(
+        AccountDescriptor::personal("test", actor.clone(), "local", ["model".into()]),
+        Arc::new(Delegate),
+    )?;
+    let selection = accounts.select(&actor, "test", "model")?;
+    let reviewer = Agent::builder()
+        .provider(selection.clone())
+        .instructions("private reviewer")
+        .build()?;
+    let mut agent = Agent::builder()
+        .provider(selection)
+        .instructions("private parent")
+        .build()?;
+    workers.bind(&parent, &mut agent)?;
+    let offer = |name| reviewer.as_tool(name, "Check this diff");
+    assert!(workers
+        .place(&agent, &left, &own_group, offer("bad")?, || Ok(7))
+        .is_err());
+    assert!(workers
+        .place(&agent, &right, &workers, offer("bad")?, || Ok(7))
+        .is_err());
+    assert!(workers
+        .place(&agent, &right, &own_group, offer("stale")?, || Ok(8))
+        .is_err());
+    let generation = Arc::new(AtomicU64::new(7));
+    for (name, prepared, target) in [
+        ("review", &left, &workers),
+        ("research", &right, &own_group),
+        ("verify", &shared, &shared_group),
+    ] {
+        let live = generation.clone();
+        let placed = workers.place(&agent, prepared, target, offer(name)?, move || {
+            Ok(live.load(Ordering::Acquire))
+        })?;
+        let tool = if name == "research" {
+            aw_agent_core::Agents::new().insert(placed)?.as_tool()?
+        } else {
+            placed
+        };
+        agent.register_host_tool(Arc::new(tool))?;
+    }
+    let extra = session("extra")?;
+    let fourth = bind(None)?.prepare(&[], &extra)?;
+    assert!(workers
+        .place(&agent, &fourth, &workers, offer("busy")?, || Ok(7))
+        .is_err());
+    let turn = agent.prompt("check").await?;
+    assert_eq!(
+        turn.answer().and_then(|a| a.text()),
+        Some("done"),
+        "{:?}",
+        turn.record().error
+    );
+    assert_eq!(turn.delegations().len(), 3);
+    assert!(turn
+        .delegations()
+        .iter()
+        .any(|d| d.call_id == "delegate" && d.specialist == "research"));
+    assert!(turn
+        .delegations()
+        .iter()
+        .all(|d| d.outcome == Some(Outcome::Completed) && d.invocations.len() == 1));
+    agent.retire_session_worker().await?;
     Ok(())
 }
 
@@ -207,7 +364,8 @@ async fn run() -> Result<()> {
             Worker::sandboxed(aw_host::execution::SandboxProfile::Compute),
         ] {
             exercise(worker.clone()).await?;
-            shared_agents(worker).await?;
+            shared_agents(worker.clone()).await?;
+            placed_specialists(worker).await?;
         }
         Ok(())
     })

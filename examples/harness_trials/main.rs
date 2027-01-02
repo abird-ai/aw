@@ -256,7 +256,7 @@ impl<'a> Trials<'a> {
         Ok(worker)
     }
 
-    async fn drive(&self, worker: &mut Worker, input: &str) -> Result<aw_agent_core::Turn> {
+    async fn drive(&self, worker: &mut Worker, input: &str) -> Result<aw_agent_core::TurnRecord> {
         let admitted = worker
             .owner
             .admit_next_queued(&worker.agent)?

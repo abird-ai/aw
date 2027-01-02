@@ -8514,13 +8514,8 @@ impl Host {
                 None => agent.default_selection()?,
             };
             runtime
-                .block_on(agent.generate_from(
-                    source.attribution(),
-                    options.generate(&text).using(&selected).deliver(&mut event),
-                    cancelled(cancel.clone()),
-                    |_| {},
-                ))
-                .map(aw_agent_core::Generation::into_turn)
+                .block_on(std::future::IntoFuture::into_future(agent.generate_from(source.attribution(),options.generate(&text).using(&selected)).on_output(&mut event).cancel_when(cancelled(cancel.clone()))))
+                .map(aw_agent_core::Turn::into_record)
         };
         if let Some(canonical) = event_owner.as_deref() {
             let _ = runtime.block_on(self.tools.agent_jobs.deliver_source_events(canonical));
@@ -8939,7 +8934,7 @@ impl Host {
                         }
                     }
                     feedback.line(format_args!("Pending only: /pending edit ID REV TEXT · /pending move ID REV before|after ANCHOR ANCHOR_REV"));
-                    feedback.line(format_args!("Remove to unsent draft: /pending pull ID REV · discard: /pending drop ID REV or /pending discard ID REV"));
+                    feedback.line(format_args!("Save as unsent Agent draft: /pending pull ID REV · reopen: /pending saved ID REV · discard: /pending drop ID REV or /pending discard ID REV"));
                     feedback.line(format_args!("Run one eligible follow-up: /pending run-id ID REV · original: /pending show KEY → /pending run KEY ID"));
                 }
                 if !activity.recent.is_empty() {

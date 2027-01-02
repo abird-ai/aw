@@ -1123,21 +1123,22 @@ mod tests {
     ) -> Agent {
         let mut options = AgentOptions::new("fixture", "tiny");
         options.system_prompt = "test".into();
-        Agent::builder(
-            Arc::new(Fixture {
-                calls,
-                delay: Duration::from_millis(25),
-                start,
-            }),
-            options,
-        )
-        .account(
-            AccountDescriptor::personal("fixture", actor.clone(), "local", ["tiny".to_owned()]),
-            actor.clone(),
-            "local",
-        )
-        .build()
-        .unwrap()
+        Agent::builder()
+            .model(
+                Arc::new(Fixture {
+                    calls,
+                    delay: Duration::from_millis(25),
+                    start,
+                }),
+                options,
+            )
+            .account(
+                AccountDescriptor::personal("fixture", actor.clone(), "local", ["tiny".to_owned()]),
+                actor.clone(),
+                "local",
+            )
+            .build()
+            .unwrap()
     }
 
     fn setup(durable: bool, local: bool) -> (AppState, Arc<AtomicUsize>) {

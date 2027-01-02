@@ -940,7 +940,7 @@ mod tests {
         };
         let mut assistant = Message::text(2, Role::Assistant, "");
         assistant.tool_calls.push(parent);
-        let mut turn = aw_agent_core::Turn {
+        let mut turn = aw_agent_core::TurnRecord {
             id: 1,
             prompt: "hello".into(),
             answer: "answer".into(),

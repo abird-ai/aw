@@ -433,7 +433,11 @@ impl Audit {
             let child_ref = binding.canonical_ref();
             child.bind_execution_owner(binding.into_execution_binding()?)?;
             self.store.mark_subagent_running(owner, &relation.id)?;
-            let turn = child.prompt(&prompt, ctx.cancelled(), |_| Ok(())).await?;
+            let turn = child
+                .prompt(&prompt)
+                .cancel_when(ctx.cancelled())
+                .await?
+                .into_record();
             ctx.check_cancellation()?;
             if turn.outcome != aw_agent_core::Outcome::Completed
                 || turn.needs_reconciliation

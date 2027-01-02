@@ -48,7 +48,7 @@ async fn fresh_compaction_needs_the_retained_payer_but_apply_does_not() -> Resul
             .build()?;
     original.load_history(cursor.view()?.history, Some(cursor.journal()))?;
     for prompt in ["one", "two", "three"] {
-        original.prompt(prompt, pending(), |_| Ok(())).await?;
+        original.prompt(prompt).await?.into_record();
     }
     let log = root.join(format!("{}.jsonl", session.id));
     let before = std::fs::read(&log)?;
@@ -126,7 +126,7 @@ async fn compaction_is_not_a_session_or_storage_owner_switch() -> Result<()> {
     let mut agent = Agent::builder_from_selection(payer.clone(), opts.clone()).build()?;
     agent.load_history(cursor.view()?.history, Some(cursor.journal()))?;
     for prompt in ["one", "two", "three"] {
-        agent.prompt(prompt, pending(), |_| Ok(())).await?;
+        agent.prompt(prompt).await?.into_record();
     }
     let policy = CompactionPolicy {
         keep_recent: 1,

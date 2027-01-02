@@ -8,13 +8,15 @@ async fn admission(agent: &mut Agent) -> Result<Duration> {
     let mut admitted = None;
     let start = Instant::now();
     let turn = agent
-        .prompt("hello", pending(), |event| {
+        .prompt("hello")
+        .on_output(|event| {
             if matches!(event, AgentEvent::Started { .. }) {
                 admitted = Some(start.elapsed());
             }
             Ok(())
         })
-        .await?;
+        .await?
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(turn.answer, "[SDK fixture, not an LLM] echo: hello");
     admitted.ok_or_else(|| "missing Turn start".into())

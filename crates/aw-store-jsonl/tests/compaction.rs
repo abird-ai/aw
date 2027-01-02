@@ -2,7 +2,7 @@
 use aw_agent_core::{
     Agent, AgentOptions, CompactionPlan, CompactionPolicy, CompletionMeta, InvocationIdentity,
     ModelCall, ModelFuture, ModelOutput, ModelReply, Outcome, PrincipalId, Provider,
-    ProviderSelection, Result, Turn, TurnStart, Usage,
+    ProviderSelection, Result, TurnRecord as Turn, TurnStart, Usage,
 };
 use aw_store_api::{SessionBackend, SessionBinding, SessionCursor};
 use aw_store_jsonl::JsonlStore;
@@ -147,7 +147,8 @@ fn setup(root: &Path) -> (JsonlStore, Arc<dyn SessionCursor>, Agent, Arc<AtomicU
     let provider: Arc<dyn Provider> = Arc::new(FakeSummary(count.clone()));
     let descriptor =
         aw_agent_core::AccountDescriptor::personal("p", actor.clone(), "local", ["m".to_string()]);
-    let agent = Agent::builder(provider, AgentOptions::new("p", "m"))
+    let agent = Agent::builder()
+        .model(provider, AgentOptions::new("p", "m"))
         .account(descriptor, actor, "local")
         .build()
         .unwrap();
@@ -203,12 +204,13 @@ async fn hundreds_of_turns_survive_bounded_projection_checkpoints_and_restart_wi
             assert!(projected.summary_provenance_sha256.is_some());
             // New Agent may attach existing history and continue without
             // recreating credentials or any summary provider calls.
-            let mut reloaded = Agent::builder(
-                Arc::new(FakeSummary(count.clone())),
-                AgentOptions::new("p", "m"),
-            )
-            .build()
-            .unwrap();
+            let mut reloaded = Agent::builder()
+                .model(
+                    Arc::new(FakeSummary(count.clone())),
+                    AgentOptions::new("p", "m"),
+                )
+                .build()
+                .unwrap();
             reloaded
                 .load_history(projected, Some(cursor.journal()))
                 .unwrap();

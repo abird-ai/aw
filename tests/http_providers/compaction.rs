@@ -1,4 +1,4 @@
-use super::{config, pending, script, Duration, HttpProvider, Value};
+use super::{config, script, Duration, HttpProvider, Value};
 use aw::{
     metering::{Attempt, Meter},
     provider::compaction::{CompactIntent, CompactJournal, CompactReceipt, Mode, ResponsesSession},
@@ -142,7 +142,7 @@ fn native_with_model_tools(
     );
     let mut options = AgentOptions::new("work", "demo");
     options.system_prompt = "stay local".into();
-    let mut builder = Agent::builder(http.clone(), options);
+    let mut builder = Agent::builder().model(http.clone(), options);
     if host_tools {
         let mut policy = ToolPolicy::default();
         policy
@@ -219,7 +219,7 @@ pub(super) fn answer(text: &str) -> Reply {
 }
 
 async fn ask(agent: &mut Agent, prompt: &str, expect: &str) {
-    let turn = agent.prompt(prompt, pending(), |_| Ok(())).await.unwrap();
+    let turn = agent.prompt(prompt).await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.answer, expect);
 }
@@ -253,7 +253,7 @@ async fn private_window_rechecks_the_live_scope_after_invocation_start() -> Resu
         agent.install_compaction(&agent.default_selection()?, menu)?;
         ask(&mut agent, "source", "done").await;
         let source = agent.accepted_context_digest()?;
-        let turn = agent.prompt("follow", pending(), |_| Ok(())).await?;
+        let turn = agent.prompt("follow").await?.into_record();
         assert_eq!(owner.starts.load(SeqCst), 2);
         assert!(requests[1].try_recv().is_err(), "sent after scope change");
         assert_eq!(reports.try_iter().count(), 1);
@@ -385,13 +385,9 @@ async fn private_windows_do_not_follow_a_shared_http_client_across_accounts() ->
     let menu = Menu::new("native", |_| Ok(())).with("native", mode.method())?;
     agent.install_compaction(&other, menu)?;
     let turn = agent
-        .generate(
-            aw_agent_core::Generate::text("switch").using(&other),
-            pending(),
-            |_| {},
-        )
+        .generate(aw_agent_core::Generate::text("switch").using(&other))
         .await?
-        .into_turn();
+        .into_record();
     assert_eq!(turn.answer, "second");
     let (_, body) = requests[1].try_recv().unwrap();
     assert!(body.get("context_management").is_some());
@@ -403,7 +399,7 @@ async fn private_windows_do_not_follow_a_shared_http_client_across_accounts() ->
 
     // The original window is now stale. Refuse before HTTP; only an explicit
     // method change may open a fresh window on the new public prefix.
-    let stale = agent.prompt("stale", pending(), |_| Ok(())).await?;
+    let stale = agent.prompt("stale").await?.into_record();
     assert_eq!(stale.outcome, Outcome::Failed);
     assert!(requests[2].try_recv().is_err());
     switch_off(&mut agent)?;
@@ -718,7 +714,7 @@ async fn responses_require_consistent_call_evidence() {
                     },
                 );
             }
-            let turn = agent.prompt("source", pending(), |_| Ok(())).await.unwrap();
+            let turn = agent.prompt("source").await.unwrap().into_record();
             let (headers, body) = requests.into_iter().next().unwrap().await.unwrap();
             assert!(headers.starts_with("POST /v1/responses "));
             assert_eq!(body.get("context_management").is_some(), in_band);
@@ -818,7 +814,7 @@ async fn check_in_band_text(data: String, valid: bool) -> Result<()> {
         },
     );
     let source = agent.accepted_context_digest()?;
-    let turn = agent.prompt("source", pending(), |_| Ok(())).await?;
+    let turn = agent.prompt("source").await?.into_record();
     let report = reports.try_recv().unwrap();
     let usage = &report.observation.usage.totals;
     assert_eq!(
@@ -846,7 +842,7 @@ async fn check_in_band_text(data: String, valid: bool) -> Result<()> {
         assert_eq!(report.outcome, Dispatch::Unconfirmed);
         assert_eq!(agent.accepted_context_digest()?, source);
         assert!(switch_off(&mut agent).is_err());
-        let _ = agent.prompt("follow", pending(), |_| Ok(())).await;
+        let _ = agent.prompt("follow").await;
         assert!(requests[1].try_recv().is_err(), "replayed conflicting text");
         assert!(reports.try_recv().is_err());
     }
@@ -869,7 +865,7 @@ async fn conflicting_private_item_never_becomes_replayable() {
             compact_threshold: 4096,
         },
     );
-    let turn = agent.prompt("source", pending(), |_| Ok(())).await.unwrap();
+    let turn = agent.prompt("source").await.unwrap().into_record();
     assert_ne!(turn.outcome, Outcome::Completed);
     assert!(switch_off(&mut agent).is_err());
     let report = reports.try_recv().unwrap();
@@ -946,10 +942,7 @@ async fn live_methods_are_session_local_revocable_and_reversible() {
         .select_compaction(&selected, &actor, initial.revision, None)
         .is_err());
     allowed.store(false, SeqCst);
-    assert!(agent
-        .prompt("blocked", pending(), |_| Ok(()))
-        .await
-        .is_err());
+    assert!(agent.prompt("blocked").await.is_err());
     assert_eq!(owner.starts.load(SeqCst), 2);
     allowed.store(true, SeqCst);
     ask(&mut agent, "gamma", "three").await;
@@ -983,14 +976,10 @@ async fn live_methods_are_session_local_revocable_and_reversible() {
         .unwrap();
     agent.install_compaction(&alternate, menu).unwrap();
     let next = agent
-        .generate(
-            aw_agent_core::Generate::text("zeta").using(&alternate),
-            pending(),
-            |_| {},
-        )
+        .generate(aw_agent_core::Generate::text("zeta").using(&alternate))
         .await
         .unwrap()
-        .into_turn();
+        .into_record();
     assert_eq!(next.answer, "six");
     assert_eq!(agent.compaction_choice(&selected).unwrap().unwrap(), reset);
     let mut requests = requests.into_iter().skip(2);
@@ -1008,7 +997,8 @@ async fn live_methods_are_session_local_revocable_and_reversible() {
     assert!(alternate.to_string().contains("epsilon"));
     assert!(!alternate.to_string().contains("delta"));
     assert_eq!(agent.turns().len(), 6);
-    let mut other = Agent::builder(http, AgentOptions::new("work", "demo"))
+    let mut other = Agent::builder()
+        .model(http, AgentOptions::new("work", "demo"))
         .build()
         .unwrap();
     let second = other.default_selection().unwrap();

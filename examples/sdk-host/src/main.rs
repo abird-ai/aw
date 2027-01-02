@@ -7,7 +7,7 @@ use aw_agent_core::{
 };
 use aw_example_extension::PolicyExtension;
 use fixture::LocalFixture;
-use std::{future::pending, sync::Arc};
+use std::sync::Arc;
 
 fn publish_fixture(
     registry: &ExtensionRegistry,
@@ -40,13 +40,15 @@ async fn main() -> Result<()> {
         .shared_hook(snapshot.hook(&key)?)
         .build()?;
     let turn = agent
-        .prompt("Hello from another Rust crate.", pending(), |event| {
+        .prompt("Hello from another Rust crate.")
+        .on_output(|event| {
             if let AgentEvent::Delta { text, .. } = event {
                 print!("{text}");
             }
             Ok(())
         })
-        .await?;
+        .await?
+        .into_record();
     println!(
         "\nOutcome: {:?}; retained turns: {}",
         turn.outcome,
@@ -105,8 +107,9 @@ mod tests {
             Agent::builder_from_selection(selection.clone(), AgentOptions::new("fixture", "echo"))
                 .build()?;
         assert!(agent
-            .prompt("hi", pending(), |_| Ok(()))
+            .prompt("hi")
             .await?
+            .into_record()
             .answer
             .contains("echo: hi"));
         drop(before);
@@ -114,10 +117,7 @@ mod tests {
         assert!(root.remove_provider(&key, Some(2)).is_err());
         accounts.revoke("fixture")?;
         assert!(selection.revalidate().is_err());
-        assert!(agent
-            .prompt("no fallback", pending(), |_| Ok(()))
-            .await
-            .is_err());
+        assert!(agent.prompt("no fallback").await.is_err());
         assert_eq!(agent.turns().len(), 1);
         assert!(root.remove_provider(&key, Some(2)).is_err());
         drop(agent);
@@ -164,10 +164,7 @@ mod tests {
         );
         assert!(retained.revalidate().is_err());
         assert!(original.set_model("echo").is_err());
-        assert!(original
-            .prompt("stale selection", pending(), |_| Ok(()))
-            .await
-            .is_err());
+        assert!(original.prompt("stale selection").await.is_err());
         assert!(original.turns().is_empty());
         drop(original);
         assert!(matches!(
@@ -182,8 +179,9 @@ mod tests {
         let mut agent =
             Agent::builder_from_selection(current, AgentOptions::new("fixture", "echo")).build()?;
         assert!(agent
-            .prompt("replacement", pending(), |_| Ok(()))
+            .prompt("replacement")
             .await?
+            .into_record()
             .answer
             .contains("echo: replacement"));
         Ok(())
@@ -193,8 +191,9 @@ mod tests {
     async fn publishing_a_native_unit_does_not_activate_its_hook() -> Result<()> {
         let root = ExtensionRegistry::new();
         let before = root.snapshot()?;
-        let mut agent =
-            Agent::builder(Arc::new(LocalFixture), AgentOptions::new("fixture", "echo")).build()?;
+        let mut agent = Agent::builder()
+            .model(Arc::new(LocalFixture), AgentOptions::new("fixture", "echo"))
+            .build()?;
         for (id, rev) in [("other-policy", "v1"), ("example-policy", "v2")] {
             assert!(matches!(
                 root.install(id, rev, Some(0), &PolicyExtension),
@@ -210,13 +209,10 @@ mod tests {
             .is_err());
         assert_eq!(root.revision()?, 1);
 
-        let answer = agent
-            .prompt("DEMO_BLOCK", pending(), |_| Ok(()))
-            .await?
-            .answer;
+        let answer = agent.prompt("DEMO_BLOCK").await?.into_record().answer;
         assert!(answer.contains("[SDK fixture, not an LLM]"));
         agent.register_host_hook(root.snapshot()?.hook(&key)?)?;
-        let result = agent.prompt("DEMO_BLOCK", pending(), |_| Ok(())).await;
+        let result = agent.prompt("DEMO_BLOCK").await;
         assert!(matches!(
             result,
             Err(aw_agent_core::Error::Denied(

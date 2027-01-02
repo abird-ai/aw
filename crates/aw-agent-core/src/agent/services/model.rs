@@ -21,7 +21,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
             return Err(UNEXPECTED);
         }
         let round = number - 1;
-        let mut refresh_offer = round > 0 && !self.exchange.as_ref().is_some_and(|c| c.pending);
+        let mut refresh_offer = round > 0;
         if let Some(gate) = step_gate {
             // Prior effects have already been factually receipted.
             // Cancelled here means a settled interrupted Turn, never
@@ -37,7 +37,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 round + 1,
                 crate::control::AgentGatePoint::BeforeModel,
             )? {
-                if prior.is_some() {
+                if prior.is_some() || self.exchange.is_some() {
                     return Err(Error::Denied("cannot steer a saved Tool projection"));
                 }
                 update.segment.validate()?;
@@ -62,6 +62,16 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
             }
             if let Some(segment) = gate.authority_segment(id)? {
                 segment.validate()?;
+                if self.exchange.is_some()
+                    && (segment.ordinal != 1
+                        || segment.boundary != AuthorityBoundaryKind::Input
+                        || self
+                            .journaled_authority_segment
+                            .as_ref()
+                            .is_some_and(|original| original != &segment))
+                {
+                    return Err(journal::exchange::INVALID);
+                }
                 if let Some(evidence) = segment.evidence.as_ref() {
                     evidence.validate()?;
                     match evidence.identity.as_ref() {
@@ -84,6 +94,10 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                                 ));
                             }
                             evidence.validate_identity(next.identity())?;
+                            if let Some(handlers) = agent.lifecycle() {
+                                handlers.switch(HookContext::new(id, &self.identity), expected)?;
+                                next.revalidate()?;
+                            }
                             self.active_selection = next;
                             self.identity = expected.clone();
                             self.selection_reader = self.active_selection.reader()?;
@@ -113,6 +127,9 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                             self.specs = rebuilt.specs;
                             self.round_tools = rebuilt.round_tools;
                             self.tool_declarations = rebuilt.tool_declarations;
+                            if let Some(handlers) = agent.lifecycle() {
+                                handlers.fact(crate::hooks::Fact::Switched(&self.identity));
+                            }
                             refresh_offer = false;
                         }
                         Some(_) => evidence.validate_identity(&self.identity)?,
@@ -174,7 +191,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
             self.tool_checks.check_input(&self.messages, &self.specs)?;
         }
         let binding = if self.exchange.is_some() {
-            controlled(Box::pin(self.successor()), cancel.as_mut(), deadline).await?
+            self.successor()?
         } else {
             None
         };
@@ -247,19 +264,48 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 )?)
             } else if agent.request_journal.is_some()
                 || resident_grants.is_some()
+                || self.family.is_some()
                 || (self.round_tools.is_some() && !self.specs.is_empty())
             {
                 Some(ToolDisclosure {
                     access: &access,
                     scope: invocation_context.scope.as_ref(),
                     specs: &self.specs,
-                    grants: resident_grants,
+                    grants: if self.family.is_some() {
+                        grants
+                    } else {
+                        resident_grants
+                    },
                 })
             } else {
                 None
             };
             self.selection_reader.revalidate()?;
             let remaining = self.answer_limit.saturating_sub(self.turn.answer.len());
+            if let Some(handlers) = agent.release.as_deref().filter(|r| r.prepares()) {
+                controlled(
+                    access.check(&mut self.selection_reader),
+                    cancel.as_mut(),
+                    deadline,
+                )
+                .await?;
+                handlers.prepare(&invocation_context, options)?;
+                controlled(
+                    access.check(&mut self.selection_reader),
+                    cancel.as_mut(),
+                    deadline,
+                )
+                .await?;
+                if Instant::now() >= deadline {
+                    return Err(Error::Timeout);
+                }
+                if futures_util::FutureExt::now_or_never(cancel.as_mut()).is_some() {
+                    return Err(Error::Cancelled);
+                }
+            }
+            if let Some(family) = &self.family {
+                specialist::Family::attempt(family, agent.lineage.as_deref())?;
+            }
             let request = crate::ModelRequest::for_attempt(
                 &invocation_context,
                 &self.messages,
@@ -267,32 +313,22 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 options,
             );
             if let Some(j) = &agent.journal {
+                let mut admission_record = None;
                 if let Some(segment) = self.journaled_authority_segment.as_ref() {
-                    let identity_bytes = serde_json::to_vec(&self.identity).map_err(|_| {
-                        Error::Protocol("cannot encode provider admission identity")
-                    })?;
-                    let mut hash = Sha256::new();
-                    hash.update(b"aw-model-invocation-admission-v2\0");
-                    hash.update(id.to_be_bytes());
-                    hash.update(invocation_context.ordinal.to_be_bytes());
-                    hash.update(segment.ordinal.to_be_bytes());
-                    hash.update(segment.fingerprint);
-                    hash.update((identity_bytes.len() as u64).to_be_bytes());
-                    hash.update(identity_bytes);
-                    hash.update(self.tool_declarations.version.to_be_bytes());
-                    hash.update(self.tool_declarations.count.to_be_bytes());
-                    hash.update(self.tool_declarations.sha256);
-                    let admission = crate::ModelInvocationAdmission {
-                        ordinal: invocation_context.ordinal,
-                        invocation_id: format!("mi_{:x}", hash.finalize()),
-                        authority_segment: segment.ordinal,
-                        authority_fingerprint: segment.fingerprint,
-                        identity: self.identity.clone(),
-                        tool_declarations: Some(self.tool_declarations),
-                    };
-                    admission.validate()?;
-                    j.append(id, JournalEntry::ModelInvocationAdmitted { admission })
-                        .await?;
+                    let admission = ModelInvocationAdmission::for_attempt(
+                        id,
+                        invocation_context.ordinal,
+                        &self.identity,
+                        segment,
+                        self.tool_declarations,
+                    )?;
+                    if binding.is_some() {
+                        // No stray admission from an old writer racing the exclusive claim.
+                        admission_record = Some(Box::new(admission));
+                    } else {
+                        j.append(id, JournalEntry::ModelInvocationAdmitted { admission })
+                            .await?;
+                    }
                 }
                 // Recompute after the checkpoint and for every pre-dispatch
                 // attempt. Never carry an opening proof across a steer.
@@ -336,6 +372,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 )?
                 .with_retry_projection(projection);
                 start.exchange = binding.clone();
+                start.managed_admission = admission_record;
                 let refusal = opening_refusal.take();
                 if refusal.is_some() {
                     let prior = self
@@ -401,6 +438,9 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
             if let Some(cursor) = &mut self.exchange {
                 cursor.pending = false;
             }
+            if let Some(handlers) = agent.lifecycle() {
+                handlers.fact(crate::hooks::Fact::Admitted(&invocation_context));
+            }
             let mut sink = |text: &str| -> Result<()> {
                 self.sink_reader.revalidate()?;
                 self.turn.answer.push_str(text);
@@ -430,6 +470,12 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     if let Some(owner) = &agent.request_journal {
                         owner.check(&invocation_context)?;
                     }
+                    #[cfg(feature = "realtime")]
+                    let timeline = request.timeline();
+                    #[cfg(feature = "realtime")]
+                    if let Some(timeline) = timeline {
+                        timeline.check(&self.active_selection)?;
+                    }
                     let call = crate::ModelCall::admitted(
                         crate::provider::AdmittedInvocation {
                             context: &invocation_context,
@@ -440,10 +486,15 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                                 .exchange
                                 .as_deref()
                                 .map(|cursor| (cursor, binding.as_deref())),
+                            #[cfg(feature = "realtime")]
+                            timeline,
                             tool_disclosure: tool_disclosure.as_ref(),
                         },
                         request,
                     );
+                    if let Some(lineage) = &agent.lineage {
+                        lineage.entered(&invocation_context);
+                    }
                     self.active_selection
                         .provider()
                         .invoke(call, &mut output)
@@ -474,6 +525,9 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 .into(),
                 usage_verified: false,
             };
+            if let Some(lineage) = &agent.lineage {
+                lineage.record(&record);
+            }
             self.turn.invocations.push(record.clone());
             if let Some(j) = &agent.journal {
                 j.append(
@@ -578,6 +632,20 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 if let Some((policy, entry)) = current_round {
                     entry.check(policy, Proposal::Final)?;
                 }
+                if let Some(release) = agent.release.as_ref().filter(|r| r.reviews()) {
+                    if futures_util::FutureExt::now_or_never(cancel.as_mut()).is_some() {
+                        return Err(Error::Cancelled);
+                    }
+                    self.selection_reader.revalidate()?;
+                    release.check(HookContext::new(id, &self.identity), &self.turn.answer)?;
+                    self.selection_reader.revalidate()?;
+                    if futures_util::FutureExt::now_or_never(cancel.as_mut()).is_some() {
+                        return Err(Error::Cancelled);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(Error::Timeout);
+                    }
+                }
                 self.turn.outcome = Outcome::Completed;
             } else {
                 self.turn.outcome = Outcome::Incomplete;
@@ -645,18 +713,21 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 }
                 _ => Error::Protocol("portable tool batch admission rejected"),
             })?;
+        let exhausted = self.family.as_ref().and_then(|family| {
+            specialist::Family::group(family, agent.lineage.as_deref(), calls.len()).err()
+        });
         self.portable_trace.push(proposed_event);
         // A mixed undeclared batch cannot expose any proposal to Tool
         // callbacks or Hooks. The original denial path receipts every ID.
         let all_declared = calls
             .iter()
             .all(|call| self.specs.iter().any(|spec| spec.name == call.name));
-        let veto = match current_round {
+        let veto = exhausted.or_else(|| match current_round {
             Some((policy, entry)) if all_declared => {
                 entry.check(policy, Proposal::Calls(original)).err()
             }
             _ => None,
-        };
+        });
         let validate = if self.residence.is_some() && all_declared && veto.is_none() {
             calls
                 .iter()

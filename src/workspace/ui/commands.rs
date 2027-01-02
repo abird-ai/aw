@@ -207,7 +207,7 @@ impl Ui {
                     return false;
                 }
                 let command = match (verb, rest.split_whitespace().next()) {
-                    ("pending", Some("pull" | "recover")) => {
+                    ("pending", Some("pull" | "recover" | "saved")) => {
                         if !self.draft.is_empty()
                             || !self.recovery.is_empty()
                             || self.exit.is_some()

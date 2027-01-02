@@ -10,7 +10,6 @@ use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     fs,
-    future::pending,
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -283,7 +282,7 @@ async fn admitted_native_reader_uses_original_job_authority_budget_and_credit() 
     options.limits.job_profile.read_page_max_bytes = 4096;
     options.limits.job_profile.read_wait_max_ms = 2_000;
     let configured = configure_with_runtime(
-        Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")),
+        Agent::builder().model(provider.clone(), AgentOptions::new("fixture", "model")),
         actor.clone(),
         &options,
     )
@@ -319,9 +318,10 @@ async fn admitted_native_reader_uses_original_job_authority_budget_and_credit() 
         .unwrap();
 
     agent
-        .prompt("read a retained result", pending::<()>(), |_| Ok(()))
+        .prompt("read a retained result")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 1);
     let output = last_native_output(&journal);
     assert!(!output.is_error, "{}", output.content);
@@ -408,13 +408,10 @@ async fn admitted_native_reader_uses_original_job_authority_budget_and_credit() 
         .unwrap();
     provider.enqueue([Reply::Read(first_end), Reply::Done]);
     let refused = agent
-        .prompt(
-            "wrapper grant cannot replace read grant",
-            pending::<()>(),
-            |_| Ok(()),
-        )
+        .prompt("wrapper grant cannot replace read grant")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 2);
     assert_eq!(refused.outcome, Outcome::Failed);
     assert!(refused
@@ -445,9 +442,10 @@ async fn admitted_native_reader_uses_original_job_authority_budget_and_credit() 
         .unwrap();
     provider.enqueue([Reply::Read(first_end), Reply::Done]);
     agent
-        .prompt("fresh authorized reader", pending::<()>(), |_| Ok(()))
+        .prompt("fresh authorized reader")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 3);
     let fresh = last_native_output(&journal);
     assert!(!fresh.is_error, "{}", fresh.content);

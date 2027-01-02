@@ -1,12 +1,9 @@
 use aw_agent_core::*;
 use aw_agent_kernel::capability::SourceKind;
 use serde_json::{json, Value};
-use std::{
-    future::pending,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
 };
 
 struct Proposed {
@@ -137,15 +134,16 @@ fn setup_kind(kind: SourceKind) -> (Agent, Arc<AtomicUsize>, Arc<AtomicUsize>, T
             &ToolEffect::Write,
         )
         .unwrap();
-    let mut agent = Agent::builder(
-        Arc::new(Proposed {
-            name: "shared_name",
-        }),
-        AgentOptions::new("p", "m"),
-    )
-    .tool_policy(policy)
-    .build()
-    .unwrap();
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(Proposed {
+                name: "shared_name",
+            }),
+            AgentOptions::new("p", "m"),
+        )
+        .tool_policy(policy)
+        .build()
+        .unwrap();
     agent
         .register_source_tool(
             Arc::new(CountingTool {
@@ -214,13 +212,14 @@ async fn staged_tool_binds_the_original_definition_not_an_actor_grant() -> Resul
     assert!(snapshot.tool_spec(&aborted.unwrap()).is_err());
     assert_eq!(snapshot.tool_spec(&key)?.effect, ToolEffect::Write);
     let make_agent = || {
-        Agent::builder(
-            Arc::new(Proposed {
-                name: "shared_name",
-            }),
-            AgentOptions::new("p", "m"),
-        )
-        .build()
+        Agent::builder()
+            .model(
+                Arc::new(Proposed {
+                    name: "shared_name",
+                }),
+                AgentOptions::new("p", "m"),
+            )
+            .build()
     };
     let (mut first, mut other) = (make_agent()?, make_agent()?);
     assert!(ExtensionRegistry::new()
@@ -249,10 +248,7 @@ async fn staged_tool_binds_the_original_definition_not_an_actor_grant() -> Resul
         .is_err());
     first.permit_registered_source_tool(actor.clone(), key.name(), &source)?;
     assert_eq!(
-        first
-            .prompt("authorized", pending(), |_| Ok(()))
-            .await?
-            .outcome,
+        first.prompt("authorized").await?.into_record().outcome,
         Outcome::Completed
     );
     assert_eq!(executions.load(Ordering::SeqCst), 1);
@@ -301,14 +297,15 @@ async fn replacing_an_idle_catalog_tool_requires_a_fresh_source_epoch() -> Resul
     let mut policy = ToolPolicy::default();
     policy.permit_source(actor.clone(), old.name(), &src(7)?, &ToolEffect::Write)?;
     let make = || {
-        Agent::builder(
-            Arc::new(Proposed {
-                name: "shared_name",
-            }),
-            AgentOptions::new("p", "m"),
-        )
-        .tool_policy(policy.clone())
-        .build()
+        Agent::builder()
+            .model(
+                Arc::new(Proposed {
+                    name: "shared_name",
+                }),
+                AgentOptions::new("p", "m"),
+            )
+            .tool_policy(policy.clone())
+            .build()
     };
     let mut agent = make()?;
     root.bind_tool(&old, &mut agent)?;
@@ -370,10 +367,7 @@ async fn replacing_an_idle_catalog_tool_requires_a_fresh_source_epoch() -> Resul
     assert!(agent.tool_specs().is_empty()); // same name, version and Write; old epoch is not a grant
     agent.permit_registered_source_tool(actor, next.name(), &src(8)?)?;
     assert_eq!(
-        agent
-            .prompt("permitted", pending(), |_| Ok(()))
-            .await?
-            .outcome,
+        agent.prompt("permitted").await?.into_record().outcome,
         Outcome::Completed
     );
     assert_eq!(
@@ -441,9 +435,10 @@ async fn extension_origin_requires_exact_host_epoch_and_revocation_fences_tool()
     );
     assert_eq!(
         agent
-            .prompt("no implicit grant", pending(), |_| Ok(()))
+            .prompt("no implicit grant")
             .await
             .unwrap()
+            .into_record()
             .outcome,
         Outcome::Completed
     );
@@ -458,9 +453,10 @@ async fn extension_origin_requires_exact_host_epoch_and_revocation_fences_tool()
     assert_eq!(agent.tool_specs().len(), 1);
     assert_eq!(
         agent
-            .prompt("permitted", pending(), |_| Ok(()))
+            .prompt("permitted")
             .await
             .unwrap()
+            .into_record()
             .outcome,
         Outcome::Completed
     );
@@ -470,11 +466,7 @@ async fn extension_origin_requires_exact_host_epoch_and_revocation_fences_tool()
         .unwrap();
     assert!(agent.tool_specs().is_empty());
     assert_eq!(
-        agent
-            .prompt("revoked", pending(), |_| Ok(()))
-            .await
-            .unwrap()
-            .outcome,
+        agent.prompt("revoked").await.unwrap().into_record().outcome,
         Outcome::Completed
     );
     assert_eq!(executions.load(Ordering::SeqCst), 1);
@@ -489,10 +481,7 @@ async fn remote_tool_never_inherits_a_name_grant_and_rechecks_revocation() {
         1,
         "tool schema cached at registration"
     );
-    let failed = agent
-        .prompt("blocked", pending(), |_| Ok(()))
-        .await
-        .unwrap();
+    let failed = agent.prompt("blocked").await.unwrap().into_record();
     assert_eq!(failed.outcome, Outcome::Completed);
     assert_eq!(failed.tool_records.len(), 1);
     assert_eq!(failed.tool_records[0].status, ToolStatus::Denied);
@@ -509,10 +498,7 @@ async fn remote_tool_never_inherits_a_name_grant_and_rechecks_revocation() {
         .is_ok());
     assert_eq!(agent.tool_specs().len(), 1);
     assert_eq!(specs.load(Ordering::SeqCst), 1);
-    let completed = agent
-        .prompt("allowed", pending(), |_| Ok(()))
-        .await
-        .unwrap();
+    let completed = agent.prompt("allowed").await.unwrap().into_record();
     assert_eq!(completed.outcome, Outcome::Completed);
     assert_eq!(n.load(Ordering::SeqCst), 1);
 
@@ -520,10 +506,7 @@ async fn remote_tool_never_inherits_a_name_grant_and_rechecks_revocation() {
         .revoke_registered_source_tool(&actor, "shared_name", &source)
         .unwrap();
     assert!(agent.tool_specs().is_empty());
-    let denied = agent
-        .prompt("revoked", pending(), |_| Ok(()))
-        .await
-        .unwrap();
+    let denied = agent.prompt("revoked").await.unwrap().into_record();
     assert_eq!(denied.outcome, Outcome::Completed);
     assert_eq!(denied.tool_records[0].status, ToolStatus::Denied);
     assert_eq!(n.load(Ordering::SeqCst), 1);
@@ -732,23 +715,24 @@ async fn admitted_schema_and_effect_cannot_be_swapped_after_registration() {
             &ToolEffect::Read,
         )
         .unwrap();
-    let mut agent = Agent::builder(
-        Arc::new(Proposed {
-            name: "shared_name",
-        }),
-        AgentOptions::new("p", "m"),
-    )
-    .shared_tool(Arc::new(ChangingSpec {
-        changed: changed.clone(),
-        spec_calls: spec_calls.clone(),
-    }))
-    .tool_policy(policy)
-    .build()
-    .unwrap();
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(Proposed {
+                name: "shared_name",
+            }),
+            AgentOptions::new("p", "m"),
+        )
+        .shared_tool(Arc::new(ChangingSpec {
+            changed: changed.clone(),
+            spec_calls: spec_calls.clone(),
+        }))
+        .tool_policy(policy)
+        .build()
+        .unwrap();
     changed.store(true, Ordering::SeqCst);
     assert_eq!(spec_calls.load(Ordering::SeqCst), 1);
     assert!(matches!(agent.tool_specs()[0].effect, ToolEffect::Read));
-    let settled = agent.prompt("read", pending(), |_| Ok(())).await.unwrap();
+    let settled = agent.prompt("read").await.unwrap().into_record();
     assert_eq!(settled.outcome, Outcome::Completed);
     assert_eq!(settled.tool_records.len(), 1);
     assert!(matches!(settled.tool_records[0].effect, ToolEffect::Read));

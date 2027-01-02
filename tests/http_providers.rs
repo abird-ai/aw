@@ -370,12 +370,10 @@ async fn openrouter_inline_media_uses_the_selected_codec_and_keeps_usage_gaps() 
         let (tx, rx) = std::sync::mpsc::channel();
         let http = HttpProvider::new(profile, Duration::from_secs(3))?
             .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
-        let mut agent =
-            Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
-        let turn = agent
-            .generate(admitted.generate(""), pending(), |_| {})
-            .await?
-            .into_turn();
+        let mut agent = Agent::builder()
+            .model(Arc::new(http), AgentOptions::new("work", "writer"))
+            .build()?;
+        let turn = agent.generate(admitted.generate("")).await?.into_record();
         assert_eq!(turn.answer, "ok", "{:?}", turn.error);
         let (_, body) = request.await.unwrap();
         assert_eq!(
@@ -429,7 +427,9 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
         Duration::from_secs(3),
     )?
     .with_meter(Meter::new("work", move |report| tx.send(report).unwrap())?);
-    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "fixture")).build()?;
+    let mut agent = Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", "fixture"))
+        .build()?;
     #[cfg(feature = "web")]
     agent.set_session_executor(Some(Arc::new(aw::session_process::SessionProcess::new(
         env!("CARGO_BIN_EXE_aw").into(),
@@ -443,9 +443,9 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
         ..Default::default()
     };
     let turn = agent
-        .generate(options.generate("Describe"), pending(), |_| {})
+        .generate(options.generate("Describe"))
         .await?
-        .into_turn();
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     let (_, body) = requests.next().unwrap().await.unwrap();
     assert_eq!(
@@ -453,7 +453,7 @@ async fn missing_video_usage_cannot_be_priced_as_text() -> aw::Result<()> {
         "video/webm"
     );
     let observed = rx.try_recv().unwrap().observation;
-    let turn = agent.prompt("Again", pending(), |_| Ok(())).await?;
+    let turn = agent.prompt("Again").await?.into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.answer, "ok");
     requests.next().unwrap().await.unwrap();
@@ -529,7 +529,7 @@ async fn gemini_thoughts_without_a_count_leave_candidate_tokens_priced() -> aw::
         let body = format!("data: {event}\n\ndata: {trailer}\n\n");
         let (base, request) = fixture(200, "text/event-stream", body.into_bytes()).await;
         let (mut agent, rx) = metered_echo_agent(config::ProviderKind::Gemini, base)?;
-        let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+        let turn = agent.prompt("hello").await?.into_record();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         assert_eq!(turn.answer, "ok");
         request.await.unwrap();
@@ -866,7 +866,7 @@ async fn chat_audio_correction_cannot_erase_a_cache_split_overrun() -> aw::Resul
         let body = format!("data: {first}\n\ndata: {trailer}\n\ndata: [DONE]\n\n");
         let (base, request) = fixture(200, "text/event-stream", body.into_bytes()).await;
         let (mut agent, rx) = metered_echo_agent(config::ProviderKind::Openai, base)?;
-        let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+        let turn = agent.prompt("hello").await?.into_record();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         assert_eq!(turn.answer, "ok");
         request.await.unwrap();
@@ -1022,7 +1022,7 @@ async fn chat_error_keeps_reasoning_evidence_without_releasing_the_delta() -> aw
         let body = format!("data: {first}\n\ndata: {error}\n\ndata: [DONE]\n\n");
         let (base, request) = fixture(200, "text/event-stream", body.into_bytes()).await;
         let (mut agent, rx) = metered_echo_agent(config::ProviderKind::Openai, base)?;
-        let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+        let turn = agent.prompt("hello").await?.into_record();
         request.await.unwrap();
         assert_eq!(turn.outcome, Outcome::Failed);
         assert!(turn.answer.is_empty() && turn.tool_records.is_empty());
@@ -1274,18 +1274,17 @@ async fn private_input_origin_does_not_change_the_chat_request() -> aw::Result<(
     profile.base_url = format!("{base}/v1");
     let provider = Arc::new(HttpProvider::new(profile, Duration::from_secs(2))?);
     for origin in [Origin::Human, Origin::Automation] {
-        let mut agent =
-            Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")).build()?;
+        let mut agent = Agent::builder()
+            .model(provider.clone(), AgentOptions::new("fixture", "model"))
+            .build()?;
         let selected = agent.default_selection()?;
         let turn = agent
             .generate_from(
                 Source::new(origin),
                 Generate::text("continue").using(&selected),
-                pending(),
-                |_| {},
             )
             .await?
-            .into_turn();
+            .into_record();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         assert_eq!(
             agent
@@ -1705,7 +1704,9 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     );
 
     let http = HttpProvider::new(profile, Duration::from_secs(3))?;
-    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
+    let mut agent = Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", "writer"))
+        .build()?;
     #[cfg(feature = "web")]
     agent.set_session_executor(Some(Arc::new(aw::session_process::SessionProcess::new(
         env!("CARGO_BIN_EXE_aw").into(),
@@ -1713,10 +1714,7 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     )?)));
     for generation in [current, reset] {
         options = options.with_generation(generation);
-        let turn = agent
-            .generate(options.generate("go"), pending(), |_| {})
-            .await?
-            .into_turn();
+        let turn = agent.generate(options.generate("go")).await?.into_record();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     }
     let (_, low) = requests.next().unwrap().await.unwrap();
@@ -1732,7 +1730,7 @@ async fn snapshot_checks_controls_and_the_later_strict_schema() -> aw::Result<()
     assert_eq!(low["text"]["verbosity"], "low");
     assert!(reset["text"].get("verbosity").is_none());
 
-    let turn = agent.prompt("next", pending(), |_| Ok(())).await?;
+    let turn = agent.prompt("next").await?.into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     let (_, body) = requests.next().unwrap().await.unwrap();
     assert_eq!(body["model"], "writer");
@@ -1771,7 +1769,8 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
     let http = aw::provider::LazyHttpProvider::new(profile.clone(), Duration::from_secs(3))?;
     let mut policy = ToolPolicy::default();
     policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
-    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer"))
+    let mut agent = Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", "writer"))
         .tool_policy(policy)
         .tool(compaction::Echo)
         .build()?;
@@ -1785,9 +1784,7 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
         .generate(
             TurnOptions::default()
                 .with_generation(request(513))
-                .generate("blocked"),
-            pending(),
-            |_| {},
+                .generate("blocked")
         )
         .await
         .is_err());
@@ -1829,21 +1826,19 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
         zeroize::Zeroizing::new("other".into()),
         Duration::from_secs(3),
     )?;
-    let mut changed =
-        Agent::builder(Arc::new(other), AgentOptions::new("work", "writer")).build()?;
+    let mut changed = Agent::builder()
+        .model(Arc::new(other), AgentOptions::new("work", "writer"))
+        .build()?;
     let blocked = changed
-        .generate(options.generate("wrong account"), pending(), |_| {})
+        .generate(options.generate("wrong account"))
         .await?
-        .into_turn();
+        .into_record();
     assert_eq!(blocked.outcome, Outcome::Failed);
     assert_eq!(
         blocked.error,
         Some(aw::Error::Denied("model snapshot credential changed").to_string())
     );
-    let first = agent
-        .generate(options.generate("go"), pending(), |_| {})
-        .await?
-        .into_turn();
+    let first = agent.generate(options.generate("go")).await?.into_record();
     assert_eq!(first.answer, "first");
     assert!(!serde_json::to_string(&first)
         .unwrap()
@@ -1852,14 +1847,16 @@ async fn request_overrides_last_through_tools_but_not_the_next_turn() -> aw::Res
     let next = agent.next_turn_id();
     let mut started = false;
     let replay = agent
-        .generate(options.generate("again"), pending(), |event| {
+        .generate(options.generate("again"))
+        .on_event(|event| {
             started |= matches!(event, aw_agent_core::AgentEvent::Started { .. });
+            Ok(())
         })
         .await;
     assert!(!started);
     assert!(matches!(replay, Err(aw::Error::Unavailable(_))));
     assert_eq!(agent.next_turn_id(), next);
-    let second = agent.prompt("next", pending(), |_| Ok(())).await?;
+    let second = agent.prompt("next").await?.into_record();
     assert_eq!(second.id, next);
     assert_eq!(second.answer, "second");
     for (i, request) in requests.into_iter().enumerate() {
@@ -1967,7 +1964,9 @@ async fn messages_manual_budget_respects_reset_limits_and_request_locks() -> aw:
     std::fs::remove_dir_all(dir)?;
 
     let http = HttpProvider::new(profile, Duration::from_secs(2))?;
-    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
+    let mut agent = Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", "writer"))
+        .build()?;
     let cases = [
         (
             TurnOptions::default().with_generation(accepted),
@@ -1984,10 +1983,7 @@ async fn messages_manual_budget_respects_reset_limits_and_request_locks() -> aw:
         (TurnOptions::default(), 2048, Some(1024), None),
     ];
     for ((options, cap, budget, temperature), wire) in cases.into_iter().zip(wires) {
-        let turn = agent
-            .generate(options.generate("go"), pending(), |_| {})
-            .await?
-            .into_turn();
+        let turn = agent.generate(options.generate("go")).await?.into_record();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         assert_eq!(turn.answer, "ok");
         let (headers, body) = wire.await.unwrap();
@@ -2012,15 +2008,13 @@ async fn chat_snapshot_body(
 ) -> aw::Result<Value> {
     use aw_agent_core::{Agent, AgentOptions, Generate};
 
-    let mut agent = Agent::builder(provider, AgentOptions::new("work", model)).build()?;
+    let mut agent = Agent::builder()
+        .model(provider, AgentOptions::new("work", model))
+        .build()?;
     let turn = agent
-        .generate(
-            Generate::text("question").settings(admitted),
-            pending(),
-            |_| {},
-        )
+        .generate(Generate::text("question").settings(admitted))
         .await?
-        .into_turn();
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     assert_eq!(turn.answer, "ok");
     let (headers, body) = wire.await.unwrap();
@@ -2413,12 +2407,14 @@ async fn text_runtime_contract_survives_a_different_listener() -> aw::Result<()>
     assert_eq!(admitted.contract().thinking, Some(false));
 
     let http = HttpProvider::new(p, Duration::from_secs(2))?;
-    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "local")).build()?;
+    let mut agent = Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", "local"))
+        .build()?;
     let options = TurnOptions::default().with_generation(admitted);
     let turn = agent
-        .generate(options.generate("question"), pending(), |_| {})
+        .generate(options.generate("question"))
         .await?
-        .into_turn();
+        .into_record();
     assert_eq!(turn.answer, "local answer");
     let (headers, body) = request.await.unwrap();
     assert!(headers.starts_with("POST /v1/chat/completions "));
@@ -2456,15 +2452,13 @@ async fn gemini_snapshot_config(
     use std::sync::Arc;
 
     let http = HttpProvider::new(profile, Duration::from_secs(2))?;
-    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", model)).build()?;
+    let mut agent = Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", model))
+        .build()?;
     let turn = agent
-        .generate(
-            Generate::text("question").settings(admitted),
-            pending(),
-            |_| {},
-        )
+        .generate(Generate::text("question").settings(admitted))
         .await?
-        .into_turn();
+        .into_record();
     assert_eq!(turn.answer, "ok");
     let (headers, body) = wire.await.unwrap();
     let id = model.strip_prefix("models/").unwrap_or(model);
@@ -2877,16 +2871,17 @@ async fn gemini_request_budget_applies_to_visible_tools() -> aw::Result<()> {
     let http = aw::provider::LazyHttpProvider::new(profile, Duration::from_secs(3))?;
     let mut policy = ToolPolicy::default();
     policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
-    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", FLASH_LITE))
+    let mut agent = Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", FLASH_LITE))
         .tool_policy(policy)
         .tool(compaction::Echo)
         .build()?;
     let options = TurnOptions::default().with_generation(request);
     let turn = agent
-        .generate(options.generate("go"), pending(), |_| {})
+        .generate(options.generate("go"))
         .await
         .expect("visible Echo must use the request budget of 0, not the default of 128")
-        .into_turn();
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     let (_, body) = wire.await.unwrap();
     assert_eq!(
@@ -2899,7 +2894,7 @@ async fn gemini_request_budget_applies_to_visible_tools() -> aw::Result<()> {
         serde_json::json!([{"text":"go"}])
     );
     assert!(matches!(
-        agent.prompt("no override", pending(), |_| Ok(())).await,
+        agent.prompt("no override").await,
         Err(aw::Error::Config(_))
     ));
     Ok(())
@@ -2933,13 +2928,14 @@ async fn gemini_snapshot_budget_applies_to_png_input() -> aw::Result<()> {
         PromptMedia::from_bytes(STANDARD.decode(PNG).unwrap()).unwrap(),
     ));
     let http = HttpProvider::new(profile, Duration::from_secs(3))?;
-    let mut agent =
-        Agent::builder(Arc::new(http), AgentOptions::new("work", FLASH_LITE)).build()?;
+    let mut agent = Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", FLASH_LITE))
+        .build()?;
     let turn = agent
-        .generate(options.generate("look"), pending(), |_| {})
+        .generate(options.generate("look"))
         .await
         .expect("PNG input must use the admitted budget of 512, not the default of 128")
-        .into_turn();
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     let (_, body) = wire.await.unwrap();
     assert_eq!(
@@ -3014,21 +3010,15 @@ async fn openai_media_stays_on_the_current_user_despite_identical_history() -> a
     ] {
         let (base, requests) = script(replies).await;
         let (mut agent, rx) = metered_echo_agent(kind, base)?;
-        let prior = agent.prompt(&prompt, pending(), |_| Ok(())).await?;
+        let prior = agent.prompt(&prompt).await?.into_record();
         assert_eq!(prior.outcome, Outcome::Completed, "{:?}", prior.error);
-        let turn = agent
-            .generate(options.generate(""), pending(), |_| {})
-            .await?
-            .into_turn();
+        let turn = agent.generate(options.generate("")).await?.into_record();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         assert_eq!(turn.answer, "seen");
         assert_eq!(turn.tool_records.len(), 1);
         assert_eq!(turn.prompt, prompt);
         assert!(!serde_json::to_string(&turn).unwrap().contains(PNG));
-        assert_eq!(
-            agent.prompt(&prompt, pending(), |_| Ok(())).await?.answer,
-            "next"
-        );
+        assert_eq!(agent.prompt(&prompt).await?.into_record().answer, "next");
 
         let mut reports = rx.try_iter();
         for (round, request) in requests.into_iter().enumerate() {
@@ -3141,7 +3131,9 @@ async fn native_media_binds_tool_context_without_overrides() -> aw::Result<()> {
             )?
             .with_meter(meter),
         );
-        let agent = Agent::builder(http.clone(), AgentOptions::new("work", "writer")).build()?;
+        let agent = Agent::builder()
+            .model(http.clone(), AgentOptions::new("work", "writer"))
+            .build()?;
         let mut ctx = InvocationContext {
             identity: agent.default_selection()?.identity().clone(),
             turn_id: 1,
@@ -3294,24 +3286,19 @@ async fn ollama_images_stay_on_the_original_turn_and_each_metered_request() -> a
     let http = HttpProvider::new(profile, Duration::from_secs(3))?.with_meter(meter);
     let mut policy = ToolPolicy::default();
     policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
-    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "fixture"))
+    let mut agent = Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", "fixture"))
         .tool_policy(policy)
         .tool(compaction::Echo)
         .build()?;
     let first = agent
-        .generate(options.generate("Look"), pending(), |_| {})
+        .generate(options.generate("Look"))
         .await?
-        .into_turn();
+        .into_record();
     assert_eq!(first.answer, "seen", "{:?}", first.error);
     assert!(!serde_json::to_string(&first).unwrap().contains(PNG));
-    assert_eq!(
-        agent.prompt("Mix", pending(), |_| Ok(())).await?.answer,
-        "mixed"
-    );
-    assert_eq!(
-        agent.prompt("Next", pending(), |_| Ok(())).await?.answer,
-        "plain"
-    );
+    assert_eq!(agent.prompt("Mix").await?.into_record().answer, "mixed");
+    assert_eq!(agent.prompt("Next").await?.into_record().answer, "plain");
 
     for (round, request) in requests.into_iter().enumerate() {
         let (_, body) = request.await.unwrap();
@@ -3423,7 +3410,9 @@ async fn ollama_snapshot_checks_the_wire_switch_not_the_effort_preference() -> a
     std::fs::remove_dir_all(dir)?;
 
     let http = HttpProvider::new(profile, Duration::from_secs(2))?;
-    let mut agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer")).build()?;
+    let mut agent = Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", "writer"))
+        .build()?;
     assert_eq!(
         high.contract().reasoning_effort,
         Some(ReasoningEffort::High)
@@ -3436,9 +3425,9 @@ async fn ollama_snapshot_checks_the_wire_switch_not_the_effort_preference() -> a
     ];
     for ((options, enabled), wire) in cases.into_iter().zip(wires) {
         let turn = agent
-            .generate(options.generate("question"), pending(), |_| {})
+            .generate(options.generate("question"))
             .await?
-            .into_turn();
+            .into_record();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         assert_eq!(turn.answer, "ok");
         let (headers, body) = wire.await.unwrap();
@@ -3479,7 +3468,8 @@ fn metered_echo_agent(
     })?);
     let mut policy = ToolPolicy::default();
     policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
-    let agent = Agent::builder(Arc::new(http), AgentOptions::new("work", "writer"))
+    let agent = Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", "writer"))
         .tool_policy(policy)
         .tool(compaction::Echo)
         .build()?;
@@ -3496,7 +3486,7 @@ async fn check_echo_release(
     let (base, mut requests) = script(replies).await;
     let gemini = kind == config::ProviderKind::Gemini;
     let (mut agent, rx) = metered_echo_agent(kind, base)?;
-    let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+    let turn = agent.prompt("hello").await?.into_record();
     let (_, body) = requests[0].try_recv().unwrap();
     let tool = &body["tools"][0];
     if gemini {
@@ -3719,7 +3709,7 @@ async fn rejected_tool_rounds_keep_independently_reported_usage() -> aw::Result<
     ] {
         let (base, mut requests) = script(vec![reply, (400, "text/plain", Vec::new())]).await;
         let (mut agent, rx) = metered_echo_agent(kind, base)?;
-        let turn = agent.prompt("hello", pending(), |_| Ok(())).await?;
+        let turn = agent.prompt("hello").await?.into_record();
         assert_eq!(turn.outcome, Outcome::Failed, "{kind:?}");
         assert!(turn.tool_records.is_empty());
         assert_eq!(turn.invocations.len(), 1);
@@ -3781,8 +3771,9 @@ async fn retry_only_a_refused_connection_and_classify_private_limits() -> aw::Re
         let mut profile = config::builtins().remove("llama").unwrap();
         profile.base_url = url;
         let provider = HttpProvider::new(profile, Duration::from_secs(2))?;
-        let mut agent =
-            Agent::builder(Arc::new(provider), AgentOptions::new("fixture", "model")).build()?;
+        let mut agent = Agent::builder()
+            .model(Arc::new(provider), AgentOptions::new("fixture", "model"))
+            .build()?;
         agent.set_pre_dispatch_retries(1)?;
         Ok::<_, aw::Error>(agent)
     };
@@ -3792,7 +3783,7 @@ async fn retry_only_a_refused_connection_and_classify_private_limits() -> aw::Re
     let socket = tokio::net::TcpSocket::new_v4()?;
     socket.bind("127.0.0.1:0".parse().unwrap())?;
     let mut agent = make_agent(format!("http://{}", socket.local_addr()?))?;
-    let t = agent.prompt("test", pending(), |_| Ok(())).await?;
+    let t = agent.prompt("test").await?.into_record();
     assert_eq!(t.invocations.len(), 2, "{:?}", t.error);
     assert!(t.invocations.iter().all(|i| i.outcome == "not_dispatched"));
 
@@ -3804,7 +3795,7 @@ async fn retry_only_a_refused_connection_and_classify_private_limits() -> aw::Re
         let body = serde_json::json!({"error":{"code":code,"message":"PRIVATE_MESSAGE"}});
         let (base, _) = fixture(429, "application/json", serde_json::to_vec(&body).unwrap()).await;
         let mut agent = make_agent(base)?;
-        let t = agent.prompt("test", pending(), |_| Ok(())).await?;
+        let t = agent.prompt("test").await?.into_record();
         assert_eq!(t.invocations.len(), 1);
         assert_eq!(t.invocations[0].outcome, "failed_or_cancelled");
         let message = t.error.unwrap();

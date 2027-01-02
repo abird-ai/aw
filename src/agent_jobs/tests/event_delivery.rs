@@ -69,22 +69,23 @@ async fn general_subscription_wakes_a_live_recipient() {
     let slot = Arc::new(EventRouterSlot::default());
     slot.replace(router.clone()).unwrap();
     let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let mut agent = Agent::builder(
-        Arc::new(Recipient(tx)),
-        AgentOptions::new("fixture", "model"),
-    )
-    .account(
-        aw_agent_core::AccountDescriptor::personal(
-            "fixture",
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(Recipient(tx)),
+            AgentOptions::new("fixture", "model"),
+        )
+        .account(
+            aw_agent_core::AccountDescriptor::personal(
+                "fixture",
+                actor.clone(),
+                "local",
+                ["model".into()],
+            ),
             actor.clone(),
             "local",
-            ["model".into()],
-        ),
-        actor.clone(),
-        "local",
-    )
-    .build()
-    .unwrap();
+        )
+        .build()
+        .unwrap();
     let [_, subscribe] = aw_tools_adapter::events::model_tools(slot);
     agent.register_host_tool(subscribe.clone()).unwrap();
     let selection = agent

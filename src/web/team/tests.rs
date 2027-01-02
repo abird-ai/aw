@@ -73,13 +73,14 @@ fn setup_at(address: SocketAddr) -> (Router, TeamState, SessionStore, Arc<Atomic
         let actor = PrincipalId::new(roster.principal(id).unwrap()).unwrap();
         let account = format!("{id}-account");
         let provider = Arc::new(Fake(calls.clone()));
-        let agent = Agent::builder(
-            provider.clone(),
-            AgentOptions::new(account.clone(), "fixture-model"),
-        )
-        .account(descriptor(&account, &actor), actor.clone(), "local")
-        .build()
-        .unwrap();
+        let agent = Agent::builder()
+            .model(
+                provider.clone(),
+                AgentOptions::new(account.clone(), "fixture-model"),
+            )
+            .account(descriptor(&account, &actor), actor.clone(), "local")
+            .build()
+            .unwrap();
         agent
             .register_provider_account(descriptor("common", &actor), provider)
             .unwrap();
@@ -163,13 +164,14 @@ fn setup_with_delegated_surface() -> (
         let actor = PrincipalId::new(roster.principal(id).unwrap()).unwrap();
         let account = format!("{id}-account");
         let provider = Arc::new(Fake(calls.clone()));
-        let agent = Agent::builder(
-            provider.clone(),
-            AgentOptions::new(account.clone(), "fixture-model"),
-        )
-        .account(descriptor(&account, &actor), actor.clone(), "local")
-        .build()
-        .unwrap();
+        let agent = Agent::builder()
+            .model(
+                provider.clone(),
+                AgentOptions::new(account.clone(), "fixture-model"),
+            )
+            .account(descriptor(&account, &actor), actor.clone(), "local")
+            .build()
+            .unwrap();
         agent
             .register_provider_account(descriptor("common", &actor), provider)
             .unwrap();

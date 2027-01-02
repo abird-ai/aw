@@ -2556,7 +2556,7 @@ mod tests {
         fs::write(root.join("a.txt"), "terminal\n").unwrap();
         let actor = PrincipalId::new("local").unwrap();
         let agent = configure(
-            Agent::builder(
+            Agent::builder().model(
                 Arc::new(UnusedProvider),
                 AgentOptions::new("fixture", "model"),
             ),
@@ -2720,7 +2720,7 @@ mod tests {
 
         let actor = PrincipalId::new("local").unwrap();
         let agent = configure(
-            Agent::builder(
+            Agent::builder().model(
                 Arc::new(UnusedProvider),
                 AgentOptions::new("fixture", "model"),
             ),
@@ -2884,7 +2884,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a.txt"), "a\n").unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -2952,7 +2952,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a.txt"), "a\n").unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -2960,12 +2960,13 @@ mod tests {
         let configured = crate::configure_with_runtime(builder, actor.clone(), &tools).unwrap();
         let runtime = configured.job_runtime.unwrap();
         let mut agent = configured.builder.build().unwrap();
-        let mut other = Agent::builder(
-            Arc::new(UnusedProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .build()
-        .unwrap();
+        let mut other = Agent::builder()
+            .model(
+                Arc::new(UnusedProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .build()
+            .unwrap();
         assert!(runtime.bind_memory_owner(&mut other).is_err());
         assert!(other.execution_binding().is_none());
         runtime.bind_memory_owner(&mut agent).unwrap();
@@ -3020,7 +3021,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -3086,7 +3087,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a.txt"), "native\n").unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -3741,7 +3742,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -3783,7 +3784,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -3808,7 +3809,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -3845,7 +3846,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -4089,7 +4090,7 @@ mod graph_policy_tests {
         let mut options = LocalToolOptions::new(root, mode);
         options.selected_tools = native.iter().map(|tool| tool.name().to_owned()).collect();
         let agent = configure(
-            Agent::builder(
+            Agent::builder().model(
                 Arc::new(UnusedProvider),
                 AgentOptions::new("fixture", "model"),
             ),
@@ -4154,7 +4155,7 @@ mod graph_policy_tests {
         fs::create_dir_all(&root).unwrap();
         let actor = PrincipalId::new("local").unwrap();
         let agent = configure(
-            Agent::builder(
+            Agent::builder().model(
                 Arc::new(UnusedProvider),
                 AgentOptions::new("fixture", "model"),
             ),

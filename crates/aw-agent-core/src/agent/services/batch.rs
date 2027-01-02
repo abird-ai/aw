@@ -61,6 +61,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
         // without a partial mutation or fabricated ToolStarted.
         let mut batch = Vec::new();
         let mut denied = std::collections::BTreeMap::<String, &'static str>::new();
+        let mut submissions = std::collections::BTreeSet::new();
         let mut revisions =
             std::collections::BTreeMap::<String, (ToolCall, ToolSource, ToolEffect)>::new();
         for (ordinal, call) in calls.iter().enumerate() {
@@ -235,6 +236,54 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     continue;
                 }
             }
+            let dispatch = if self.family.is_some()
+                && spec.effect == ToolEffect::Process
+                && matches!(dispatch, tool::NativeDispatch::Ordinary)
+            {
+                match specialist::Prepared::bind(
+                    agent,
+                    &self.active_selection,
+                    &approved,
+                    tool.as_ref(),
+                    self.residence
+                        .as_deref()
+                        .map(resident::Residence::grants)
+                        .or(self.retry_grants.as_deref()),
+                ) {
+                    Ok(Some(pinned)) => {
+                        if let Some(key) = pinned.single_use_key() {
+                            if !submissions.insert(key) {
+                                denied.insert(call.id.clone(), "duplicate single-use specialist");
+                                continue;
+                            }
+                        }
+                        if let Some(handlers) = agent.lifecycle().filter(|r| r.starts_children()) {
+                            controlled(
+                                access.check(&mut self.selection_reader),
+                                cancel.as_mut(),
+                                deadline,
+                            )
+                            .await?;
+                            access.check_tool(&approved.name, None)?;
+                            if handlers
+                                .start_child(HookContext::new(id, &self.identity), &approved, spec)
+                                .is_err()
+                            {
+                                denied.insert(call.id.clone(), "specialist request withheld");
+                                continue;
+                            }
+                        }
+                        tool::NativeDispatch::Specialist(pinned)
+                    }
+                    Ok(None) => dispatch,
+                    Err(_) => {
+                        denied.insert(call.id.clone(), "specialist binding unavailable");
+                        continue;
+                    }
+                }
+            } else {
+                dispatch
+            };
             batch.push((approved, tool, spec, dispatch));
         }
         // Only a fully authorized revision needs a second whole-group
@@ -305,6 +354,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                 self.turn.context_messages.push(message.clone());
                 self.messages.push(message);
             }
+            agent.batch_finished(id, round + 1, calls.len());
             if let Some(error) = veto {
                 return Err(error);
             }
@@ -402,6 +452,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     self.turn.context_messages.push(result.clone());
                     self.messages.push(result);
                 }
+                agent.batch_finished(id, round + 1, calls.len());
                 record_input(
                     &mut self.sources,
                     id,

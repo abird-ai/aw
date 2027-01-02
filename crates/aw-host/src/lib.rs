@@ -869,7 +869,8 @@ mod tests {
         policy
             .permit_host(actor.clone(), "read", &ToolEffect::Read)
             .unwrap();
-        let builder = Agent::builder(Arc::new(NoInference), AgentOptions::new("test", "model"))
+        let builder = Agent::builder()
+            .model(Arc::new(NoInference), AgentOptions::new("test", "model"))
             .tool_policy(policy);
         let mut opts = LocalToolOptions::new(".", ToolMode::Off);
         opts.concurrency = LocalToolConcurrency {
@@ -891,7 +892,8 @@ mod tests {
 
         let mut retargeted = opts.clone();
         retargeted.execution_site = "remote-site".into();
-        let builder = Agent::builder(Arc::new(NoInference), AgentOptions::new("test", "model"))
+        let builder = Agent::builder()
+            .model(Arc::new(NoInference), AgentOptions::new("test", "model"))
             .tool_policy(actual);
         assert!(matches!(
             LocalHost::new(actor, &retargeted).configure(builder),
@@ -956,7 +958,8 @@ mod tests {
             Err(Error::Denied(_))
         ));
 
-        let builder = Agent::builder(Arc::new(NoInference), AgentOptions::new("test", "model"));
+        let builder =
+            Agent::builder().model(Arc::new(NoInference), AgentOptions::new("test", "model"));
         let agent = LocalHost::new(actor.clone(), &opts)
             .with_authenticated_policy(&context, &[grant], &[])
             .unwrap()
@@ -999,7 +1002,8 @@ mod tests {
     fn captured_tool_grant_evidence_dies_on_revoke_and_does_not_revive_on_regrant() {
         let actor = PrincipalId::new("host:local").unwrap();
         let opts = LocalToolOptions::new(".", ToolMode::ReadOnly);
-        let builder = Agent::builder(Arc::new(NoInference), AgentOptions::new("test", "model"));
+        let builder =
+            Agent::builder().model(Arc::new(NoInference), AgentOptions::new("test", "model"));
         let mut agent = configure_local(builder, actor.clone(), &opts)
             .unwrap()
             .build()
@@ -1075,7 +1079,8 @@ mod tests {
         actor: &PrincipalId,
     ) -> (Agent, ToolBindingAuthority, AuthenticatedToolGrantEvidence) {
         let opts = LocalToolOptions::new(".", ToolMode::ReadOnly);
-        let builder = Agent::builder(Arc::new(NoInference), AgentOptions::new("test", "model"));
+        let builder =
+            Agent::builder().model(Arc::new(NoInference), AgentOptions::new("test", "model"));
         let agent = configure_local(builder, actor.clone(), &opts)
             .unwrap()
             .build()

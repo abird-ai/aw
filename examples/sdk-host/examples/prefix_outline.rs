@@ -6,7 +6,7 @@ use aw_agent_core::{
     compaction::{CompactionPrefix, Compactor},
     Agent, AgentOptions, CompactionPolicy, ComponentVersion, Error, ExtensionRegistry, Result,
 };
-use std::{future::pending, sync::Arc};
+use std::sync::Arc;
 
 struct Outline;
 impl Compactor for Outline {
@@ -33,13 +33,14 @@ async fn main() -> Result<()> {
             Arc::new(Outline),
         )
     })?;
-    let mut agent = Agent::builder(
-        Arc::new(fixture::LocalFixture),
-        AgentOptions::new("fixture", "echo"),
-    )
-    .build()?;
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(fixture::LocalFixture),
+            AgentOptions::new("fixture", "echo"),
+        )
+        .build()?;
     for prompt in ["Choose a color", "Remember blue", "Keep this turn verbatim"] {
-        agent.prompt(prompt, pending(), |_| Ok(())).await?;
+        agent.prompt(prompt).await?.into_record();
     }
     let policy = CompactionPolicy {
         keep_recent: 1,

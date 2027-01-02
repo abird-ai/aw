@@ -166,13 +166,14 @@ async fn install(
 async fn review(agent: &mut Agent, source: &str) -> Result<String> {
     let before = agent.turns().len();
     assert!(matches!(
-        agent.prompt("block", pending(), |_| Ok(())).await,
+        agent.prompt("block").await,
         Err(Error::Denied("Process Agent Hook veto"))
     ));
     assert_eq!(agent.turns().len(), before);
     let turn = agent
-        .prompt(format!("Review:\n{source}"), pending(), |_| Ok(()))
-        .await?;
+        .prompt(format!("Review:\n{source}"))
+        .await?
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(turn.tool_records.len(), 1);
     let record = &turn.tool_records[0];
@@ -462,7 +463,8 @@ async fn main() -> Result<()> {
     };
     let (_, mut binding) = attach(&registry, &installed)?;
     let activate = |registry: &ExtensionRegistry, package: &ProcessInstallation| -> Result<Agent> {
-        let mut agent = Agent::builder(Arc::new(Reviewer), options.clone())
+        let mut agent = Agent::builder()
+            .model(Arc::new(Reviewer), options.clone())
             .account(
                 AccountDescriptor::personal("fixture", actor.clone(), "local", ["review".into()]),
                 actor.clone(),

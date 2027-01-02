@@ -139,7 +139,8 @@ fn setup(
         tool,
         oversized,
     });
-    let agent = Agent::builder(provider, AgentOptions::new("my-account", "aux-model"))
+    let agent = Agent::builder()
+        .model(provider, AgentOptions::new("my-account", "aux-model"))
         .build()
         .unwrap();
     let journal = Journal {
@@ -462,7 +463,7 @@ async fn fixed_prompt_source_revocation_stops_disclosure_before_intent() {
 
     allowed.store(true, Ordering::SeqCst);
     assert!(matches!(
-        agent.prompt("ordinary Turn", pending(), |_| Ok(())).await,
+        agent.prompt("ordinary Turn").await,
         Err(Error::Denied("source context revoked"))
     ));
     assert!(agent.turns().is_empty());

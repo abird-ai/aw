@@ -3,7 +3,7 @@
 use super::files::{Access, Scopes};
 use crate::{runtime, Host};
 use aw::{AgentEvent, CancellationToken, Error, Result};
-use aw_agent_core::Turn;
+use aw_agent_core::TurnRecord as Turn;
 use std::{
     collections::{BTreeSet, VecDeque},
     path::PathBuf,
@@ -1067,18 +1067,12 @@ fn execute(host: &mut Host, view: &Projection, command: Command) -> Result<()> {
                     ))
                 } else {
                     agent
-                        .generate_from(
-                            source.attribution(),
-                            aw_agent_core::Generate::text(&prompt)
-                                .using(&selected)
-                                .deliver(&mut on_event),
-                            async move {
+                        .generate_from(source.attribution(),aw_agent_core::Generate::text(&prompt)
+                                .using(&selected)).on_output(&mut on_event).cancel_when(async move {
                                 tokio::select! {_=cancel.cancelled()=>{},_=crate::interrupt()=>{}}
-                            },
-                            |_| {},
-                        )
+                            })
                         .await
-                        .map(aw_agent_core::Generation::into_turn)
+                        .map(aw_agent_core::Turn::into_record)
                 }
             };
             let result = {

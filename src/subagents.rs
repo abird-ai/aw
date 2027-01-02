@@ -3114,7 +3114,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
         prepared: &mut Prepared,
         owner: &aw::actor_owner::Service,
         cancellation: CancellationToken,
-    ) -> Result<aw_agent_core::Turn> {
+    ) -> Result<aw_agent_core::TurnRecord> {
         owner
             .run_once_selected_with_cancel(
                 &mut prepared.agent,
@@ -3128,7 +3128,7 @@ You are a bounded child Agent. Complete only the delegated task. Return a concis
             ))
     }
 
-    fn finish_scoped_initial_turn(prepared: &mut Prepared, result: &Result<aw_agent_core::Turn>) {
+    fn finish_scoped_initial_turn(prepared: &mut Prepared, result: &Result<aw_agent_core::TurnRecord>) {
         if let Some(scope) = prepared.agent.execution_scope().cloned() {
             let unresolved = match result {
                 Ok(turn) => turn.needs_reconciliation,
@@ -3607,7 +3607,7 @@ mod tests {
     use aw_agent_core::{
         AccountDescriptor, AgentExecutionBinding, DeltaSink, InvocationScope,
         JournalEntry, ModelCall, ModelIntent, ModelOutput, Outcome, PrincipalId, Provider,
-        RequestSupport, ToolCall, ToolContext, ToolEffect, ToolRecord, ToolStatus, Turn,
+        RequestSupport, ToolCall, ToolContext, ToolEffect, ToolRecord, ToolStatus, TurnRecord as Turn,
         TurnJournal, TurnStart, Usage,
     };
     use aw_agent_core::{Message, ModelFuture, ModelReply, Role};
@@ -3888,7 +3888,7 @@ mod tests {
                 job_ref: Arc::new(Mutex::new(None)),
             });
             let actor = PrincipalId::new("local").unwrap();
-            let builder = Agent::builder(
+            let builder = Agent::builder().model(
                 provider,
                 AgentOptions::new("fixture-account", "fixture-model"),
             );
@@ -3939,15 +3939,11 @@ mod tests {
                 .unwrap();
             let turn = tokio::time::timeout(
                 Duration::from_secs(8),
-                agent.prompt(
-                    &format!("model-first workflow {}", workflow.label()),
-                    std::future::pending::<()>(),
-                    |_| Ok(()),
-                ),
+                agent.prompt(format!("model-first workflow {}", workflow.label())),
             )
             .await
             .expect("model-first workflow timed out")
-            .unwrap();
+            .unwrap().into_record();
             assert_eq!(
                 turn.outcome,
                 aw::conversation::Outcome::Completed,
@@ -4173,15 +4169,11 @@ mod tests {
 
         let turn = tokio::time::timeout(
             Duration::from_secs(8),
-            agent.prompt(
-                "model-first Agent workflow",
-                std::future::pending::<()>(),
-                |_| Ok(()),
-            ),
+            agent.prompt("model-first Agent workflow"),
         )
         .await
         .expect("model-first Agent workflow timed out")
-        .unwrap();
+        .unwrap().into_record();
         assert_eq!(turn.outcome, aw::conversation::Outcome::Completed);
         assert_eq!(turn.answer, "parent Agent workflow complete");
         assert_eq!(turn.tool_records.len(), 1);
@@ -5432,7 +5424,7 @@ mod tests {
     #[tokio::test]
     async fn prepared_read_cancelled_inside_validation_never_enters_native_tool() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let agent = Agent::builder(
+        let agent = Agent::builder().model(
             Arc::new(EchoProvider {
                 calls: calls.clone(),
             }),
@@ -6022,15 +6014,11 @@ mod tests {
 
         let turn = tokio::time::timeout(
             Duration::from_secs(8),
-            agent.prompt(
-                "run one delegated whole graph",
-                std::future::pending::<()>(),
-                |_| Ok(()),
-            ),
+            agent.prompt("run one delegated whole graph"),
         )
         .await
         .expect("whole-Graph delegate must not deadlock")
-        .unwrap();
+        .unwrap().into_record();
         assert_eq!(turn.outcome, aw::conversation::Outcome::Completed);
         assert_eq!(turn.answer, "whole graph parent done");
         assert_eq!(parent_calls.load(Ordering::SeqCst), 2);
@@ -6205,13 +6193,11 @@ mod tests {
 
         let turn = tokio::time::timeout(
             Duration::from_secs(8),
-            agent.prompt("parent graph agent", std::future::pending::<()>(), |_| {
-                Ok(())
-            }),
+            agent.prompt("parent graph agent"),
         )
         .await
         .expect("nested Agent Graph must not deadlock on the parent controller")
-        .unwrap();
+        .unwrap().into_record();
         assert_eq!(turn.outcome, aw::conversation::Outcome::Completed);
         assert_eq!(turn.answer, "parent graph answer");
         assert_eq!(parent_calls.load(Ordering::SeqCst), 2);
@@ -6255,9 +6241,9 @@ mod tests {
         // the old node context. Neither child acquired the parent's batch grant.
         std::fs::write(workspace.join("marker"), "independent read").unwrap();
         let later = agent
-            .prompt("independent graph", std::future::pending(), |_| Ok(()))
+            .prompt("independent graph")
             .await
-            .unwrap();
+            .unwrap().into_record();
         assert_eq!(later.id, turn.id + 1);
         assert_eq!(later.outcome, Outcome::Completed);
         let [record] = later.tool_records.as_slice() else {

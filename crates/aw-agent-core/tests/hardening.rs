@@ -41,15 +41,16 @@ fn agent(limit: usize) -> (Agent, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut options = AgentOptions::new("model-account", "fixture-model");
     options.max_output_bytes = limit;
-    let agent = Agent::builder(
-        Arc::new(IgnoringSink {
-            calls: calls.clone(),
-            fragments: vec!["safe", " too long", "tail"],
-        }),
-        options,
-    )
-    .build()
-    .unwrap();
+    let agent = Agent::builder()
+        .model(
+            Arc::new(IgnoringSink {
+                calls: calls.clone(),
+                fragments: vec!["safe", " too long", "tail"],
+            }),
+            options,
+        )
+        .build()
+        .unwrap();
     (agent, calls)
 }
 fn selection(agent: &Agent) -> ProviderSelection {
@@ -165,10 +166,7 @@ impl SummaryJournal for Journal {
 #[tokio::test]
 async fn ignored_output_limit_cannot_complete_chat_or_reenter_model_context() {
     let (mut a, calls) = agent(4);
-    let turn = a
-        .prompt("fixture", pending::<()>(), |_| Ok(()))
-        .await
-        .unwrap();
+    let turn = a.prompt("fixture").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Failed);
     assert_eq!(turn.answer, "safe");
     assert_eq!(turn.invocations[0].outcome, "stream_rejected");
@@ -196,7 +194,8 @@ async fn ignored_observer_rejection_is_sticky_and_no_more_deltas_are_delivered()
     let (mut a, _) = agent(4096);
     let mut observations = 0;
     let turn = a
-        .prompt("fixture", pending::<()>(), |event| {
+        .prompt("fixture")
+        .on_output(|event| {
             if matches!(event, AgentEvent::Delta { .. }) {
                 observations += 1;
                 return Err(Error::Denied("observer rejected output"));
@@ -204,7 +203,8 @@ async fn ignored_observer_rejection_is_sticky_and_no_more_deltas_are_delivered()
             Ok(())
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(observations, 1);
     assert_eq!(turn.outcome, Outcome::Failed);
     assert_eq!(turn.invocations.len(), 1);
@@ -469,10 +469,7 @@ async fn chat_account_revoked_in_model_intent_never_enters_provider() {
     };
     a.load_history(HistoryState::default(), Some(Arc::new(journal)))
         .unwrap();
-    let turn = a
-        .prompt("fixture", pending::<()>(), |_| Ok(()))
-        .await
-        .unwrap();
+    let turn = a.prompt("fixture").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Failed);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(turn.invocations[0].meta.is_none());
@@ -490,10 +487,7 @@ async fn chat_source_revoked_in_model_intent_never_enters_provider() {
         })),
     )
     .unwrap();
-    let turn = a
-        .prompt("fixture", pending::<()>(), |_| Ok(()))
-        .await
-        .unwrap();
+    let turn = a.prompt("fixture").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Failed);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
@@ -550,25 +544,28 @@ async fn account_revocation_by_started_observer_prevents_tool_entry() {
         "local",
         ["fixture-model".to_owned()],
     );
-    let mut a = Agent::builder(
-        Arc::new(ProposeTool),
-        AgentOptions::new("model-account", "fixture-model"),
-    )
-    .account(descriptor, actor, "local")
-    .tool(CountTool(calls.clone()))
-    .tool_policy(policy)
-    .build()
-    .unwrap();
+    let mut a = Agent::builder()
+        .model(
+            Arc::new(ProposeTool),
+            AgentOptions::new("model-account", "fixture-model"),
+        )
+        .account(descriptor, actor, "local")
+        .tool(CountTool(calls.clone()))
+        .tool_policy(policy)
+        .build()
+        .unwrap();
     let accounts = a.provider_accounts();
     let turn = a
-        .prompt("fixture", pending::<()>(), |event| {
+        .prompt("fixture")
+        .on_output(|event| {
             if matches!(event, AgentEvent::ToolStarted { .. }) {
                 accounts.revoke("model-account")?;
             }
             Ok(())
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Failed);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(turn.tool_records[0].status, ToolStatus::Interrupted);

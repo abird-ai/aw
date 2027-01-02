@@ -148,7 +148,23 @@ pub trait AgentStepGate: Send + Sync {
 pub trait WriterEpochFence: Send + Sync {
     fn verify(&self) -> Result<()>;
 }
-type ClaimedInputVerification<'a> = dyn Fn(&ActorMessage, u64) -> Result<()> + Send + Sync + 'a;
+#[cfg(feature = "realtime")]
+pub mod realtime;
+mod session;
+pub mod watcher;
+
+enum Claim<'a> {
+    Next(Option<&'a crate::TurnOptions>),
+    Resume(&'a crate::Checkpoint, &'a str),
+    #[cfg(feature = "realtime")]
+    Immediate(ActorMessage, &'a crate::TurnOptions),
+}
+pub use session::{
+    ApprovalDecision, BoundApprovals, BoundInputs, HookedController, Session, SessionAccess,
+    SessionApprovals, SessionInputs, SessionJournal, TurnDrive,
+};
+
+pub type ClaimedInputVerification<'a> = dyn Fn(&ActorMessage, u64) -> Result<()> + Send + Sync + 'a;
 
 /// Capture-only borrow. A delegating gate cannot expose the controller's
 /// control methods, return cached evidence, or substitute the requested tool.
@@ -549,6 +565,11 @@ impl AgentSessionController {
     }
     fn check_agent_binding(&self, agent: &Agent) -> Result<()> {
         self.verify_writer_fence()?;
+        if agent.reviews_answer() {
+            return Err(Error::Unavailable(
+                "finish review requires direct text execution",
+            ));
+        }
         if agent.actor() != &self.principal
             || (agent.has_default_account() && agent.default_identity()?.actor != self.principal)
         {
@@ -836,128 +857,13 @@ impl AgentSessionController {
             r.poll_notification(&self.principal, self.actor, self.writer_epoch, current_turn)
         })
     }
-    /// A single queued Input becomes precisely one new Agent Turn. After an
-    /// uncertain host/Agent failure, the claim stays marked Unknown and blocks
-    /// further automatic dispatch; no automatic retry or reuse of input ID.
-    pub async fn run_once<F>(&self, agent: &mut Agent, on_event: F) -> Result<Option<Turn>>
-    where
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
-    {
-        self.run_once_inner(agent, None, None, None, on_event).await
-    }
-    /// Use the exact previously selected parent-approved child route, not an
-    /// arbitrary default/payer/credential. One normal journaled Agent Turn.
-    pub async fn run_once_selected<F>(
-        &self,
-        agent: &mut Agent,
-        selection: &crate::ProviderSelection,
-        on_event: F,
-    ) -> Result<Option<Turn>>
-    where
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
-    {
-        self.run_once_inner(agent, Some(selection), None, None, on_event)
-            .await
-    }
-    /// A parent's existing CancellationToken is a *cooperative* Turn cancel
-    /// wired into this SAME Agent attempt, not a dropped future/retry.
-    pub async fn run_once_selected_with_cancel<F>(
-        &self,
-        agent: &mut Agent,
-        selected: &crate::ProviderSelection,
-        parent_cancel: CancellationToken,
-        on_event: F,
-    ) -> Result<Option<Turn>>
-    where
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
-    {
-        self.run_once_inner(agent, Some(selected), Some(parent_cancel), None, on_event)
-            .await
-    }
-    /// The only accepted-input hook for a host with an existing durable
-    /// queue receipt. The verifier sees the *actual claimed message* after
-    /// priority selection and before ANY model dispatch/effect intent.
-    /// A failed verification retains an UNKNOWN claim, never auto-requeued.
-    pub async fn run_once_verified<F, V>(
-        &self,
-        agent: &mut Agent,
-        verify: &V,
-        on_event: F,
-    ) -> Result<Option<Turn>>
-    where
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
-        V: Fn(&ActorMessage, u64) -> Result<()> + Send + Sync,
-    {
-        self.run_once_inner(agent, None, None, Some(verify), on_event)
-            .await
-    }
-
-    /// Cooperative cancellation of the original default-provider claim.
-    /// Retain the same verification and factual Turn settlement; never
-    /// drop the owning future to signal cancellation.
-    pub async fn run_once_verified_with_cancel<F, V>(
-        &self,
-        agent: &mut Agent,
-        parent_cancel: CancellationToken,
-        verify: &V,
-        on_event: F,
-    ) -> Result<Option<Turn>>
-    where
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
-        V: Fn(&ActorMessage, u64) -> Result<()> + Send + Sync,
-    {
-        self.run_once_inner(agent, None, Some(parent_cancel), Some(verify), on_event)
-            .await
-    }
-
-    /// Exact selected-provider counterpart used by a durable owning host.
-    /// Participant-shared Sessions use this with the participant's explicitly
-    /// authorized provider selection and the same claimed Input/Turn writer.
-    pub async fn run_once_verified_selected<F, V>(
-        &self,
-        agent: &mut Agent,
-        selected: &crate::ProviderSelection,
-        verify: &V,
-        on_event: F,
-    ) -> Result<Option<Turn>>
-    where
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
-        V: Fn(&ActorMessage, u64) -> Result<()> + Send + Sync,
-    {
-        self.run_once_inner(agent, Some(selected), None, Some(verify), on_event)
-            .await
-    }
-
-    /// Exact selected-provider counterpart used by a durable child owner. The
-    /// already accepted Input proof, parent cancellation and provider lease all
-    /// feed the same Agent Turn/step-gate path; no second model loop exists.
-    pub async fn run_once_verified_selected_with_cancel<F, V>(
-        &self,
-        agent: &mut Agent,
-        selected: &crate::ProviderSelection,
-        parent_cancel: CancellationToken,
-        verify: &V,
-        on_event: F,
-    ) -> Result<Option<Turn>>
-    where
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
-        V: Fn(&ActorMessage, u64) -> Result<()> + Send + Sync,
-    {
-        self.run_once_inner(
-            agent,
-            Some(selected),
-            Some(parent_cancel),
-            Some(verify),
-            on_event,
-        )
-        .await
-    }
-    async fn run_once_inner<F>(
+    async fn run_claim<F>(
         &self,
         agent: &mut Agent,
         selected: Option<&crate::ProviderSelection>,
-        parent_cancel: Option<CancellationToken>,
-        verification: Option<&ClaimedInputVerification<'_>>,
+        parent_cancel: Option<&CancellationToken>,
+        verification: &ClaimedInputVerification<'_>,
+        claim: Claim<'_>,
         on_event: F,
     ) -> Result<Option<Turn>>
     where
@@ -973,8 +879,42 @@ impl AgentSessionController {
             ));
         }
         let turn_id = agent.next_turn_id();
-        let claimed = self.with_runtime(|r| {
-            r.claim_next_input(&self.principal, self.actor, self.writer_epoch, turn_id)
+        let checkpoints = agent.uses_read_checkpoints();
+        let (resume, options) = match &claim {
+            Claim::Next(options) => (None, *options),
+            Claim::Resume(checkpoint, operation) => (Some((*checkpoint, *operation)), None),
+            #[cfg(feature = "realtime")]
+            Claim::Immediate(_, options) => (None, Some(*options)),
+        };
+        if let Some(options) = options {
+            if agent.is_journaled() {
+                return Err(Error::Unavailable(
+                    "managed journal requires original Turn options",
+                ));
+            }
+            selected
+                .ok_or(Error::Unavailable("missing provider selection"))?
+                .validate_turn_options(options)?;
+        }
+        let claimed = self.with_runtime(|r| match claim {
+            #[cfg(feature = "realtime")]
+            Claim::Immediate(message, _) => r
+                .claim_immediate(&self.principal, self.actor, turn_id, message)
+                .map(Some),
+            Claim::Resume(checkpoint, _)
+                if checkpoints && checkpoint.turn == turn_id && selected.is_some() =>
+            {
+                r.recover_claim(&self.principal, self.actor, self.writer_epoch, turn_id)
+                    .map(Some)
+            }
+            Claim::Resume(..) => Err(Error::Conflict("checkpoint does not match a selected Turn")),
+            Claim::Next(_) => r.claim_next_input(
+                &self.principal,
+                self.actor,
+                self.writer_epoch,
+                turn_id,
+                checkpoints,
+            ),
         })?;
         let Some(claimed) = claimed else {
             return Ok(None);
@@ -985,8 +925,8 @@ impl AgentSessionController {
             turn_id,
             armed: true,
         };
-        if let Some(verify) = verification {
-            verify(&claimed.message, turn_id)?;
+        if resume.is_none() {
+            verification(&claimed.message, turn_id)?;
         }
         match (selected, claimed.authority_segment.evidence.as_ref()) {
             (Some(selected), Some(evidence)) => {
@@ -1024,24 +964,41 @@ impl AgentSessionController {
                 claimed.cancellation.cancelled().await;
             }
         };
-        let result = guard
-            .agent
-            .prompt_with_step_gate(
-                selected,
-                (claimed.message.payload, source),
-                combined_cancel,
-                on_event,
-                self,
-            )
-            .await;
+        let result = match resume {
+            None => {
+                guard
+                    .agent
+                    .prompt_with_step_gate(
+                        selected,
+                        (claimed.message.payload, source, options),
+                        combined_cancel,
+                        on_event,
+                        self,
+                    )
+                    .await
+            }
+            Some((checkpoint, operation)) => {
+                guard
+                    .agent
+                    .resume_reads(
+                        checkpoint,
+                        operation,
+                        selected.ok_or(Error::Conflict("missing recovery selection"))?,
+                        combined_cancel,
+                        on_event,
+                        Some((self, &claimed.message.payload, &source)),
+                    )
+                    .await
+            }
+        };
         let lost = guard.fence_if_lost()?;
         match result {
-            Ok(mut turn) if turn.id == turn_id => {
+            Ok(mut turn) if turn.record().id == turn_id => {
                 self.verify_writer_fence()?;
                 if lost {
                     // Preserve the settled result and usage, not permission to
                     // advance the queue or settle the uncertain Actor claim.
-                    turn.needs_reconciliation = true;
+                    turn.record.needs_reconciliation = true;
                     return Ok(Some(turn));
                 }
                 self.with_runtime(|r| {
@@ -1329,6 +1286,14 @@ impl Drop for ClaimGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl AgentSessionController {
+        async fn next(&self, agent: &mut Agent) -> Result<Option<crate::TurnRecord>> {
+            self.drive(agent, None, &|_, _| Ok(()))
+                .run_next()
+                .await
+                .map(|turn| turn.map(Turn::into_record))
+        }
+    }
     use crate::{
         AdmittedInputSource, HistoryState, InvocationScope, InvocationStart, JournalAppend,
         JournalEntry, JournalFuture, ModelCall, ModelFuture, ModelIntent, ModelOutput, ModelReply,
@@ -1357,6 +1322,12 @@ mod tests {
         PrincipalId::new("local").unwrap()
     }
     fn runtime_with_scope(persisted: bool) -> (AgentSessionController, ActorKey) {
+        runtime_with_microphone(persisted, false)
+    }
+    fn runtime_with_microphone(
+        persisted: bool,
+        microphone: bool,
+    ) -> (AgentSessionController, ActorKey) {
         let key = RuntimeKey {
             id: nz(77),
             generation: nz(1),
@@ -1370,7 +1341,7 @@ mod tests {
             network: Network::Deny,
             process: false,
             tty: false,
-            microphone: false,
+            microphone,
             speaker: false,
             budget: Budget {
                 max_model_rounds: 8,
@@ -1420,6 +1391,9 @@ mod tests {
             actor,
         )
     }
+    #[cfg(feature = "realtime")]
+    mod capture;
+
     #[test]
     fn shared_step_gate_rechecks_exact_live_actor_envelope() {
         let (controller, _) = runtime_with_scope(false);
@@ -1651,50 +1625,58 @@ mod tests {
     async fn one_hosted_agent_runs_priority_queue_as_distinct_turns() {
         let (ctrl, actor) = runtime_with_scope(false);
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut agent = Agent::builder(
-            Arc::new(EchoProvider(calls.clone())),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .build()
-        .unwrap();
+        let agent = Agent::builder()
+            .model(
+                Arc::new(EchoProvider(calls.clone())),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .build()
+            .unwrap();
         assert!(matches!(
             ctrl.send(input(actor, 1, 0, "ordinary"), 1).unwrap(),
             Delivery::Queued(_)
         ));
         ctrl.send(input(actor, 2, -2, "urgent"), 1).unwrap();
         assert_eq!(ctrl.pending().unwrap(), 2);
-        let first = ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
+        let selected = agent.default_selection().unwrap();
+        let mut verified = Vec::new();
+        let mut session = ctrl
+            .attach(agent, SessionJournal::Memory, |message, id| {
+                assert_eq!(message.payload, if id == 1 { "urgent" } else { "ordinary" });
+                Ok(())
+            })
             .unwrap();
-        let second = ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.answer, "urgent");
-        assert_eq!(second.answer, "ordinary");
-        assert_eq!(first.id, 1);
-        assert_eq!(second.id, 2);
-        assert_eq!(agent.history_state().turns.len(), 2);
+        for (id, text) in [(1, "urgent"), (2, "ordinary")] {
+            let turn = session
+                .turn(&selected)
+                .on_event(|event| {
+                    if let AgentEvent::Started { turn_id, .. } = event {
+                        verified.push(*turn_id);
+                    }
+                    Ok(())
+                })
+                .run_next()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(turn.answer().unwrap().text(), Some(text));
+            assert_eq!(turn.record().id, id);
+        }
+        assert_eq!(verified, [1, 2]);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(session.turn(&selected).run_next().await.unwrap().is_none());
         assert_eq!(ctrl.pending().unwrap(), 0);
     }
     #[tokio::test]
     async fn paused_queue_and_pending_edit_delete_never_replay_claimed_input() {
         let (ctrl, actor) = runtime_with_scope(false);
-        let mut agent = Agent::builder(
-            Arc::new(EchoProvider(Arc::new(AtomicUsize::new(0)))),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(EchoProvider(Arc::new(AtomicUsize::new(0)))),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .build()
+            .unwrap();
         assert!(matches!(
             ctrl.send(control(actor, 1, ControlKind::Freeze(Scope::Actor)), 1)
                 .unwrap(),
@@ -1702,11 +1684,7 @@ mod tests {
         ));
         ctrl.send(input(actor, 2, 0, "delete-me"), 1).unwrap();
         ctrl.send(input(actor, 3, 0, "pre-edit"), 1).unwrap();
-        assert!(ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(ctrl.next(&mut agent).await.unwrap().is_none());
         ctrl.update_pending(actor, 3, "edited".into(), -2, 1)
             .unwrap();
         assert_eq!(ctrl.delete_pending(actor, 2).unwrap().payload, "delete-me");
@@ -1717,11 +1695,7 @@ mod tests {
                 .unwrap(),
             Delivery::Applied(_)
         ));
-        let turn = ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .unwrap();
+        let turn = ctrl.next(&mut agent).await.unwrap().unwrap();
         assert_eq!(turn.answer, "edited");
         assert!(ctrl.update_pending(actor, 3, "late".into(), -1, 2).is_err());
     }
@@ -1747,7 +1721,8 @@ mod tests {
             calls: calls.clone(),
         });
         let entered = provider.entered.clone();
-        let mut agent = Agent::builder(provider, crate::AgentOptions::new("p", "m"))
+        let mut agent = Agent::builder()
+            .model(provider, crate::AgentOptions::new("p", "m"))
             .build()
             .unwrap();
         ctrl.send(input(actor, 1, 0, "long"), 1).unwrap();
@@ -1760,7 +1735,7 @@ mod tests {
             ));
         };
         let (turn, ()) = timeout(Duration::from_secs(3), async {
-            tokio::join!(ctrl.run_once(&mut agent, |_| Ok(())), sender)
+            tokio::join!(ctrl.next(&mut agent), sender)
         })
         .await
         .unwrap();
@@ -1769,11 +1744,7 @@ mod tests {
         assert_eq!(turn.invocations.len(), 1);
         assert_eq!(turn.invocations[0].outcome, "failed_or_cancelled");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(ctrl.next(&mut agent).await.unwrap().is_none());
     }
     struct CallProvider {
         ctrl: AgentSessionController,
@@ -1930,7 +1901,8 @@ mod tests {
             triggered: Arc::new(AtomicBool::new(false)),
             kind: CallAction::SameTurnSteer,
         });
-        let mut agent = Agent::builder(provider, crate::AgentOptions::new("p", "m"))
+        let mut agent = Agent::builder()
+            .model(provider, crate::AgentOptions::new("p", "m"))
             .build()
             .unwrap();
         agent
@@ -1938,11 +1910,7 @@ mod tests {
             .unwrap();
         ctrl.send(input(actor, 1, 0, "first"), 1).unwrap();
 
-        let turn = ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .unwrap();
+        let turn = ctrl.next(&mut agent).await.unwrap().unwrap();
         assert_eq!(turn.id, 1);
         assert_eq!(turn.outcome, Outcome::Completed);
         assert_eq!(turn.answer, "replace");
@@ -1991,7 +1959,8 @@ mod tests {
             triggered: Arc::new(AtomicBool::new(false)),
             kind: CallAction::SameTurnInterruptMidBatch,
         });
-        let mut agent = Agent::builder(provider, crate::AgentOptions::new("p", "m"))
+        let mut agent = Agent::builder()
+            .model(provider, crate::AgentOptions::new("p", "m"))
             .build()
             .unwrap();
         agent
@@ -2002,11 +1971,7 @@ mod tests {
             .unwrap();
         ctrl.send(input(actor, 1, 0, "first"), 1).unwrap();
 
-        let turn = ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .unwrap();
+        let turn = ctrl.next(&mut agent).await.unwrap().unwrap();
         assert_eq!(turn.id, 1);
         assert_eq!(turn.outcome, Outcome::Completed);
         assert_eq!(turn.answer, "replace");
@@ -2045,18 +2010,15 @@ mod tests {
             triggered: Arc::new(AtomicBool::new(false)),
             kind: CallAction::Interrupt,
         });
-        let mut agent = Agent::builder(provider, crate::AgentOptions::new("p", "m"))
+        let mut agent = Agent::builder()
+            .model(provider, crate::AgentOptions::new("p", "m"))
             .build()
             .unwrap();
         agent
             .register_host_tool(Arc::new(CountTool(tool_calls.clone())))
             .unwrap();
         ctrl.send(input(actor, 1, 0, "first"), 1).unwrap();
-        let interrupted = ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .unwrap();
+        let interrupted = ctrl.next(&mut agent).await.unwrap().unwrap();
         assert_eq!(interrupted.outcome, Outcome::Cancelled);
         assert_eq!(interrupted.invocations.len(), 1);
         assert!(
@@ -2065,11 +2027,7 @@ mod tests {
         );
         assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
         assert_eq!(ctrl.pending().unwrap(), 1);
-        let next = ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .unwrap();
+        let next = ctrl.next(&mut agent).await.unwrap().unwrap();
         assert_eq!(next.id, 2);
         assert_eq!(next.answer, "replace");
         assert_eq!(next.outcome, Outcome::Completed);
@@ -2085,7 +2043,8 @@ mod tests {
             triggered: Arc::new(AtomicBool::new(false)),
             kind: CallAction::Freeze,
         });
-        let mut agent = Agent::builder(provider, crate::AgentOptions::new("p", "m"))
+        let mut agent = Agent::builder()
+            .model(provider, crate::AgentOptions::new("p", "m"))
             .build()
             .unwrap();
         agent
@@ -2107,7 +2066,7 @@ mod tests {
             ));
         };
         let (turn, ()) = timeout(Duration::from_secs(3), async {
-            tokio::join!(ctrl.run_once(&mut agent, |_| Ok(())), resume)
+            tokio::join!(ctrl.next(&mut agent), resume)
         })
         .await
         .unwrap();
@@ -2200,22 +2159,19 @@ mod tests {
         let journal = Arc::new(Recorder {
             events: events.clone(),
         });
-        let mut agent = Agent::builder(
-            Arc::new(EchoProvider(Arc::new(AtomicUsize::new(0)))),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(EchoProvider(Arc::new(AtomicUsize::new(0)))),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .build()
+            .unwrap();
         agent
             .load_history(HistoryState::default(), Some(journal))
             .unwrap();
         ctrl.send(input(actor, 1, 0, "recorded"), 1).unwrap();
         assert_eq!(
-            ctrl.run_once(&mut agent, |_| Ok(()))
-                .await
-                .unwrap()
-                .unwrap()
-                .answer,
+            ctrl.next(&mut agent).await.unwrap().unwrap().answer,
             "recorded"
         );
         assert_eq!(
@@ -2230,27 +2186,25 @@ mod tests {
                 "settle:1",
             ]
         );
-        assert!(ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(ctrl.next(&mut agent).await.unwrap().is_none());
         assert_eq!(events.lock().unwrap().len(), 7);
     }
     #[tokio::test]
     async fn lost_residence_preserves_claim_and_pending_input_despite_late_success() {
         let (ctrl, actor) = runtime_with_scope(false);
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut agent = Agent::builder(
-            Arc::new(EchoProvider(calls.clone())),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(EchoProvider(calls.clone())),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .build()
+            .unwrap();
         ctrl.send(input(actor, 1, 0, "paid"), 1).unwrap();
         ctrl.send(input(actor, 2, 0, "pending"), 1).unwrap();
         let result = ctrl
-            .run_once(&mut agent, |event| {
+            .drive(&mut agent, None, &|_, _| Ok(()))
+            .on_output(|event| {
                 if let AgentEvent::Finished { turn } = event {
                     assert!(ctrl.fence_lost_residence(None).is_err());
                     assert!(ctrl.fence_lost_residence(Some(turn.id + 1)).is_err());
@@ -2260,6 +2214,7 @@ mod tests {
                 }
                 Ok(())
             })
+            .run_next()
             .await;
         assert!(result.is_err());
         assert_eq!(agent.turns()[0].answer, "paid");
@@ -2267,7 +2222,7 @@ mod tests {
         ctrl.discard_after_inspection(&mut agent, "inspected original result")
             .await
             .unwrap();
-        assert!(ctrl.run_once(&mut agent, |_| Ok(())).await.is_err());
+        assert!(ctrl.next(&mut agent).await.is_err());
         assert_eq!(ctrl.pending().unwrap(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -2284,23 +2239,25 @@ mod tests {
         ctrl.send(input(actor, 1, 0, "paid"), 1).unwrap();
         let worker = ctrl.clone();
         let task = tokio::spawn(async move {
-            let mut agent = Agent::builder(provider, crate::AgentOptions::new("p", "m"))
+            let mut agent = Agent::builder()
+                .model(provider, crate::AgentOptions::new("p", "m"))
                 .build()
                 .unwrap();
-            let _ = worker.run_once(&mut agent, |_| Ok(())).await;
+            let _ = worker.next(&mut agent).await;
         });
         timeout(Duration::from_secs(2), entered.notified())
             .await
             .unwrap();
         task.abort();
         let _ = task.await;
-        let mut fresh = Agent::builder(
-            Arc::new(EchoProvider(calls.clone())),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .build()
-        .unwrap();
-        assert!(ctrl.run_once(&mut fresh, |_| Ok(())).await.is_err());
+        let mut fresh = Agent::builder()
+            .model(
+                Arc::new(EchoProvider(calls.clone())),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .build()
+            .unwrap();
+        assert!(ctrl.next(&mut fresh).await.is_err());
         assert!(ctrl.active().unwrap().is_some());
         assert_eq!(ctrl.pending().unwrap(), 0);
         ctrl.discard_after_inspection(&mut fresh, "inspected uncertain paid operation")
@@ -2308,42 +2265,31 @@ mod tests {
             .unwrap();
         assert_eq!(ctrl.pending().unwrap(), 0);
         assert!(ctrl.active().unwrap().is_none());
-        assert!(ctrl
-            .run_once(&mut fresh, |_| Ok(()))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(ctrl.next(&mut fresh).await.unwrap().is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
     #[tokio::test]
     async fn expired_exact_turn_is_returned_for_reporting_before_next_admission() {
         let (ctrl, actor) = runtime_with_scope(false);
-        let mut agent = Agent::builder(
-            Arc::new(EchoProvider(Arc::new(AtomicUsize::new(0)))),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(EchoProvider(Arc::new(AtomicUsize::new(0)))),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .build()
+            .unwrap();
         ctrl.send(input(actor, 1, 0, "first"), 1).unwrap();
         let mut exact = input(actor, 2, 0, "missed");
         exact.turn = TurnTarget::Exact(1);
         ctrl.send(exact, 1).unwrap();
-        assert!(ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .is_some());
+        assert!(ctrl.next(&mut agent).await.unwrap().is_some());
         // A missed exact Turn is never silently moved to Turn 2.
-        assert!(ctrl.run_once(&mut agent, |_| Ok(())).await.is_err());
+        assert!(ctrl.next(&mut agent).await.is_err());
         assert_eq!(ctrl.pending().unwrap(), 1);
         let rejected = ctrl.reject_expired(2).unwrap();
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].payload, "missed");
-        assert!(ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(ctrl.next(&mut agent).await.unwrap().is_none());
     }
     #[tokio::test]
     async fn full_input_queue_does_not_block_authenticated_turn_cancel() {
@@ -2353,7 +2299,8 @@ mod tests {
             calls: Arc::new(AtomicUsize::new(0)),
         });
         let started = provider.entered.clone();
-        let mut agent = Agent::builder(provider, crate::AgentOptions::new("p", "m"))
+        let mut agent = Agent::builder()
+            .model(provider, crate::AgentOptions::new("p", "m"))
             .build()
             .unwrap();
         ctrl.send(input(actor, 1, 0, "start"), 1).unwrap();
@@ -2372,7 +2319,7 @@ mod tests {
             assert_eq!(sender.pending().unwrap(), 3);
         };
         let (turn, ()) = timeout(Duration::from_secs(3), async {
-            tokio::join!(ctrl.run_once(&mut agent, |_| Ok(())), filling)
+            tokio::join!(ctrl.next(&mut agent), filling)
         })
         .await
         .unwrap();
@@ -2451,7 +2398,8 @@ mod tests {
         });
         let started = tool.started.clone();
         let entered = tool.entered.clone();
-        let mut agent = Agent::builder(Arc::new(ToolProposal), crate::AgentOptions::new("p", "m"))
+        let mut agent = Agent::builder()
+            .model(Arc::new(ToolProposal), crate::AgentOptions::new("p", "m"))
             .build()
             .unwrap();
         agent.register_host_tool(tool).unwrap();
@@ -2466,7 +2414,7 @@ mod tests {
             ));
         };
         let (turn, ()) = timeout(Duration::from_secs(3), async {
-            tokio::join!(ctrl.run_once(&mut agent, |_| Ok(())), cancelling)
+            tokio::join!(ctrl.next(&mut agent), cancelling)
         })
         .await
         .unwrap();
@@ -2476,7 +2424,7 @@ mod tests {
         assert!(turn.needs_reconciliation);
         assert!(agent.needs_reconciliation());
         assert_eq!(ctrl.pending().unwrap(), 1);
-        assert!(ctrl.run_once(&mut agent, |_| Ok(())).await.is_err());
+        assert!(ctrl.next(&mut agent).await.is_err());
         assert_eq!(ctrl.pending().unwrap(), 1);
     }
     struct RogueProcessTool;
@@ -2500,17 +2448,18 @@ mod tests {
     async fn actor_envelope_is_an_additional_narrow_only_tool_ceiling() {
         let (ctrl, actor) = runtime_with_scope(false);
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut agent = Agent::builder(
-            Arc::new(EchoProvider(calls.clone())),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(EchoProvider(calls.clone())),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .build()
+            .unwrap();
         agent
             .register_host_tool(Arc::new(RogueProcessTool))
             .unwrap();
         ctrl.send(input(actor, 1, 0, "never billed"), 1).unwrap();
-        assert!(ctrl.run_once(&mut agent, |_| Ok(())).await.is_err());
+        assert!(ctrl.next(&mut agent).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             ctrl.pending().unwrap(),
@@ -2584,15 +2533,16 @@ mod tests {
             .with_writer_fence(Arc::new(ControlledFence(allowed.clone())))
             .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut agent = Agent::builder(
-            Arc::new(FlippingProvider {
-                active: allowed.clone(),
-                calls: calls.clone(),
-            }),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(FlippingProvider {
+                    active: allowed.clone(),
+                    calls: calls.clone(),
+                }),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .build()
+            .unwrap();
         let journal = Arc::new(Recorder {
             events: Arc::default(),
         });
@@ -2600,7 +2550,7 @@ mod tests {
             .load_history_with_requests(HistoryState::default(), journal.clone())
             .unwrap();
         ctrl.send(input(actor, 1, 0, "paid intent"), 1).unwrap();
-        assert!(ctrl.run_once(&mut agent, |_| Ok(())).await.is_err());
+        assert!(ctrl.next(&mut agent).await.is_err());
         assert!(journal.events.lock().unwrap().starts_with(&[
             "begin:1".into(),
             "segment:1".into(),
@@ -2613,7 +2563,7 @@ mod tests {
             ctrl.active().unwrap().is_some(),
             "stale owner may not settle a claimed Turn"
         );
-        assert!(ctrl.run_once(&mut agent, |_| Ok(())).await.is_err());
+        assert!(ctrl.next(&mut agent).await.is_err());
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -2630,15 +2580,16 @@ mod tests {
     async fn mismatched_writer_epoch_and_session_are_denied_before_effect() {
         let (ctrl, actor) = runtime_with_scope(true);
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut agent = Agent::builder(
-            Arc::new(EchoProvider(calls.clone())),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(EchoProvider(calls.clone())),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .build()
+            .unwrap();
         // Durable owner must supply a journal with the exact Session.
         ctrl.send(input(actor, 1, 0, "not authorized"), 1).unwrap();
-        assert!(ctrl.run_once(&mut agent, |_| Ok(())).await.is_err());
+        assert!(ctrl.next(&mut agent).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(ctrl.pending().unwrap(), 1);
         let old =
@@ -2798,12 +2749,13 @@ mod tests {
         let executed = Arc::new(AtomicUsize::new(0));
         let model_calls = Arc::new(AtomicUsize::new(0));
         let source = crate::ToolSource::new(crate::SourceKind::Extension, "revivable", 8).unwrap();
-        let mut agent = Agent::builder(
-            Arc::new(RevivingProvider(live.clone(), model_calls.clone())),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(RevivingProvider(live.clone(), model_calls.clone())),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .build()
+            .unwrap();
         agent
             .register_source_tool(
                 Arc::new(LateTool {
@@ -2819,11 +2771,7 @@ mod tests {
             .permit_registered_source_tool(principal(), "late_tool", &source)
             .unwrap();
         ctrl.send(input(actor, 1, 0, "attempt"), 1).unwrap();
-        let turn = ctrl
-            .run_once(&mut agent, |_| Ok(()))
-            .await
-            .unwrap()
-            .unwrap();
+        let turn = ctrl.next(&mut agent).await.unwrap().unwrap();
         assert_eq!(turn.outcome, Outcome::Completed);
         assert_eq!(turn.invocations.len(), 2);
         assert_eq!(turn.tool_records.len(), 1);
@@ -2918,13 +2866,14 @@ mod tests {
         let (ctrl, actor) = runtime_with_scope(false);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut agent = Agent::builder(
-            Arc::new(EchoProvider(calls.clone())),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .hook(DeferredPrompt { sender: tx })
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(EchoProvider(calls.clone())),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .hook(DeferredPrompt { sender: tx })
+            .build()
+            .unwrap();
         ctrl.send(input(actor, 1, 0, "deferred-prompt"), 1).unwrap();
         let resolving = ctrl.clone();
         let action = async move {
@@ -2957,7 +2906,7 @@ mod tests {
                 .is_err());
         };
         let (settled, ()) = timeout(Duration::from_secs(3), async {
-            tokio::join!(ctrl.run_once(&mut agent, |_| Ok(())), action)
+            tokio::join!(ctrl.next(&mut agent), action)
         })
         .await
         .unwrap();
@@ -2973,13 +2922,14 @@ mod tests {
         let (ctrl, actor) = runtime_with_scope(false);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut agent = Agent::builder(
-            Arc::new(EchoProvider(calls.clone())),
-            crate::AgentOptions::new("p", "m"),
-        )
-        .hook(DeferredPrompt { sender: tx })
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(EchoProvider(calls.clone())),
+                crate::AgentOptions::new("p", "m"),
+            )
+            .hook(DeferredPrompt { sender: tx })
+            .build()
+            .unwrap();
         ctrl.send(input(actor, 1, 0, "cancel-defer"), 1).unwrap();
         let ending = ctrl.clone();
         let action = async move {
@@ -2997,7 +2947,7 @@ mod tests {
                 .is_err());
         };
         let (settled, ()) = timeout(Duration::from_secs(3), async {
-            tokio::join!(ctrl.run_once(&mut agent, |_| Ok(())), action)
+            tokio::join!(ctrl.next(&mut agent), action)
         })
         .await
         .unwrap();

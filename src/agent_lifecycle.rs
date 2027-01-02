@@ -2006,19 +2006,20 @@ mod tests {
             GitNativeSourceHost::new(approval, handle.clone(), drivers, native).unwrap()
         };
         let calls = Arc::new(AtomicUsize::new(0));
-        let seed = Agent::builder(
-            Arc::new(NativeProvider {
-                calls: calls.clone(),
-            }),
-            AgentOptions::new("fixture", "model"),
-        )
-        .account(
-            AccountDescriptor::personal("fixture", owner.clone(), "local", ["model".into()]),
-            owner.clone(),
-            "local",
-        )
-        .build()
-        .unwrap();
+        let seed = Agent::builder()
+            .model(
+                Arc::new(NativeProvider {
+                    calls: calls.clone(),
+                }),
+                AgentOptions::new("fixture", "model"),
+            )
+            .account(
+                AccountDescriptor::personal("fixture", owner.clone(), "local", ["model".into()]),
+                owner.clone(),
+                "local",
+            )
+            .build()
+            .unwrap();
         let selection = seed
             .provider_accounts()
             .select(&owner, "fixture", "model")
@@ -4014,7 +4015,7 @@ mod tests {
             .unwrap();
 
         let entered = Arc::new(tokio::sync::Notify::new());
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(BlockingProvider {
                 entered: entered.clone(),
             }),
@@ -4359,6 +4360,76 @@ mod tests {
         assert_eq!(replay.rev, closed.rev);
     }
 
+    async fn submit_specialist(
+        actor: &PrincipalId,
+        collaborator: aw_host::service::Collaborator<agent_jobs::Router>,
+        key: &aw_control::OperationKey,
+    ) {
+        use aw_agent_core::{ToolCall, ToolEffect, ToolPolicy};
+        struct Submit;
+        impl Provider for Submit {
+            fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
+                intent.text(true)
+            }
+            fn invoke<'a>(
+                &'a self,
+                call: ModelCall<'a>,
+                out: &'a mut ModelOutput<'_>,
+            ) -> ModelFuture<'a> {
+                Box::pin(async move {
+                    call.revalidate()?;
+                    let last = call.request().messages().last().unwrap();
+                    if last.role == aw_agent_core::Role::Tool {
+                        assert!(last.content.contains("execution not confirmed"));
+                        assert!(!last.content.contains("initial task complete"));
+                        out.text("submitted")?;
+                        return Ok(ModelReply::answer(Usage::default()));
+                    }
+                    ModelReply::calls(
+                        vec![ToolCall {
+                            id: "ask".into(),
+                            name: "review".into(),
+                            arguments: serde_json::json!({"task":"perform the initial task"}),
+                        }],
+                        Usage::default(),
+                    )
+                })
+            }
+        }
+        let accounts = aw_agent_core::ProviderAccounts::new("local").unwrap();
+        accounts
+            .register(
+                AccountDescriptor::personal("submit", actor.clone(), "local", ["model".into()]),
+                Arc::new(Submit),
+            )
+            .unwrap();
+        let parent = accounts.select(actor, "submit", "model").unwrap();
+        let tool = collaborator
+            .as_tool("review", "Submit one review", &parent, key.clone())
+            .unwrap();
+        let mut policy = ToolPolicy::default();
+        policy
+            .permit_host(actor.clone(), "review", &ToolEffect::Process)
+            .unwrap();
+        let mut agent = Agent::builder()
+            .provider(parent)
+            .tool_policy(policy)
+            .tool(tool)
+            .build()
+            .unwrap();
+        let turn = agent.prompt("ask for review").await.unwrap();
+        assert_eq!(
+            turn.answer().and_then(|a| a.text()),
+            Some("submitted"),
+            "{:?}",
+            turn.record().error
+        );
+        let receipt = turn.delegations()[0].submission.as_ref().unwrap();
+        assert!(receipt.confirmed);
+        assert_eq!(receipt.operation, key.as_str());
+        assert!(agent.prompt("submit twice").await.is_err());
+    }
+
     #[tokio::test]
     async fn task_bearing_host_create_activates_and_dispatches_committed_initial_input_once() {
         use aw_agent_core::budget::{ChatBudget, ChatLimit, ChatScope, Period};
@@ -4416,19 +4487,25 @@ mod tests {
             aw_store::stable_user_principal(&store.current_user(&actor).unwrap().user_id).unwrap();
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let seed = Agent::builder(
-            Arc::new(CompletingProvider {
-                calls: calls.clone(),
-            }),
-            AgentOptions::new("fixture", "model"),
-        )
-        .account(
-            AccountDescriptor::personal("fixture", child_owner.clone(), "local", ["model".into()]),
-            child_owner.clone(),
-            "local",
-        )
-        .build()
-        .unwrap();
+        let seed = Agent::builder()
+            .model(
+                Arc::new(CompletingProvider {
+                    calls: calls.clone(),
+                }),
+                AgentOptions::new("fixture", "model"),
+            )
+            .account(
+                AccountDescriptor::personal(
+                    "fixture",
+                    child_owner.clone(),
+                    "local",
+                    ["model".into()],
+                ),
+                child_owner.clone(),
+                "local",
+            )
+            .build()
+            .unwrap();
         let selection = seed
             .provider_accounts()
             .select(&child_owner, "fixture", "model")
@@ -4846,20 +4923,20 @@ mod tests {
         let root_provider = Arc::new(CompletingProvider {
             calls: Arc::new(AtomicUsize::new(0)),
         });
-        let mut root_agent =
-            Agent::builder(root_provider, AgentOptions::new("root-fixture", "model"))
-                .account(
-                    AccountDescriptor::personal(
-                        "root-fixture",
-                        actor.clone(),
-                        "local",
-                        ["model".into()],
-                    ),
+        let mut root_agent = Agent::builder()
+            .model(root_provider, AgentOptions::new("root-fixture", "model"))
+            .account(
+                AccountDescriptor::personal(
+                    "root-fixture",
                     actor.clone(),
                     "local",
-                )
-                .build()
-                .unwrap();
+                    ["model".into()],
+                ),
+                actor.clone(),
+                "local",
+            )
+            .build()
+            .unwrap();
         let (root_view, root_journal) = store.activate(&actor, &root.id, &root_branch.id).unwrap();
         root_agent
             .load_history(root_view.history, Some(Arc::new(root_journal)))
@@ -5527,12 +5604,77 @@ mod tests {
         })
         .await
         .expect("the original Send must wake on renewal without another submission");
+        let ctx = context.with_agent_state_writer_epoch(managed.writer_epoch.unwrap());
+        let first_result = service
+            .agents()
+            .child_delivery(&ctx, &creation, &key)
+            .unwrap()
+            .unwrap()
+            .turn
+            .expect("original resumed child Turn");
+        assert_eq!(first_result.status, aw_store::TurnStatus::Completed);
+        assert_eq!(first_result.attachment, aw_store::TurnAttachment::Attached);
+        assert!(service
+            .agents()
+            .collaborator(&context, &creation, router.clone())
+            .is_err());
+        let second = "review-again".parse().unwrap();
+        let stale = service
+            .agents()
+            .collaborator(&ctx, &creation, router.clone())
+            .unwrap();
+        let collaborator = service
+            .agents()
+            .collaborator(&ctx, &creation, router.clone())
+            .unwrap();
+        assert_eq!(collaborator.agent().as_str(), child.canonical_ref);
+        Box::pin(submit_specialist(&actor, collaborator, &second)).await;
+        assert!(stale
+            .submit(
+                aw_agent_core::Input::follow_up(text),
+                "stale-send".parse().unwrap()
+            )
+            .await
+            .is_err());
+        assert!(service
+            .agents()
+            .child_delivery(&ctx, &creation, &"stale-send".parse().unwrap())
+            .unwrap()
+            .is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let delivery = service
+                    .agents()
+                    .child_delivery(&ctx, &creation, &second)
+                    .unwrap()
+                    .unwrap();
+                if delivery.receipt.state == QueueState::Settled {
+                    let turn = delivery.turn.unwrap();
+                    assert_ne!(turn.execution_ref, first_result.execution_ref);
+                    assert_eq!(turn.status, aw_store::TurnStatus::Completed);
+                    assert_eq!(turn.result.unwrap().answer, "initial task complete");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background submission must reach its original worker");
         workers.retire().unwrap();
+        assert_eq!(
+            service
+                .agents()
+                .child_delivery(&ctx, &creation, &key)
+                .unwrap()
+                .unwrap()
+                .turn,
+            Some(first_result)
+        );
         assert_eq!(
             task_owner.queue_fact(&initial.request.request_id).unwrap(),
             edited
         );
-        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        assert_eq!(calls.load(Ordering::SeqCst), before + 2);
         assert!(recover().1.is_none());
         let _ = std::fs::remove_dir_all(state_dir);
     }

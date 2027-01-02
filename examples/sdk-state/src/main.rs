@@ -4,7 +4,7 @@ use aw_agent_core::{
     Result,
 };
 use aw_store::{SessionBinding, SessionStore};
-use std::{future::pending, sync::Arc};
+use std::sync::Arc;
 struct Fixture;
 impl Provider for Fixture {
     fn invoke<'a>(&'a self, call: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
@@ -21,11 +21,12 @@ impl Provider for Fixture {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let store = SessionStore::in_memory()?;
-    let mut agent = Agent::builder(
-        Arc::new(Fixture),
-        AgentOptions::new("fixture", "fake-model"),
-    )
-    .build()?;
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(Fixture),
+            AgentOptions::new("fixture", "fake-model"),
+        )
+        .build()?;
     let actor: PrincipalId = agent.actor().clone();
     let binding = SessionBinding {
         working_directory: std::env::current_dir()?,
@@ -39,12 +40,9 @@ async fn main() -> Result<()> {
     let (view, journal) = store.activate(&actor, &session.id, &branch.id)?;
     agent.load_history(view.history, Some(Arc::new(journal)))?;
     agent
-        .prompt(
-            "Remember that the chosen color is blue.",
-            pending::<()>(),
-            |_| Ok(()),
-        )
-        .await?;
+        .prompt("Remember that the chosen color is blue.")
+        .await?
+        .into_record();
     let head = store
         .branches(&actor, &session.id)?
         .into_iter()
@@ -53,15 +51,17 @@ async fn main() -> Result<()> {
         .head;
     let fork = store.fork(&actor, &session.id, "alternative", &head)?;
     let (view, journal) = store.activate(&actor, &session.id, &fork.id)?;
-    let mut resumed = Agent::builder(
-        Arc::new(Fixture),
-        AgentOptions::new("fixture", "fake-model"),
-    )
-    .build()?;
+    let mut resumed = Agent::builder()
+        .model(
+            Arc::new(Fixture),
+            AgentOptions::new("fixture", "fake-model"),
+        )
+        .build()?;
     resumed.load_history(view.history, Some(Arc::new(journal)))?;
     let next = resumed
-        .prompt("Continue this explicit fork.", pending::<()>(), |_| Ok(()))
-        .await?;
+        .prompt("Continue this explicit fork.")
+        .await?
+        .into_record();
     println!("{}\n{} branches; {} nodes; one original ancestry, current account still configured by host.",next.answer,store.branches(&actor,&session.id)?.len(),store.tree(&actor,&session.id)?.len());
     Ok(())
 }

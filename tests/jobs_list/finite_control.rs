@@ -66,9 +66,10 @@ impl ShellJobs {
             target.script.then(name, args);
             let turn = target
                 .agent
-                .prompt("publish a background Job", pending::<()>(), |_| Ok(()))
+                .prompt("publish a background Job")
                 .await
-                .unwrap();
+                .unwrap()
+                .into_record();
             assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
             turns.push(TurnRef::new(format!("{origin}/t:{}", turn.id)).unwrap());
         }

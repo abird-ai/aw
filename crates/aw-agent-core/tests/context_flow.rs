@@ -229,7 +229,8 @@ fn setup(
         tool,
         hang,
     });
-    let a = Agent::builder(provider, AgentOptions::new("my-account", "summary-model"))
+    let a = Agent::builder()
+        .model(provider, AgentOptions::new("my-account", "summary-model"))
         .build()
         .unwrap();
     let j = Journal {

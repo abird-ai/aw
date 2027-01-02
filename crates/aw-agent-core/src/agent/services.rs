@@ -33,6 +33,7 @@ pub(super) struct Admitted<'a> {
 }
 
 pub(super) struct Services<'a, F> {
+    pub(super) family: Option<specialist::Ledger>,
     pub(super) agent: &'a Agent,
     pub(super) id: u64,
     pub(super) prompt: String,

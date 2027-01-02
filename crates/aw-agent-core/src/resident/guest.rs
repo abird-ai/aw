@@ -201,7 +201,8 @@ impl Guest {
             timeout: start.tool_timeout,
             ..ToolPolicy::default()
         };
-        let mut agent = Agent::builder(self.clone(), options)
+        let mut agent = Agent::builder()
+            .model(self.clone(), options)
             .tool_policy(policy)
             .build()?;
         agent.load_history(history, None)?;

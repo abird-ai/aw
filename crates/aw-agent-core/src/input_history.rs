@@ -1,6 +1,6 @@
 //! Private input attribution for the active conversation. Never part of a
 //! provider message, public digest, journal payload or authorization decision.
-use crate::{AuthoritySegment, Error, PrincipalId, Result, Role, Turn};
+use crate::{AuthoritySegment, Error, PrincipalId, Result, Role, TurnRecord as Turn};
 use std::{
     collections::BTreeMap,
     fmt,

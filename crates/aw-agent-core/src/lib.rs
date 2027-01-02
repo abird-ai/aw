@@ -15,6 +15,14 @@ pub mod context_program;
 pub mod context_registry;
 /// Host-only control adapter over one Agent; no independent executor.
 pub mod control;
+#[cfg(feature = "realtime")]
+pub use control::realtime;
+pub use control::watcher;
+pub use control::{
+    ApprovalDecision, Session, SessionAccess, SessionApprovals, SessionInputs, SessionJournal,
+    TurnDrive,
+};
+pub use journal::exchange::Checkpoint;
 pub mod conversation;
 pub mod error;
 pub mod event_handler;
@@ -27,7 +35,10 @@ pub mod harness;
 pub mod hook_registry;
 /// One typed nonblocking Next/Defer hook service; no alternate Agent engine.
 pub mod hooks;
+pub use hooks::Hooks;
+mod input;
 pub mod input_history;
+pub use input::{Input, InputPart, Intent};
 pub mod instructions;
 pub mod journal;
 pub mod json;
@@ -37,7 +48,7 @@ mod messages;
 #[cfg(feature = "structured-output")]
 mod output_schema;
 #[cfg(feature = "structured-output")]
-pub use output_schema::{OutputSchema, StructuredAnswer};
+pub use output_schema::{OutputSchema, StructuredAnswer, TypedSchema};
 pub mod provider;
 /// Hosted immutable publication with explicitly owned concurrent readers.
 pub mod publication;
@@ -60,8 +71,9 @@ pub use accounts::{
     PrincipalId, ProviderAccounts, ProviderComponent, ProviderSelection, SelectionReader,
 };
 pub use agent::{
-    Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOptions, Proposal, Round,
-    RoundPolicy,
+    AcceptedInput, Agent, AgentBuilder, AgentEvent, AgentExecutionBinding, AgentOptions,
+    AgentSetup, Agents, BackgroundInput, Delegation, DelegationProgress, DelegationStage, Proposal,
+    Round, RoundPolicy, Specialist, Submission, SubmissionRef,
 };
 pub use agent::{
     NativeAgentState, NativeReadPort, NativeStateOwner, NativeStateWriter, NativeToolCall,
@@ -89,7 +101,8 @@ pub use context_registry::{
     ContextProgramRegistryReader,
 };
 pub use conversation::{
-    usage_for, Conversation, InvocationRecord, Message, Outcome, Role, Turn, UsageSummary,
+    usage_for, Conversation, InvocationRecord, Message, Outcome, Role, Turn as TurnRecord,
+    UsageSummary,
 };
 pub use error::{Error, Result};
 pub use event_handler::{
@@ -103,7 +116,7 @@ pub use extension::{DecisionKind, DecisionPhase, Hook, HookContext, HookEvent, H
 pub use extension_registry::{
     Extension, ExtensionRegistration, ExtensionRegistry, ExtensionRegistrySnapshot, ExtensionUpdate,
 };
-pub use generation::{Answer, ContentType, Generate, Generation, ModelOutput, OutputSpec, Part};
+pub use generation::{Answer, ContentType, Generate, ModelOutput, OutputSpec, Part, Turn};
 #[cfg(feature = "prompt-image")]
 pub use generation::{IndexedOutput, MediaRef};
 pub use harness::{FrozenHarnessInstallation, HarnessExecutionPin, HarnessExecutionScope};

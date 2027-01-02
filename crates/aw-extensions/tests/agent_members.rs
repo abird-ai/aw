@@ -10,7 +10,7 @@ use aw_extensions::{
     install_process_members, Options, ProcessInvocation, ProcessViewRequest, SelectedProcessMembers,
 };
 use serde_json::json;
-use std::{future::pending, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 const NAME: &str = "ext__scribe__count";
@@ -99,14 +99,14 @@ async fn process_budgets_follow_each_agents_hook_tool_and_turn_limits() -> Resul
         let mut opts = AgentOptions::new("fixture", "model");
         opts.request_timeout = Duration::from_secs(turn_secs);
         opts.hook_timeout = Duration::from_secs(12);
-        let builder = Agent::builder(Arc::new(Propose), opts);
+        let builder = Agent::builder().model(Arc::new(Propose), opts);
         let mut policy = builder.tool_policy_snapshot();
         policy.timeout = Duration::from_secs(35);
         let mut agent = builder.tool_policy(policy).build()?;
         root.bind_agent_set(&mut agent, &set.tools, &set.hooks)?;
         let source = ToolSource::new(SourceKind::Extension, "scribe", 7)?;
         agent.permit_registered_source_tool(agent.actor().clone(), NAME, &source)?;
-        let turn = agent.prompt("measure", pending(), |_| Ok(())).await?;
+        let turn = agent.prompt("measure").await?.into_record();
         let record = &turn.tool_records[0];
         assert_eq!(record.status, ToolStatus::Succeeded);
         let [hook, tool]: [u64; 2] =
@@ -186,7 +186,11 @@ async fn restart_requires_loss_and_the_exact_offer_before_replacing_every_member
         (original, binding)
     };
     let old = original.members();
-    let make = || Agent::builder(Arc::new(Propose), AgentOptions::new("fixture", "model")).build();
+    let make = || {
+        Agent::builder()
+            .model(Arc::new(Propose), AgentOptions::new("fixture", "model"))
+            .build()
+    };
     let mut agent = make()?;
     root.bind_agent_set(&mut agent, &old.tools, &old.hooks)?;
     assert!(matches!(
@@ -320,10 +324,7 @@ async fn restart_requires_loss_and_the_exact_offer_before_replacing_every_member
         .is_err());
     agent.permit_registered_source_tool(agent.actor().clone(), NAME, &source(8)?)?;
     assert_eq!(
-        agent
-            .prompt("measure", pending(), |_| Ok(()))
-            .await?
-            .tool_records[0]
+        agent.prompt("measure").await?.into_record().tool_records[0]
             .output
             .as_ref()
             .unwrap()
@@ -415,11 +416,15 @@ async fn tool_gates_require_explicit_scopes_and_narrow_only_the_current_prompt()
         },
     )
     .await?;
-    let make = || Agent::builder(Arc::new(Propose), AgentOptions::new("fixture", "model")).build();
+    let make = || {
+        Agent::builder()
+            .model(Arc::new(Propose), AgentOptions::new("fixture", "model"))
+            .build()
+    };
     let mut bare = make()?;
     root.bind_agent_set(&mut bare, &set.tools, &set.hooks)?;
     assert!(matches!(
-        bare.prompt("measure", pending(), |_| Ok(())).await,
+        bare.prompt("measure").await,
         Err(Error::Denied("Process gate requires explicit Tool binding"))
     ));
 
@@ -455,20 +460,20 @@ async fn tool_gates_require_explicit_scopes_and_narrow_only_the_current_prompt()
     let actor = agent.actor().clone();
     let source = ToolSource::new(SourceKind::Extension, "scribe", 7)?;
     assert!(matches!(
-        agent.prompt("measure", pending(), |_| Ok(())).await,
+        agent.prompt("measure").await,
         Err(Error::Denied("Process Agent Hook veto"))
     ));
     agent.permit_registered_source_tool(actor.clone(), NAME, &source)?;
-    let quiet = agent.prompt("quiet", pending(), |_| Ok(())).await?;
+    let quiet = agent.prompt("quiet").await?.into_record();
     assert_eq!(quiet.answer, "quiet");
     assert!(quiet.tool_records.is_empty());
     assert_eq!(agent.tool_specs().len(), 1);
-    let turn = agent.prompt("measure", pending(), |_| Ok(())).await?;
+    let turn = agent.prompt("measure").await?.into_record();
     assert_eq!(turn.answer, "done");
     assert_eq!(turn.tool_records[0].status, ToolStatus::Succeeded);
     agent.revoke_registered_source_tool(&actor, NAME, &source)?;
     assert!(matches!(
-        agent.prompt("measure", pending(), |_| Ok(())).await,
+        agent.prompt("measure").await,
         Err(Error::Denied("Process Agent Hook veto"))
     ));
     let action = root_view.action(&set.callbacks.actions[0])?;
@@ -529,8 +534,9 @@ async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() 
             Body::new(json!("")).unwrap(),
         )
     };
-    let mut agent =
-        Agent::builder(Arc::new(Propose), AgentOptions::new("fixture", "model")).build()?;
+    let mut agent = Agent::builder()
+        .model(Arc::new(Propose), AgentOptions::new("fixture", "model"))
+        .build()?;
     root.bind_agent_set(&mut agent, &set.tools, &set.hooks)?;
     assert!(agent.tool_specs().is_empty());
     let selected = agent.tool_binding_authority().select_tools(&[NAME])?;
@@ -542,16 +548,16 @@ async fn selected_agent_members_share_a_process_not_a_grant_or_dispatch_route() 
         .is_err());
     agent.permit_registered_source_tool(actor.clone(), NAME, &source(7))?;
     assert!(matches!(
-        agent.prompt("block", pending(), |_| Ok(())).await,
+        agent.prompt("block").await,
         Err(Error::Denied("Process Agent Hook veto"))
     ));
     assert!(agent.turns().is_empty());
     for input in ["malformed", "decline"] {
-        let turn = agent.prompt(input, pending(), |_| Ok(())).await?;
+        let turn = agent.prompt(input).await?.into_record();
         assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);
     }
     assert_eq!(counts().await?.unwrap().get(), "0/0");
-    let turn = agent.prompt("measure", pending(), |_| Ok(())).await?;
+    let turn = agent.prompt("measure").await?.into_record();
     assert_eq!(turn.answer, "done");
     assert_eq!(turn.tool_records.len(), 1);
     let record = &turn.tool_records[0];

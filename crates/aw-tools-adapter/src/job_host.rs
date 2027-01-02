@@ -4504,7 +4504,7 @@ mod tests {
     }
 
     fn agent(root: &Path, actor: PrincipalId, mode: ToolMode) -> Agent {
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -5666,12 +5666,13 @@ mod tests {
         policy
             .permit_host(actor.clone(), "existing", &ToolEffect::Read)
             .unwrap();
-        let builder = Agent::builder(
-            Arc::new(UnusedProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .tool(ExistingTool)
-        .tool_policy(policy.clone());
+        let builder = Agent::builder()
+            .model(
+                Arc::new(UnusedProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .tool(ExistingTool)
+            .tool_policy(policy.clone());
         let options = LocalToolOptions::new(&temp.workspace, ToolMode::Off);
         let agent = configure(builder, actor.clone(), &options)
             .unwrap()
@@ -5697,11 +5698,12 @@ mod tests {
             max_model_rounds: 3,
             ..Default::default()
         };
-        let builder = Agent::builder(
-            Arc::new(UnusedProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .tool_policy(deliberate_site.clone());
+        let builder = Agent::builder()
+            .model(
+                Arc::new(UnusedProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .tool_policy(deliberate_site.clone());
         let preserved = configure(builder, actor.clone(), &options)
             .unwrap()
             .build()
@@ -5709,11 +5711,12 @@ mod tests {
         assert_eq!(preserved.tool_execution_site(), "other-site");
         assert!(preserved.tool_specs().is_empty());
 
-        let builder = Agent::builder(
-            Arc::new(UnusedProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .tool_policy(deliberate_site);
+        let builder = Agent::builder()
+            .model(
+                Arc::new(UnusedProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .tool_policy(deliberate_site);
         let enabled = LocalToolOptions::new(&temp.workspace, ToolMode::ReadOnly);
         assert!(
             configure(builder, actor.clone(), &enabled).is_err(),
@@ -5730,12 +5733,13 @@ mod tests {
         moved
             .permit_host(actor.clone(), "existing", &ToolEffect::Read)
             .unwrap();
-        let builder = Agent::builder(
-            Arc::new(UnusedProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .tool(ExistingTool)
-        .tool_policy(moved.clone());
+        let builder = Agent::builder()
+            .model(
+                Arc::new(UnusedProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .tool(ExistingTool)
+            .tool_policy(moved.clone());
         let preserved = configure(builder, actor.clone(), &options)
             .unwrap()
             .build()
@@ -5746,12 +5750,13 @@ mod tests {
             .iter()
             .any(|spec| spec.name == "existing"));
 
-        let builder = Agent::builder(
-            Arc::new(UnusedProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .tool(ExistingTool)
-        .tool_policy(moved);
+        let builder = Agent::builder()
+            .model(
+                Arc::new(UnusedProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .tool(ExistingTool)
+            .tool_policy(moved);
         assert!(configure(builder, actor, &enabled).is_err());
     }
 

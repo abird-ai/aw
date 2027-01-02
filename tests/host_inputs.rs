@@ -154,15 +154,16 @@ async fn send_fault(missing_remainder: bool) {
     let canonical = format!("{project}/a:{}", binding.agent_handle);
     let entered = Arc::new(Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut agent = Agent::builder(
-        Arc::new(BlockingProvider {
-            entered: entered.clone(),
-            calls: calls.clone(),
-        }),
-        AgentOptions::new("fixture", "model"),
-    )
-    .build()
-    .unwrap();
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(BlockingProvider {
+                entered: entered.clone(),
+                calls: calls.clone(),
+            }),
+            AgentOptions::new("fixture", "model"),
+        )
+        .build()
+        .unwrap();
     let (view, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
     agent
         .load_history(view.history, Some(Arc::new(journal)))

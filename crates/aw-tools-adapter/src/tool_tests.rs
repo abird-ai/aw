@@ -881,7 +881,7 @@ fn job_runtime_config_rejects_spool_that_cannot_retain_one_maximum_graph() {
     let tree = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
     let builder = || {
-        Agent::builder(
+        Agent::builder().model(
             Arc::new(ProviderFixture),
             AgentOptions::new("fixture", "model"),
         )
@@ -939,7 +939,7 @@ fn shell_only_selection_reserves_one_node_not_an_unexposed_max_graph() {
     for (spool, should_pass) in [(shell_per_node - 1, false), (shell_per_node, true)] {
         let actor = PrincipalId::new("local").unwrap();
         let builder = || {
-            Agent::builder(
+            Agent::builder().model(
                 Arc::new(ProviderFixture),
                 AgentOptions::new("fixture", "model"),
             )
@@ -970,7 +970,7 @@ fn empty_trusted_selection_includes_shell_in_graph_spool_preflight() {
     }
     let tree = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
@@ -1009,7 +1009,7 @@ fn serial_host_policy_configures_job_runtime_without_revalidation_drift() {
     }
     let tree = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
@@ -1047,7 +1047,7 @@ fn direct_only_configuration_ignores_uninstantiated_job_capacity() {
     let tree = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
     let builder = || {
-        Agent::builder(
+        Agent::builder().model(
             Arc::new(ProviderFixture),
             AgentOptions::new("fixture", "model"),
         )
@@ -1099,7 +1099,7 @@ fn selected_tool_limits_ignore_dormant_capabilities_but_validate_when_enabled() 
     options.limits.jobs.max_active_nodes = 0;
     options.limits.jobs.max_spool_bytes = 0;
     options.limits.grep_work.scan_bytes = 0;
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
@@ -1108,7 +1108,7 @@ fn selected_tool_limits_ignore_dormant_capabilities_but_validate_when_enabled() 
     for enabled in ["patch", "bwrite", "edit", "grep"] {
         let mut enabled_options = options.clone();
         enabled_options.selected_tools = vec![enabled.into()];
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(ProviderFixture),
             AgentOptions::new("fixture", "model"),
         );
@@ -1136,14 +1136,14 @@ fn selected_graph_native_limits_ignore_unregistered_node_capabilities() {
     options.limits.schema.patch_bytes = 0;
     options.limits.schema.binary_data_bytes = 0;
     options.limits.shell_stream_bytes = 0;
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
     assert!(configure(builder, actor.clone(), &options).is_ok());
 
     options.selected_tools = vec!["patch".into(), "batch".into()];
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
@@ -1164,7 +1164,7 @@ fn direct_only_result_budget_can_be_below_job_status_minimum() {
     let mut direct = LocalToolOptions::new(&tree.0, ToolMode::ReadOnly);
     direct.selected_tools = vec!["read".into()];
     direct.limits.result_bytes = 512;
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
@@ -1172,7 +1172,7 @@ fn direct_only_result_budget_can_be_below_job_status_minimum() {
 
     let mut jobs = direct;
     jobs.selected_tools = vec!["read".into(), "batch".into()];
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
@@ -1272,11 +1272,12 @@ fn local_tools_off_preserves_embedding_host_tool_policy_and_ignores_local_limits
         allow_parallel_bash: true,
         ..Default::default()
     };
-    let builder = Agent::builder(
-        Arc::new(ProviderFixture),
-        AgentOptions::new("fixture", "model"),
-    )
-    .tool_policy(policy);
+    let builder = Agent::builder()
+        .model(
+            Arc::new(ProviderFixture),
+            AgentOptions::new("fixture", "model"),
+        )
+        .tool_policy(policy);
     let mut options = LocalToolOptions::new(&tree.0, ToolMode::Off);
     // Disabled local tools must not validate or publish unrelated local runtime
     // ceilings into the embedding host's global ToolPolicy.
@@ -1303,7 +1304,7 @@ fn configured_parallel_ceiling_cannot_be_widened_after_build() {
 
     let tree = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
@@ -1955,13 +1956,13 @@ fn selected_job_surface_without_explicit_producer_fails_closed() {
         vec!["job_list".into()],
         vec!["job_list".into(), "read".into()],
     ] {
-        let builder = Agent::builder(provider.clone(), AgentOptions::new("test", "model"));
+        let builder = Agent::builder().model(provider.clone(), AgentOptions::new("test", "model"));
         let mut options = LocalToolOptions::new(&tree.0, ToolMode::ReadOnly);
         options.selected_tools = selection;
         assert!(configure(builder, actor.clone(), &options).is_err());
     }
 
-    let builder = Agent::builder(provider.clone(), AgentOptions::new("test", "model"));
+    let builder = Agent::builder().model(provider.clone(), AgentOptions::new("test", "model"));
     let mut controls = LocalToolOptions::new(tree.path("no-filesystem"), ToolMode::Off);
     controls.selected_tools = vec!["jobs_get".into()];
     controls.durable_jobs = true;
@@ -1973,7 +1974,7 @@ fn selected_job_surface_without_explicit_producer_fails_closed() {
     assert_eq!(agent.registered_tool_names(), ["jobs_get"]);
     assert!(!controls.root.exists());
 
-    let builder = Agent::builder(provider, AgentOptions::new("test", "model"));
+    let builder = Agent::builder().model(provider, AgentOptions::new("test", "model"));
     let mut options = LocalToolOptions::new(&tree.0, ToolMode::ReadOnly);
     options.selected_tools = vec!["batch".into(), "read".into()];
     assert!(configure(builder, actor, &options).is_ok());
@@ -1993,7 +1994,7 @@ fn selecting_shell_implicitly_includes_only_required_job_controls() {
     };
     let temp = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = aw_agent_core::Agent::builder(
+    let builder = aw_agent_core::Agent::builder().model(
         Arc::new(ProviderFixture),
         aw_agent_core::AgentOptions::new("fixture", "model"),
     );
@@ -2034,7 +2035,7 @@ fn trusted_batch_schema_includes_only_prepared_bash_shellnode() {
     };
     let temp = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = aw_agent_core::Agent::builder(
+    let builder = aw_agent_core::Agent::builder().model(
         Arc::new(ProviderFixture),
         aw_agent_core::AgentOptions::new("fixture", "model"),
     );
@@ -2066,7 +2067,7 @@ fn trusted_batch_schema_includes_only_prepared_bash_shellnode() {
         (options.limits.result_bytes * aw_tools::filesystem::batch::MAX_OPS) as u64;
     options.selected_tools = ["bash", "batch"].map(String::from).into();
     let builder = || {
-        aw_agent_core::Agent::builder(
+        aw_agent_core::Agent::builder().model(
             Arc::new(ProviderFixture),
             aw_agent_core::AgentOptions::new("fixture", "model"),
         )
@@ -2140,7 +2141,7 @@ fn graph_excludes_read_only_mutations_and_direct_approval_writes() {
     let temp = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
     let builder = || {
-        aw_agent_core::Agent::builder(
+        aw_agent_core::Agent::builder().model(
             Arc::new(ProviderFixture),
             aw_agent_core::AgentOptions::new("fixture", "model"),
         )
@@ -2249,7 +2250,7 @@ async fn event_tools_are_exact_host_grants_and_route_only_current_context() {
     let slot = Arc::new(crate::events::EventRouterSlot::default());
     slot.replace(router.clone()).unwrap();
 
-    let builder = aw_agent_core::Agent::builder(
+    let builder = aw_agent_core::Agent::builder().model(
         Arc::new(ProviderFixture),
         aw_agent_core::AgentOptions::new("fixture", "model"),
     );
@@ -2317,7 +2318,7 @@ async fn event_tools_are_exact_host_grants_and_route_only_current_context() {
     assert_eq!(calls[1]["once"], true);
     assert_eq!(calls[1]["operation_key"], "ready-once");
 
-    let builder = aw_agent_core::Agent::builder(
+    let builder = aw_agent_core::Agent::builder().model(
         Arc::new(ProviderFixture),
         aw_agent_core::AgentOptions::new("fixture", "model"),
     );
@@ -2336,7 +2337,7 @@ fn canonical_job_surface_uses_flat_jobs_without_start_or_restart() {
     }
     let temp = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = aw_agent_core::Agent::builder(
+    let builder = aw_agent_core::Agent::builder().model(
         Arc::new(ProviderFixture),
         aw_agent_core::AgentOptions::new("fixture", "model"),
     );
@@ -3371,7 +3372,7 @@ fn admission_and_catalog_share_one_original_spec() {
         )
         .build()
         .unwrap();
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(RegistrationProvider),
         AgentOptions::new("fixture", "model"),
     );
@@ -3428,7 +3429,7 @@ fn toolset_description_hooks_flow_into_registered_aw_catalog_without_grants() {
         .build()
         .unwrap();
 
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(RegistrationProvider),
         AgentOptions::new("fixture", "model"),
     );
@@ -3464,7 +3465,7 @@ fn toolset_description_hooks_flow_into_registered_aw_catalog_without_grants() {
     assert_eq!(read.parameters["properties"]["lines"]["maximum"], 4);
     assert!(specs.iter().all(|s| s.name != "write"));
     // A toolset's .only() narrows AW native availability as well as the Graph.
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(RegistrationProvider),
         AgentOptions::new("fixture", "model"),
     );
@@ -3488,7 +3489,7 @@ fn toolset_host_jobs_and_batch_metadata_hooks_share_original_authority() {
     };
     let tree = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(RegistrationProvider),
         AgentOptions::new("fixture", "model"),
     );
@@ -3582,7 +3583,7 @@ fn toolset_host_jobs_and_batch_metadata_hooks_share_original_authority() {
         )
         .build()
         .unwrap();
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(RegistrationProvider),
         AgentOptions::new("fixture", "model"),
     );
@@ -3722,7 +3723,7 @@ fn final_unix_local_catalog_schema_footprint_is_measured() {
     let private = state.path("private");
     aw_platform::ensure_private_dir(&private).unwrap();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
@@ -3815,7 +3816,7 @@ fn volatile_workspace_configuration_omits_rm_and_selected_rm_fails_closed() {
     }
     let tree = Tree::new();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
@@ -3832,7 +3833,7 @@ fn volatile_workspace_configuration_omits_rm_and_selected_rm_fails_closed() {
         .unwrap();
     assert!(!names.iter().any(|name| name == "rm"));
 
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );
@@ -3855,7 +3856,7 @@ fn durable_private_state_enables_rm_for_direct_and_graph_surfaces() {
     let private = state.path("private");
     aw_platform::ensure_private_dir(&private).unwrap();
     let actor = PrincipalId::new("local").unwrap();
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(ProviderFixture),
         AgentOptions::new("fixture", "model"),
     );

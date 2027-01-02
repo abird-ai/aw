@@ -15,7 +15,6 @@ use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     fs,
-    future::pending,
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -369,7 +368,7 @@ async fn admitted_native_ack_uses_original_credit_and_independent_control_author
     options.limits.job_profile.read_page_max_bytes = 4096;
     options.limits.job_profile.read_wait_max_ms = 2_000;
     let configured = configure_with_runtime(
-        Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")),
+        Agent::builder().model(provider.clone(), AgentOptions::new("fixture", "model")),
         actor.clone(),
         &options,
     )
@@ -407,9 +406,10 @@ async fn admitted_native_ack_uses_original_credit_and_independent_control_author
         .unwrap();
 
     agent
-        .prompt("acknowledge delivered result", pending::<()>(), |_| Ok(()))
+        .prompt("acknowledge delivered result")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 1);
     let end = delivered.load(Ordering::SeqCst);
     let ctx = context.lock().unwrap().clone().unwrap();
@@ -430,13 +430,10 @@ async fn admitted_native_ack_uses_original_credit_and_independent_control_author
         .unwrap();
     provider.enqueue([Reply::Ack, Reply::Done]);
     agent
-        .prompt(
-            "ACK already-delivered bytes without a read grant",
-            pending::<()>(),
-            |_| Ok(()),
-        )
+        .prompt("ACK already-delivered bytes without a read grant")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 2);
     assert_eq!(watermark(), end * 2 / 3);
     assert!(
@@ -451,13 +448,10 @@ async fn admitted_native_ack_uses_original_credit_and_independent_control_author
         .unwrap();
     provider.enqueue([Reply::Ack, Reply::Done]);
     let refused = agent
-        .prompt(
-            "wrapper grant cannot replace ACK grant",
-            pending::<()>(),
-            |_| Ok(()),
-        )
+        .prompt("wrapper grant cannot replace ACK grant")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 3);
     assert_eq!(refused.outcome, Outcome::Failed);
     let record = last_native_record(&journal, "ack_payload");
@@ -481,9 +475,10 @@ async fn admitted_native_ack_uses_original_credit_and_independent_control_author
         .unwrap();
     provider.enqueue([Reply::Ack, Reply::Done]);
     agent
-        .prompt("fresh authorized ACK", pending::<()>(), |_| Ok(()))
+        .prompt("fresh authorized ACK")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 4);
     assert_eq!(watermark(), end);
     assert!(
@@ -653,7 +648,7 @@ async fn admitted_native_finish_releases_unread_output_with_independent_control_
     });
     provider.enqueue([Reply::Batch, Reply::Finish, Reply::Done]);
     let configured = configure_with_runtime(
-        Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")),
+        Agent::builder().model(provider.clone(), AgentOptions::new("fixture", "model")),
         actor.clone(),
         &LocalToolOptions::new(&root.0, ToolMode::ReadOnly),
     )
@@ -694,13 +689,10 @@ async fn admitted_native_finish_releases_unread_output_with_independent_control_
     }
 
     let refused = agent
-        .prompt(
-            "wrapper grant cannot replace Finish authority",
-            pending::<()>(),
-            |_| Ok(()),
-        )
+        .prompt("wrapper grant cannot replace Finish authority")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 1);
     assert_eq!(refused.outcome, Outcome::Failed);
     let record = last_native_record(&journal, "finish_payload");
@@ -739,13 +731,10 @@ async fn admitted_native_finish_releases_unread_output_with_independent_control_
         .unwrap();
     provider.enqueue([Reply::Finish, Reply::Done]);
     let get_refused = agent
-        .prompt(
-            "wrapper grant cannot replace metadata authority",
-            pending::<()>(),
-            |_| Ok(()),
-        )
+        .prompt("wrapper grant cannot replace metadata authority")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 2);
     assert_eq!(get_refused.outcome, Outcome::Failed);
     let record = last_native_record(&journal, "finish_payload");
@@ -776,9 +765,10 @@ async fn admitted_native_finish_releases_unread_output_with_independent_control_
     }
     provider.enqueue([Reply::Finish, Reply::Done]);
     let finished = agent
-        .prompt("finish unread result", pending::<()>(), |_| Ok(()))
+        .prompt("finish unread result")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 3);
     assert_eq!(finished.outcome, Outcome::Completed);
     assert!(
@@ -971,7 +961,7 @@ async fn admitted_native_cancel_retains_original_replay_and_unacknowledged_outpu
         "native Process fixture requires Bash"
     );
     let configured = configure_with_runtime(
-        Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")),
+        Agent::builder().model(provider.clone(), AgentOptions::new("fixture", "model")),
         actor.clone(),
         &options,
     )
@@ -1009,13 +999,10 @@ async fn admitted_native_cancel_retains_original_replay_and_unacknowledged_outpu
             .unwrap();
     }
     agent
-        .prompt(
-            "cancel requires its independent grant",
-            pending::<()>(),
-            |_| Ok(()),
-        )
+        .prompt("cancel requires its independent grant")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 1);
     assert!(
         last_native_record(&journal, "cancel_payload")
@@ -1032,13 +1019,10 @@ async fn admitted_native_cancel_retains_original_replay_and_unacknowledged_outpu
         .unwrap();
     provider.enqueue([Reply::Cancel, Reply::Done]);
     let finished = agent
-        .prompt(
-            "cancel without output read or ACK permission",
-            pending::<()>(),
-            |_| Ok(()),
-        )
+        .prompt("cancel without output read or ACK permission")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 2);
     assert_eq!(finished.outcome, Outcome::Completed);
     assert!(
@@ -1233,7 +1217,7 @@ async fn admitted_native_send_replays_text_and_eof_without_output_read_authority
         "native Process fixture requires Bash"
     );
     let configured = configure_with_runtime(
-        Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")),
+        Agent::builder().model(provider.clone(), AgentOptions::new("fixture", "model")),
         actor.clone(),
         &options,
     )
@@ -1271,13 +1255,10 @@ async fn admitted_native_send_replays_text_and_eof_without_output_read_authority
             .unwrap();
     }
     agent
-        .prompt(
-            "input requires its independent grant",
-            pending::<()>(),
-            |_| Ok(()),
-        )
+        .prompt("input requires its independent grant")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 1);
     assert!(
         last_native_record(&journal, "send_payload")
@@ -1291,13 +1272,10 @@ async fn admitted_native_send_replays_text_and_eof_without_output_read_authority
         .unwrap();
     provider.enqueue([Reply::Send, Reply::SendEof, Reply::Done]);
     let finished = agent
-        .prompt(
-            "send one line, then EOF, without reading output",
-            pending::<()>(),
-            |_| Ok(()),
-        )
+        .prompt("send one line, then EOF, without reading output")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 3);
     assert_eq!(finished.outcome, Outcome::Completed);
     assert!(
@@ -1498,7 +1476,7 @@ async fn admitted_native_list_pages_all_roots_with_only_its_exact_read_grant() {
     });
     provider.enqueue([Reply::Batch, Reply::Batch, Reply::Batch, Reply::Done]);
     let configured = configure_with_runtime(
-        Agent::builder(provider.clone(), AgentOptions::new("fixture", "model")),
+        Agent::builder().model(provider.clone(), AgentOptions::new("fixture", "model")),
         actor.clone(),
         &LocalToolOptions::new(&root.0, ToolMode::ReadOnly),
     )
@@ -1542,19 +1520,17 @@ async fn admitted_native_list_pages_all_roots_with_only_its_exact_read_grant() {
             .unwrap();
     }
     let exposed = agent
-        .prompt("expose three original Jobs", pending::<()>(), |_| Ok(()))
+        .prompt("expose three original Jobs")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(exposed.outcome, Outcome::Completed);
     provider.enqueue([Reply::List, Reply::Done]);
     let refused = agent
-        .prompt(
-            "listing needs its independent Read grant",
-            pending::<()>(),
-            |_| Ok(()),
-        )
+        .prompt("listing needs its independent Read grant")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(refused.outcome, Outcome::Failed);
     assert_eq!(entered.load(Ordering::SeqCst), 1);
     let interrupted = last_native_record(&journal, "list_payload");
@@ -1567,13 +1543,10 @@ async fn admitted_native_list_pages_all_roots_with_only_its_exact_read_grant() {
         .unwrap();
     provider.enqueue([Reply::List, Reply::Done]);
     agent
-        .prompt(
-            "list every root without reading output",
-            pending::<()>(),
-            |_| Ok(()),
-        )
+        .prompt("list every root without reading output")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 2);
 
     agent
@@ -1584,9 +1557,10 @@ async fn admitted_native_list_pages_all_roots_with_only_its_exact_read_grant() {
         .unwrap();
     provider.enqueue([Reply::List, Reply::Done]);
     let completed = agent
-        .prompt("old cursor must stay revoked", pending::<()>(), |_| Ok(()))
+        .prompt("old cursor must stay revoked")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(entered.load(Ordering::SeqCst), 3);
     assert_eq!(completed.outcome, Outcome::Completed);
     assert!(!agent.needs_reconciliation());

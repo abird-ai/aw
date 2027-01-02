@@ -1292,7 +1292,7 @@ mod tests {
             binding_id: "fixture".into(),
         };
         let (view, journal) = store.activate(&owner, &session.id, &branch.id)?;
-        let mut agent = Agent::builder(Arc::new(Echo), AgentOptions::new("fixture", "model"))
+        let mut agent = Agent::builder().model(Arc::new(Echo), AgentOptions::new("fixture", "model"))
             .account(
                 AccountDescriptor::personal("fixture", owner.clone(), "local", ["model".into()]),
                 owner.clone(),
@@ -1306,12 +1306,7 @@ mod tests {
             Source::new(Origin::Automation).with_tags(["plugin:private".into()])?,
         ] {
             agent
-                .generate_from(
-                    source,
-                    aw_agent_core::Generate::text("same prompt").using(&selected),
-                    std::future::pending(),
-                    |_| {},
-                )
+                .generate_from(source,aw_agent_core::Generate::text("same prompt").using(&selected))
                 .await?;
         }
         let saved = journal.branch()?;

@@ -2,7 +2,6 @@
 use aw_agent_core::*;
 use std::{
     collections::BTreeSet,
-    future::pending,
     sync::{Arc, Mutex},
 };
 type SeenMessages = Arc<Mutex<Vec<Vec<Message>>>>;
@@ -72,7 +71,8 @@ fn shared_requires_explicit_grant() {
 fn setting_a_default_model_cannot_grant_it_to_other_users() -> Result<()> {
     let mut team = shared();
     team.allowed_models.insert("second".into());
-    let mut agent = Agent::builder(fake("team").0, AgentOptions::new("team", "m"))
+    let mut agent = Agent::builder()
+        .model(fake("team").0, AgentOptions::new("team", "m"))
         .account(team, p("alice"), "device")
         .build()?;
     let pool = agent.provider_accounts();
@@ -165,7 +165,8 @@ async fn users_share_conversation_not_provider_or_bill() {
     pool.register(account("a", "alice"), a.clone()).unwrap();
     pool.register(account("b", "bob"), b).unwrap();
     pool.register(shared(), t).unwrap();
-    let mut agent = Agent::builder(a, AgentOptions::new("unused-default", "m"))
+    let mut agent = Agent::builder()
+        .model(a, AgentOptions::new("unused-default", "m"))
         .build()
         .unwrap();
     for (user, id, text) in [
@@ -175,10 +176,10 @@ async fn users_share_conversation_not_provider_or_bill() {
     ] {
         let selected = pool.select(&p(user), id, "m").unwrap();
         let turn = agent
-            .generate(Generate::text(text).using(&selected), pending(), |_| {})
+            .generate(Generate::text(text).using(&selected))
             .await
             .unwrap()
-            .into_turn();
+            .into_record();
         assert_eq!(turn.outcome, Outcome::Completed);
         assert_eq!(turn.actor, Some(p(user)));
         assert_eq!(turn.invocations[0].identity.account_id, id);
@@ -207,11 +208,12 @@ async fn revoked_before_prompt_never_calls_provider() {
     pool.register(shared(), provider.clone()).unwrap();
     let lease = pool.select(&p("alice"), "team", "m").unwrap();
     pool.revoke("team").unwrap();
-    let mut a = Agent::builder(provider, AgentOptions::new("default", "m"))
+    let mut a = Agent::builder()
+        .model(provider, AgentOptions::new("default", "m"))
         .build()
         .unwrap();
     assert!(a
-        .generate(Generate::text("hello").using(&lease), pending(), |_| {})
+        .generate(Generate::text("hello").using(&lease))
         .await
         .is_err());
     assert!(seen.lock().unwrap().is_empty());
@@ -228,12 +230,13 @@ fn personal_billing_cannot_point_to_someone_else() {
 async fn usage_aggregates_by_caller_not_shared_transcript() {
     let pool = ProviderAccounts::new("device").unwrap();
     pool.register(shared(), fake("team").0).unwrap();
-    let mut a = Agent::builder(fake("unused").0, AgentOptions::new("unused", "m"))
+    let mut a = Agent::builder()
+        .model(fake("unused").0, AgentOptions::new("unused", "m"))
         .build()
         .unwrap();
     for who in ["alice", "bob", "alice"] {
         let lease = pool.select(&p(who), "team", "m").unwrap();
-        a.generate(Generate::text("hello").using(&lease), pending(), |_| {})
+        a.generate(Generate::text("hello").using(&lease))
             .await
             .unwrap();
     }

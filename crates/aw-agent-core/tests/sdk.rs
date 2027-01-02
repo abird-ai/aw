@@ -114,7 +114,8 @@ impl Hook for Hanging {
 #[tokio::test]
 async fn core_constructs_without_dispatch_or_observer() {
     let (p, c, _) = fixture();
-    let a = Agent::builder(p, AgentOptions::new("test", "model"))
+    let a = Agent::builder()
+        .model(p, AgentOptions::new("test", "model"))
         .build()
         .unwrap();
     assert!(a.turns().is_empty());
@@ -123,17 +124,20 @@ async fn core_constructs_without_dispatch_or_observer() {
 #[tokio::test]
 async fn prompt_emits_ordered_events_and_returns_completed_turn() {
     let (p, c, _) = fixture();
-    let mut a = Agent::builder(p, AgentOptions::new("test", "model"))
+    let mut a = Agent::builder()
+        .model(p, AgentOptions::new("test", "model"))
         .build()
         .unwrap();
     let mut events = Vec::new();
     let t = a
-        .prompt("hello", pending(), |e| {
+        .prompt("hello")
+        .on_output(|e| {
             events.push(e.clone());
             Ok(())
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(t.outcome, Outcome::Completed);
     assert_eq!(c.load(Ordering::SeqCst), 1);
     assert!(matches!(
@@ -150,22 +154,21 @@ async fn prompt_emits_ordered_events_and_returns_completed_turn() {
 async fn private_sources_do_not_change_provider_messages_or_crowd_out_human_recall() -> Result<()> {
     use input_history::{Origin, Source, View};
     let (provider, _, contexts) = fixture();
-    let mut agent = Agent::builder(provider.clone(), AgentOptions::new("test", "m")).build()?;
-    let mut automated = Agent::builder(provider, AgentOptions::new("test", "m")).build()?;
+    let mut agent = Agent::builder()
+        .model(provider.clone(), AgentOptions::new("test", "m"))
+        .build()?;
+    let mut automated = Agent::builder()
+        .model(provider, AgentOptions::new("test", "m"))
+        .build()?;
     let human = Source::new(Origin::Human);
     let plugin = Source::new(Origin::Automation).with_tags(["plugin:ralph".into()])?;
     assert!(plugin.clone().with_tags(["origin:human".into()]).is_err());
     for (client, source) in [(&mut agent, human), (&mut automated, plugin.clone())] {
         let selected = client.default_selection()?;
         client
-            .generate_from(
-                source,
-                Generate::text("continue").using(&selected),
-                pending(),
-                |_| {},
-            )
+            .generate_from(source, Generate::text("continue").using(&selected))
             .await?;
-        client.prompt("next", pending(), |_| Ok(())).await?;
+        client.prompt("next").await?.into_record();
     }
     {
         let messages = contexts.lock().unwrap();
@@ -177,12 +180,7 @@ async fn private_sources_do_not_change_provider_messages_or_crowd_out_human_reca
     let selected = agent.default_selection()?;
     for _ in 0..130 {
         agent
-            .generate_from(
-                plugin.clone(),
-                Generate::text("loop").using(&selected),
-                pending(),
-                |_| {},
-            )
+            .generate_from(plugin.clone(), Generate::text("loop").using(&selected))
             .await?;
     }
     let history = agent.input_history();
@@ -218,7 +216,7 @@ async fn private_sources_do_not_change_provider_messages_or_crowd_out_human_reca
         ["continue"]
     );
     agent.reset()?;
-    agent.prompt("new history", pending(), |_| Ok(())).await?;
+    agent.prompt("new history").await?.into_record();
     assert_eq!(
         agent
             .input_history()
@@ -232,11 +230,12 @@ async fn private_sources_do_not_change_provider_messages_or_crowd_out_human_reca
 #[tokio::test]
 async fn multiple_turns_reuse_only_completed_context() {
     let (p, _, contexts) = fixture();
-    let mut a = Agent::builder(p, AgentOptions::new("test", "m"))
+    let mut a = Agent::builder()
+        .model(p, AgentOptions::new("test", "m"))
         .build()
         .unwrap();
     for text in ["one", "two", "three"] {
-        a.prompt(text, pending(), |_| Ok(())).await.unwrap();
+        a.prompt(text).await.unwrap().into_record();
     }
     let ctx = contexts.lock().unwrap();
     assert_eq!(ctx[2].len(), 5);
@@ -245,13 +244,15 @@ async fn multiple_turns_reuse_only_completed_context() {
 #[tokio::test]
 async fn deny_prevents_network_and_history_mutation() {
     let (p, c, _) = fixture();
-    let mut a = Agent::builder(p, AgentOptions::new("test", "m"))
+    let mut a = Agent::builder()
+        .model(p, AgentOptions::new("test", "m"))
         .hook(Deny)
         .build()
         .unwrap();
     let mut event = None;
     assert!(a
-        .prompt("hello", pending(), |e| {
+        .prompt("hello")
+        .on_output(|e| {
             event = Some(e.clone());
             Ok(())
         })
@@ -264,31 +265,31 @@ async fn deny_prevents_network_and_history_mutation() {
 #[tokio::test]
 async fn context_injection_does_not_rewrite_history() {
     let (p, _, contexts) = fixture();
-    let mut a = Agent::builder(p, AgentOptions::new("test", "m"))
+    let mut a = Agent::builder()
+        .model(p, AgentOptions::new("test", "m"))
         .hook(AddContext)
         .build()
         .unwrap();
-    let t = a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    let t = a.prompt("hello").await.unwrap().into_record();
     assert_eq!(t.prompt, "hello");
     assert_eq!(contexts.lock().unwrap()[0][0].content, "extra");
 }
 #[tokio::test]
 async fn cannot_silently_rewrite_latest_prompt() {
     let (p, c, _) = fixture();
-    let mut a = Agent::builder(p, AgentOptions::new("test", "m"))
+    let mut a = Agent::builder()
+        .model(p, AgentOptions::new("test", "m"))
         .hook(Rewrite)
         .build()
         .unwrap();
-    assert!(matches!(
-        a.prompt("hello", pending(), |_| Ok(())).await,
-        Err(Error::Denied(_))
-    ));
+    assert!(matches!(a.prompt("hello").await, Err(Error::Denied(_))));
     assert_eq!(c.load(Ordering::SeqCst), 0);
 }
 #[test]
 fn duplicate_extension_names_fail_registration() {
     let (p, _, _) = fixture();
-    assert!(Agent::builder(p, AgentOptions::new("t", "m"))
+    assert!(Agent::builder()
+        .model(p, AgentOptions::new("t", "m"))
         .hook(Deny)
         .hook(Deny)
         .build()
@@ -299,24 +300,22 @@ async fn gate_timeout_is_fail_closed() {
     let (p, c, _) = fixture();
     let mut o = AgentOptions::new("t", "m");
     o.hook_timeout = Duration::from_millis(1);
-    let mut a = Agent::builder(p, o).hook(Hanging).build().unwrap();
-    assert!(matches!(
-        a.prompt("hello", pending(), |_| Ok(())).await,
-        Err(Error::Timeout)
-    ));
+    let mut a = Agent::builder().model(p, o).hook(Hanging).build().unwrap();
+    assert!(matches!(a.prompt("hello").await, Err(Error::Timeout)));
     assert_eq!(c.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
 async fn cancellation_works_during_hook() {
     let (p, c, _) = fixture();
-    let mut a = Agent::builder(p, AgentOptions::new("t", "m"))
+    let mut a = Agent::builder()
+        .model(p, AgentOptions::new("t", "m"))
         .hook(Hanging)
         .build()
         .unwrap();
     let t = CancellationToken::new();
     t.cancel();
     assert!(matches!(
-        a.prompt("hello", t.cancelled(), |_| Ok(())).await,
+        a.prompt("hello").cancel_when(t.cancelled()).await,
         Err(Error::Cancelled)
     ));
     assert_eq!(c.load(Ordering::SeqCst), 0);
@@ -324,11 +323,13 @@ async fn cancellation_works_during_hook() {
 #[tokio::test]
 async fn final_observer_error_does_not_claim_rollback() {
     let (p, _, _) = fixture();
-    let mut a = Agent::builder(p, AgentOptions::new("t", "m"))
+    let mut a = Agent::builder()
+        .model(p, AgentOptions::new("t", "m"))
         .build()
         .unwrap();
     let t = a
-        .prompt("hello", pending(), |e| {
+        .prompt("hello")
+        .on_output(|e| {
             if matches!(e, AgentEvent::Finished { .. }) {
                 Err(Error::Protocol("observer gone"))
             } else {
@@ -336,18 +337,21 @@ async fn final_observer_error_does_not_claim_rollback() {
             }
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(t.outcome, Outcome::Completed);
     assert_eq!(a.turns().len(), 1);
 }
 #[tokio::test]
 async fn delta_observer_failure_is_an_incomplete_attempt() {
     let (p, _, _) = fixture();
-    let mut a = Agent::builder(p, AgentOptions::new("t", "m"))
+    let mut a = Agent::builder()
+        .model(p, AgentOptions::new("t", "m"))
         .build()
         .unwrap();
     let t = a
-        .prompt("hello", pending(), |e| {
+        .prompt("hello")
+        .on_output(|e| {
             if matches!(e, AgentEvent::Delta { .. }) {
                 Err(Error::Protocol("sink failed"))
             } else {
@@ -355,18 +359,20 @@ async fn delta_observer_failure_is_an_incomplete_attempt() {
             }
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(t.outcome, Outcome::Failed);
     assert_eq!(a.retryable_prompt(), Some("hello"));
 }
 #[tokio::test]
 async fn subscribe_is_observational() {
     let (p, c, _) = fixture();
-    let mut a = Agent::builder(p, AgentOptions::new("t", "m"))
+    let mut a = Agent::builder()
+        .model(p, AgentOptions::new("t", "m"))
         .build()
         .unwrap();
     let mut rx = a.subscribe();
-    a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    a.prompt("hello").await.unwrap().into_record();
     assert_eq!(c.load(Ordering::SeqCst), 1);
     assert!(matches!(rx.try_recv().unwrap(), AgentEvent::Started { .. }));
 }
@@ -374,10 +380,13 @@ async fn subscribe_is_observational() {
 fn limits_and_bad_models_rejected() {
     let (p, _, _) = fixture();
     let mut o = AgentOptions::new("t", "");
-    assert!(Agent::builder(p.clone(), o.clone()).build().is_err());
+    assert!(Agent::builder()
+        .model(p.clone(), o.clone())
+        .build()
+        .is_err());
     o.model = "m".into();
     o.max_output_bytes = 0;
-    assert!(Agent::builder(p, o).build().is_err());
+    assert!(Agent::builder().model(p, o).build().is_err());
 }
 #[test]
 fn rejected_model_at_account_limit_preserves_lease_and_allows_authorized_switch() {
@@ -385,7 +394,8 @@ fn rejected_model_at_account_limit_preserves_lease_and_allows_authorized_switch(
     let actor = PrincipalId::new("local").unwrap();
     let models = (1..=128).map(|i| format!("m{i}"));
     let account = AccountDescriptor::personal("main", actor.clone(), "local", models);
-    let mut a = Agent::builder(p, AgentOptions::new("main", "m1"))
+    let mut a = Agent::builder()
+        .model(p, AgentOptions::new("main", "m1"))
         .account(account, actor, "local")
         .build()
         .unwrap();
@@ -405,7 +415,9 @@ fn rejected_model_at_account_limit_preserves_lease_and_allows_authorized_switch(
 fn model_selection_respects_live_registration_and_revocation() -> Result<()> {
     use aw_agent_core::compaction::live::{Menu, Method};
     let (p, calls, _) = fixture();
-    let mut agent = Agent::builder(p, AgentOptions::new("main", "m")).build()?;
+    let mut agent = Agent::builder()
+        .model(p, AgentOptions::new("main", "m"))
+        .build()?;
     let original = agent.default_selection()?;
     let menu = Menu::new("off", |_| Ok(()))
         .with("off", Method::Off)?
@@ -427,10 +439,11 @@ fn model_selection_respects_live_registration_and_revocation() -> Result<()> {
 #[tokio::test]
 async fn reset_clears_history_and_model_change_preserves_it() {
     let (p, _, _) = fixture();
-    let mut a = Agent::builder(p, AgentOptions::new("t", "first"))
+    let mut a = Agent::builder()
+        .model(p, AgentOptions::new("t", "first"))
         .build()
         .unwrap();
-    a.prompt("hello", pending(), |_| Ok(())).await.unwrap();
+    a.prompt("hello").await.unwrap().into_record();
     a.set_model("second").unwrap();
     assert_eq!(a.turns()[0].model, "first");
     a.reset().unwrap();

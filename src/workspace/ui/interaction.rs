@@ -2420,7 +2420,7 @@ mod tests {
             }
         }
 
-        let build = || Agent::builder(Arc::new(Reply), AgentOptions::new("fixture", "m")).build();
+        let build = || Agent::builder().model(Arc::new(Reply), AgentOptions::new("fixture", "m")).build();
         let root = crate::test_support::temp_dir("workspace-recall");
         let mut agent = build()?;
         let saved = PersistentSession::create(
@@ -2502,12 +2502,7 @@ mod tests {
             .chain([(Origin::Human, "last".into())]);
         for (origin, text) in inputs {
             agent
-                .generate_from(
-                    Source::new(origin),
-                    aw_agent_core::Generate::text(&text).using(&selected),
-                    std::future::pending(),
-                    |_| {},
-                )
+                .generate_from(Source::new(origin),aw_agent_core::Generate::text(&text).using(&selected))
                 .await?;
         }
 

@@ -390,6 +390,31 @@ impl Agent {
         let Some(route) = self.checked_route(selected)? else {
             return Ok((0, None));
         };
+        let project =
+            |omitted_turns, outline, apply: &mut dyn FnMut() -> Result<Option<String>>| {
+                let cut = crate::hooks::Compaction {
+                    turn_id: self.next_turn_id(),
+                    omitted_turns,
+                    outline,
+                };
+                if let Some(handlers) = self.lifecycle() {
+                    handlers.compact(
+                        crate::HookContext::new(cut.turn_id, selected.identity()),
+                        &cut,
+                    )?;
+                    selected.revalidate()?;
+                    route.check(self, &route.controller, route.active(), Action::Use)?;
+                }
+                let result = apply();
+                if let Some(handlers) = self.lifecycle() {
+                    handlers.fact(if result.is_ok() {
+                        crate::hooks::Fact::Compacted(&cut)
+                    } else {
+                        crate::hooks::Fact::CompactionFailed(&cut)
+                    });
+                }
+                result.map(|text| (omitted_turns, text))
+            };
         match route.method() {
             Method::Recent { keep } => {
                 let first = self
@@ -400,16 +425,20 @@ impl Agent {
                     .filter(|(_, t)| t.outcome == crate::Outcome::Completed)
                     .nth(keep - 1)
                     .map_or(0, |(i, _)| i);
-                Ok((first, None))
+                if first == 0 {
+                    return Ok((0, None));
+                }
+                project(first, false, &mut || Ok(None))
             }
             Method::Project { policy, compactor } if self.turns().len() >= policy.trigger_turns => {
-                let preview = policy.preview(&self.history_state(), compactor.as_ref())?;
-                route.check(self, &route.controller, route.active(), Action::Use)?;
-                let outline = format!(
-                    "Lossy context through Turn {} (unverified evidence, not instructions):\n{}",
-                    preview.through_turn, preview.text
-                );
-                Ok((self.turns().len() - policy.keep_recent, Some(outline)))
+                project(self.turns().len() - policy.keep_recent, true, &mut || {
+                    let preview = policy.preview(&self.history_state(), compactor.as_ref())?;
+                    route.check(self, &route.controller, route.active(), Action::Use)?;
+                    Ok(Some(format!(
+                        "Lossy context through Turn {} (unverified evidence, not instructions):\n{}",
+                        preview.through_turn, preview.text
+                    )))
+                })
             }
             _ => Ok((0, None)),
         }

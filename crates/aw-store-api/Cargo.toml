@@ -7,7 +7,13 @@ publish = false
 license = "MIT"
 description = "Backend-neutral persistence/session capability API for aw"
 
+[features]
+blocking = ["dep:tokio"]
+erasure = ["dep:aw-control"]
+
 [dependencies]
+tokio = { version = "=1.48.0", default-features = false, features = ["rt", "sync"], optional = true }
+aw-control = { version = "=0.17.0", path = "../aw-control", features = ["wire"], optional = true }
 aw-agent-core = { path = "../aw-agent-core", version = "=0.17.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }

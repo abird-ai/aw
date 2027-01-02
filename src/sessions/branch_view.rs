@@ -2,7 +2,7 @@
 //! Neither this capability nor its owned data can activate an Agent or journal
 //! an effect. A returned snapshot is data, never a continuing permission grant.
 use crate::{Error, Result};
-use aw_agent_core::{ContextBlock, PrincipalId, Turn};
+use aw_agent_core::{ContextBlock, PrincipalId, TurnRecord as Turn};
 use aw_store::{SessionExecutionTarget, SessionStore};
 use std::sync::Arc;
 
@@ -228,12 +228,13 @@ mod tests {
         let store = SessionStore::in_memory().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let supplied_private = Arc::new(AtomicBool::new(false));
-        let mut agent = Agent::builder(
-            Arc::new(FixtureProvider(calls.clone(), supplied_private.clone())),
-            AgentOptions::new("fixture", "model"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(FixtureProvider(calls.clone(), supplied_private.clone())),
+                AgentOptions::new("fixture", "model"),
+            )
+            .build()
+            .unwrap();
         let actor = agent.actor().clone();
         let (session, branch) = store
             .create(
@@ -265,10 +266,7 @@ mod tests {
     #[tokio::test]
     async fn reader_returns_only_sanitized_bounded_history_without_a_new_call() {
         let (reader, target, mut agent, calls, _, supplied_private) = fixture();
-        agent
-            .prompt("prompt\u{1b}[2J", std::future::pending::<()>(), |_| Ok(()))
-            .await
-            .unwrap();
+        agent.prompt("prompt\u{1b}[2J").await.unwrap().into_record();
         assert!(supplied_private.load(Ordering::Relaxed));
         let before = reader
             .store

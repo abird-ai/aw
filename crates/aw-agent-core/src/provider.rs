@@ -105,6 +105,15 @@ impl TurnOptions {
         Ok(())
     }
 
+    pub(crate) fn is_live(&self) -> bool {
+        #[cfg(feature = "realtime")]
+        return self
+            .generation::<crate::realtime::Timeline>()
+            .is_ok_and(|v| v.is_some());
+        #[cfg(not(feature = "realtime"))]
+        false
+    }
+
     pub fn is_empty(&self) -> bool {
         self.output.is_text()
             && self.generation.is_none()
@@ -178,6 +187,8 @@ pub struct AdmittedInvocation<'a> {
         &'a crate::agent::exchange::Cursor<'a>,
         Option<&'a crate::journal::ExchangeBinding>,
     )>,
+    #[cfg(feature = "realtime")]
+    pub(crate) timeline: Option<&'a crate::realtime::Timeline>,
     pub(crate) tool_disclosure: Option<&'a crate::agent::ToolDisclosure<'a>>,
 }
 
@@ -185,6 +196,11 @@ impl<'a> AdmittedInvocation<'a> {
     /// Recheck after asynchronous setup and before sending the request.
     pub fn revalidate(&self) -> Result<()> {
         self.selected.revalidate()?;
+        self.agent.check_ancestry()?;
+        #[cfg(feature = "realtime")]
+        if let Some(timeline) = self.timeline {
+            timeline.check(self.selected)?;
+        }
         self.agent.compaction_window(self.selected)?;
         if let Some(binding) = &self.agent.request_journal {
             binding.check(self.context)?;
@@ -266,6 +282,20 @@ pub trait Provider: Send + Sync {
     /// Local only. No prompt disclosure, credentials, network or inference.
     fn preflight(&self, intent: ModelIntent<'_>) -> Result<RequestSupport> {
         intent.text(false)
+    }
+
+    /// Offline only. An explicit commitment to preserve synchronized
+    /// tracks and the exact part mapping supplied at invocation.
+    #[cfg(feature = "realtime")]
+    fn preflight_capture(
+        &self,
+        _model: &str,
+        _tracks: &[crate::realtime::Track],
+        _output: crate::OutputSpec,
+    ) -> Result<()> {
+        Err(Error::Unavailable(
+            "provider does not accept timed captures",
+        ))
     }
 
     /// One dispatch, with the original authority and a bounded content writer.

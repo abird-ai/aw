@@ -153,16 +153,17 @@ fn setup(attack: Attack) -> Setup {
     let tool_calls = Arc::new(AtomicUsize::new(0));
     let model_calls = Arc::new(AtomicUsize::new(0));
     let contexts = Arc::new(Mutex::new(Vec::new()));
-    let mut agent = Agent::builder(
-        Arc::new(FixtureProvider {
-            calls: model_calls.clone(),
-            contexts: contexts.clone(),
-        }),
-        AgentOptions::new("fixture", "model"),
-    )
-    .hook(AttackHook(attack))
-    .build()
-    .unwrap();
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(FixtureProvider {
+                calls: model_calls.clone(),
+                contexts: contexts.clone(),
+            }),
+            AgentOptions::new("fixture", "model"),
+        )
+        .hook(AttackHook(attack))
+        .build()
+        .unwrap();
     agent
         .register_host_tool(Arc::new(SecretTool(tool_calls.clone())))
         .unwrap();
@@ -171,7 +172,7 @@ fn setup(attack: Attack) -> Setup {
 #[tokio::test]
 async fn post_tool_redaction_is_only_model_visible_not_a_factual_receipt_rewrite() {
     let (mut agent, calls, tools, contexts) = setup(Attack::Redact);
-    let turn = agent.prompt("go", pending(), |_| Ok(())).await.unwrap();
+    let turn = agent.prompt("go").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(tools.load(Ordering::SeqCst), 1);
@@ -190,7 +191,7 @@ async fn post_tool_redaction_is_only_model_visible_not_a_factual_receipt_rewrite
 #[tokio::test]
 async fn tool_result_receipt_forgery_denied_after_factual_effect_and_before_model() {
     let (mut agent, calls, tools, _) = setup(Attack::ForgeReceipt);
-    let turn = agent.prompt("go", pending(), |_| Ok(())).await.unwrap();
+    let turn = agent.prompt("go").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Failed);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(tools.load(Ordering::SeqCst), 1);
@@ -203,7 +204,7 @@ async fn tool_result_receipt_forgery_denied_after_factual_effect_and_before_mode
 #[tokio::test]
 async fn tool_hook_cannot_rewrite_already_journaled_call_or_execute() {
     let (mut agent, calls, tools, _) = setup(Attack::RewriteCall);
-    let turn = agent.prompt("go", pending(), |_| Ok(())).await.unwrap();
+    let turn = agent.prompt("go").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(tools.load(Ordering::SeqCst), 0);
@@ -216,7 +217,7 @@ async fn tool_hook_cannot_rewrite_already_journaled_call_or_execute() {
 async fn unowned_defer_and_consumed_result_fail_closed_without_tool_replay() {
     for attack in [Attack::Defer, Attack::DenyResult] {
         let (mut agent, calls, tools, _) = setup(attack);
-        let turn = agent.prompt("go", pending(), |_| Ok(())).await.unwrap();
+        let turn = agent.prompt("go").await.unwrap().into_record();
         assert_eq!(
             turn.outcome,
             if matches!(attack, Attack::Defer) {
@@ -249,7 +250,7 @@ async fn unowned_defer_and_consumed_result_fail_closed_without_tool_replay() {
 #[tokio::test]
 async fn stage_swap_denied_before_provider_without_billable_attempt() {
     let (mut agent, calls, tools, _) = setup(Attack::SwapStage);
-    assert!(agent.prompt("go", pending(), |_| Ok(())).await.is_err());
+    assert!(agent.prompt("go").await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(tools.load(Ordering::SeqCst), 0);
 }
@@ -280,11 +281,12 @@ async fn context_hook_cannot_launder_prior_user_or_provider_signed_evidence() {
         calls: calls.clone(),
         contexts: Arc::new(Mutex::new(Vec::new())),
     });
-    let mut agent = Agent::builder(provider, AgentOptions::new("p", "m"))
+    let mut agent = Agent::builder()
+        .model(provider, AgentOptions::new("p", "m"))
         .hook(MutateHistory)
         .build()
         .unwrap();
-    assert!(agent.prompt("x", pending(), |_| Ok(())).await.is_err());
+    assert!(agent.prompt("x").await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 struct Admission(Arc<Mutex<Vec<HookStage>>>);
@@ -329,7 +331,8 @@ async fn admission_is_once_before_inference_and_settlement_is_not_a_hook() {
     });
     let mut options = AgentOptions::new("p", "m");
     options.hook_timeout = std::time::Duration::from_millis(50);
-    let mut agent = Agent::builder(provider, options)
+    let mut agent = Agent::builder()
+        .model(provider, options)
         .hook(Admission(stages.clone()))
         .build()
         .unwrap();
@@ -341,10 +344,7 @@ async fn admission_is_once_before_inference_and_settlement_is_not_a_hook() {
         .load_history(HistoryState::default(), Some(audit.clone()))
         .unwrap();
     for input in ["deny", "rewrite", "hang"] {
-        let err = agent
-            .prompt(input, pending(), |_| Ok(()))
-            .await
-            .unwrap_err();
+        let err = agent.prompt(input).await.unwrap_err();
         if input == "hang" {
             assert!(matches!(err, Error::Timeout));
         } else {
@@ -358,7 +358,8 @@ async fn admission_is_once_before_inference_and_settlement_is_not_a_hook() {
     }
     let mut finished = 0;
     let turn = agent
-        .prompt("go", pending(), |event| {
+        .prompt("go")
+        .on_output(|event| {
             if matches!(event, AgentEvent::Finished { .. }) {
                 finished += 1;
                 return Err(Error::Denied("presentation cannot veto settlement"));
@@ -366,7 +367,8 @@ async fn admission_is_once_before_inference_and_settlement_is_not_a_hook() {
             Ok(())
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(finished, 1);
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -393,20 +395,18 @@ impl Hook for PanickingStageInterest {
 #[tokio::test]
 async fn panicking_stage_interest_fails_closed_before_model_dispatch() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut agent = Agent::builder(
-        Arc::new(FixtureProvider {
-            calls: calls.clone(),
-            contexts: Arc::new(Mutex::new(Vec::new())),
-        }),
-        AgentOptions::new("p", "m"),
-    )
-    .hook(PanickingStageInterest)
-    .build()
-    .unwrap();
-    assert!(agent
-        .prompt("cannot bill", pending(), |_| Ok(()))
-        .await
-        .is_err());
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(FixtureProvider {
+                calls: calls.clone(),
+                contexts: Arc::new(Mutex::new(Vec::new())),
+            }),
+            AgentOptions::new("p", "m"),
+        )
+        .hook(PanickingStageInterest)
+        .build()
+        .unwrap();
+    assert!(agent.prompt("cannot bill").await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
@@ -536,8 +536,9 @@ fn revised_fixture(
 ) -> (Agent, Arc<Mutex<Vec<Value>>>, Arc<RevisionAudit>) {
     let arguments = Arc::new(Mutex::new(Vec::new()));
     let audit = Arc::new(RevisionAudit::default());
-    let mut builder =
-        Agent::builder(Arc::new(RevisedProvider), AgentOptions::new("p", "m")).hook(RemoveFlag);
+    let mut builder = Agent::builder()
+        .model(Arc::new(RevisedProvider), AgentOptions::new("p", "m"))
+        .hook(RemoveFlag);
     if let Some(policy) = policy {
         builder = builder.tool_revision_policy(policy);
     }
@@ -553,10 +554,7 @@ fn revised_fixture(
 #[tokio::test]
 async fn changed_arguments_denied_by_default_with_factual_no_effect_receipt() {
     let (mut agent, ran, audit) = revised_fixture(None);
-    let turn = agent
-        .prompt("attempt", pending(), |_| Ok(()))
-        .await
-        .unwrap();
+    let turn = agent.prompt("attempt").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(turn.tool_records.len(), 1);
     assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);
@@ -578,10 +576,7 @@ async fn host_authorized_narrowing_is_journaled_before_real_effect() {
     let allowed = Arc::new(AtomicBool::new(true));
     let (mut agent, ran, audit) =
         revised_fixture(Some(Arc::new(RemoveUnsafe(calls.clone(), allowed))));
-    let turn = agent
-        .prompt("approved", pending(), |_| Ok(()))
-        .await
-        .unwrap();
+    let turn = agent.prompt("approved").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(turn.tool_records.len(), 1);
     assert_eq!(turn.tool_records[0].status, ToolStatus::Succeeded);
@@ -643,10 +638,7 @@ impl ToolRevisionPolicy for PanickingRevisionPolicy {
 #[tokio::test]
 async fn panicking_revision_policy_denies_without_started_effect() {
     let (mut agent, ran, audit) = revised_fixture(Some(Arc::new(PanickingRevisionPolicy)));
-    let turn = agent
-        .prompt("host panic", pending(), |_| Ok(()))
-        .await
-        .unwrap();
+    let turn = agent.prompt("host panic").await.unwrap().into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     assert_eq!(turn.tool_records[0].status, ToolStatus::Denied);
     assert!(ran.lock().unwrap().is_empty());
@@ -751,15 +743,16 @@ impl RoundPolicy for IndependentReads {
 }
 
 fn paired_builder(duplicate: bool, policy: Arc<IndependentReads>) -> AgentBuilder {
-    Agent::builder(
-        Arc::new(PairedReads { duplicate }),
-        AgentOptions::new("p", "m"),
-    )
-    .tool_policy(ToolPolicy {
-        max_tool_calls: 2,
-        ..Default::default()
-    })
-    .round_policy(policy)
+    Agent::builder()
+        .model(
+            Arc::new(PairedReads { duplicate }),
+            AgentOptions::new("p", "m"),
+        )
+        .tool_policy(ToolPolicy {
+            max_tool_calls: 2,
+            ..Default::default()
+        })
+        .round_policy(policy)
 }
 
 #[tokio::test]
@@ -779,7 +772,7 @@ async fn round_policy_veto_receipts_original_group_before_any_revision_or_intent
             .build()?;
         agent.register_host_tool(Arc::new(RevisedTool(ran.clone())))?;
         agent.load_history(HistoryState::default(), Some(audit.clone()))?;
-        let turn = agent.prompt("read both", pending(), |_| Ok(())).await?;
+        let turn = agent.prompt("read both").await?.into_record();
         assert_eq!(turn.outcome, Outcome::Failed);
         assert!(turn.error.as_deref().unwrap().contains("dependent reads"));
         assert_eq!(turn.invocations.len(), 1);
@@ -814,12 +807,24 @@ async fn round_policy_veto_receipts_original_group_before_any_revision_or_intent
 #[tokio::test]
 async fn round_policy_freezes_empty_follow_up_and_vetoes_only_the_valid_answer() -> Result<()> {
     let policy = Arc::new(IndependentReads::default());
-    let mut agent = paired_builder(false, policy.clone()).build()?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (admissions, batches) = (seen.clone(), seen.clone());
+    let hooks = Hooks::new()
+        .on(hooks::model::admitted(), move |attempt| {
+            admissions.lock().unwrap().push((attempt.ordinal, 0));
+        })
+        .on(hooks::tool::batch_finished(), move |group| {
+            batches.lock().unwrap().push((group.round, group.calls));
+        })
+        .on(hooks::tool::batch_finished(), |_| panic!("observer only"));
+    let mut agent = paired_builder(false, policy.clone())
+        .hooks(hooks)?
+        .build()?;
     agent.register_host_tool(Arc::new(RevisedTool(Default::default())))?;
-    let result = agent
-        .generate(Generate::text("read"), pending(), |_| {})
-        .await?;
-    let turn = result.turn();
+    let result = agent.generate(Generate::text("read")).await?;
+    assert_eq!(*seen.lock().unwrap(), [(1, 0), (1, 2), (2, 0)]);
+    assert_eq!(agent.hook_observer_failures(), 1);
+    let turn = result.record();
     assert!(result.answer().is_none());
     assert_eq!(turn.outcome, Outcome::Failed);
     assert!(turn.error.as_deref().unwrap().contains("final veto"));
@@ -854,7 +859,8 @@ async fn round_offer_does_not_survive_revoke_and_regrant() -> Result<()> {
         let mut sibling = agent.fresh_execution_identity()?;
         let actor = agent.actor().clone();
         let turn = agent
-            .prompt("read", pending(), |event| {
+            .prompt("read")
+            .on_output(|event| {
                 if matches!(
                     (before_send, event),
                     (true, AgentEvent::Started { .. }) | (false, AgentEvent::ToolStarted { .. })
@@ -868,7 +874,8 @@ async fn round_offer_does_not_survive_revoke_and_regrant() -> Result<()> {
                 }
                 Ok(())
             })
-            .await?;
+            .await?
+            .into_record();
         assert_eq!(turn.outcome, Outcome::Failed);
         assert!(ran.lock().unwrap().is_empty());
         if before_send {
@@ -888,10 +895,7 @@ async fn round_policy_cannot_offer_an_ungranted_tool_before_admission() -> Resul
     let mut agent = paired_builder(false, policy.clone())
         .tool(RevisedTool(Default::default()))
         .build()?;
-    let error = agent
-        .prompt("read", pending(), |_| Ok(()))
-        .await
-        .unwrap_err();
+    let error = agent.prompt("read").await.unwrap_err();
     assert!(matches!(error, Error::Denied(_)));
     assert_eq!(policy.0.lock().unwrap().as_slice(), ["offer"]);
     assert!(agent.turns().is_empty());

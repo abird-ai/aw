@@ -4,7 +4,7 @@
 use aw::{actor_owner, agent_jobs, headless};
 use aw_agent_core::{
     Agent, AgentOptions, CancellationToken, Error, ModelCall, ModelFuture, ModelIntent,
-    ModelOutput, ModelReply, PrincipalId, Provider, RequestSupport, Result, Turn,
+    ModelOutput, ModelReply, PrincipalId, Provider, RequestSupport, Result, TurnRecord as Turn,
 };
 use aw_control::{
     AgentAdmission, AgentPermissions, AgentRef, Call, CancelJobRequest, ControlState,
@@ -63,12 +63,13 @@ fn waiting_owner(
     canonical: &str,
 ) -> (Agent, actor_owner::Service, Arc<Notify>) {
     let entered = Arc::new(Notify::new());
-    let mut agent = Agent::builder(
-        Arc::new(WaitingProvider(entered.clone())),
-        AgentOptions::new("fixture", "model"),
-    )
-    .build()
-    .unwrap();
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(WaitingProvider(entered.clone())),
+            AgentOptions::new("fixture", "model"),
+        )
+        .build()
+        .unwrap();
     let (view, journal) = store.activate(caller, session, branch).unwrap();
     agent
         .load_history(view.history, Some(Arc::new(journal)))
@@ -266,22 +267,23 @@ async fn created_agents_drive_their_first_selected_turn_through_shared_control()
     let options = AgentOptions::new("fixture", "model");
     let release = Arc::new(Notify::new());
     let seed = |actor: &PrincipalId| {
-        Agent::builder(
-            Arc::new(Probe(tx.clone(), release.clone())),
-            options.clone(),
-        )
-        .account(
-            aw_agent_core::AccountDescriptor::personal(
-                "fixture",
+        Agent::builder()
+            .model(
+                Arc::new(Probe(tx.clone(), release.clone())),
+                options.clone(),
+            )
+            .account(
+                aw_agent_core::AccountDescriptor::personal(
+                    "fixture",
+                    actor.clone(),
+                    "local",
+                    ["model".into()],
+                ),
                 actor.clone(),
                 "local",
-                ["model".into()],
-            ),
-            actor.clone(),
-            "local",
-        )
-        .build()
-        .unwrap()
+            )
+            .build()
+            .unwrap()
     };
     let mut agent = seed(&caller);
     let child_selection = seed(&child_actor)

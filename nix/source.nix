@@ -44,7 +44,7 @@ let
     map at [
       ".cargo/config.toml"
       "Cargo.toml"
-      "crates/aw-store/schema.sql"
+      "crates/aw-store-sqlite/schema.sql"
       "rust-toolchain.toml"
     ]
     ++ lib.optional hasCargoLock cargoLock

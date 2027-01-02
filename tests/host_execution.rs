@@ -190,20 +190,21 @@ async fn direct_send_and_exact_cancel_keep_original_custody_and_replay() {
 
     let entered = Arc::new(Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut agent = Agent::builder(
-        Arc::new(BlockingProvider {
-            entered: entered.clone(),
-            calls: calls.clone(),
-        }),
-        AgentOptions::new("fixture", "model"),
-    )
-    .account(
-        AccountDescriptor::personal("fixture", caller.clone(), "local", ["model".into()]),
-        caller.clone(),
-        "local",
-    )
-    .build()
-    .unwrap();
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(BlockingProvider {
+                entered: entered.clone(),
+                calls: calls.clone(),
+            }),
+            AgentOptions::new("fixture", "model"),
+        )
+        .account(
+            AccountDescriptor::personal("fixture", caller.clone(), "local", ["model".into()]),
+            caller.clone(),
+            "local",
+        )
+        .build()
+        .unwrap();
     let (view, journal) = store.activate(&caller, session, branch).unwrap();
     agent
         .load_history(view.history, Some(Arc::new(journal)))

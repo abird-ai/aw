@@ -13,7 +13,6 @@ use aw_tools_adapter::{
 };
 use serde_json::{json, Value};
 use std::{
-    future::pending,
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -605,7 +604,7 @@ async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_
     let started = Arc::new(Mutex::new(Vec::new()));
     let entered = Arc::new(AtomicUsize::new(0));
     let configured = configure_with_runtime(
-        Agent::builder(script.clone(), AgentOptions::new("fixture", "model")),
+        Agent::builder().model(script.clone(), AgentOptions::new("fixture", "model")),
         actor.clone(),
         &options,
     )
@@ -636,7 +635,8 @@ async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_
     let mut child = None;
     let identity = agent.default_identity().unwrap();
     let admitted = agent
-        .prompt("expose two finite Jobs", pending::<()>(), |event| {
+        .prompt("expose two finite Jobs")
+        .on_output(|event| {
             if let AgentEvent::Started { turn_id, .. } = event {
                 child = Some(agent_ref(&delegate(
                     &store, &first, *turn_id, &identity, None,
@@ -645,7 +645,8 @@ async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_
             Ok(())
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(admitted.outcome, Outcome::Completed);
     let [older, newer]: [String; 2] = script.finite.lock().unwrap().clone().try_into().unwrap();
     assert_ne!(
@@ -686,14 +687,16 @@ async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_
     }
     script.then("native_jobs_list", json!({}));
     let completed = agent
-        .prompt("list original mixed owners", pending::<()>(), |event| {
+        .prompt("list original mixed owners")
+        .on_output(|event| {
             if let AgentEvent::ToolStarted { record, .. } = event {
                 started.lock().unwrap().push(record.call.id.clone());
             }
             Ok(())
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(completed.outcome, Outcome::Completed);
     assert_eq!(entered.load(Ordering::SeqCst), 1);
     assert!(!agent.needs_reconciliation());
@@ -738,11 +741,11 @@ async fn admitted_native_list_uses_original_mixed_store_order_and_current_agent_
         aw_control::events::EventSubject::from_resource_ref(&canonical, "result").unwrap();
     script.then("events_subscribe", json!({"subject":subject,"once":true}));
     let turn = agent
-        .prompt("subscribe to future results only", pending::<()>(), |_| {
-            Ok(())
-        })
+        .prompt("subscribe to future results only")
+        .on_output(|_| Ok(()))
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     let restored = store
         .read_branch_view(&actor, &session.id, &branch.id)
@@ -947,11 +950,18 @@ impl JournalAgent {
         binding: AgentBindingInfo,
     ) -> Self {
         let configured = configure_with_runtime(
-            Agent::builder(script.clone(), AgentOptions::new("fixture", "model")).account(
-                AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
-                actor.clone(),
-                "local",
-            ),
+            Agent::builder()
+                .model(script.clone(), AgentOptions::new("fixture", "model"))
+                .account(
+                    AccountDescriptor::personal(
+                        "fixture",
+                        actor.clone(),
+                        "local",
+                        ["model".into()],
+                    ),
+                    actor.clone(),
+                    "local",
+                ),
             actor.clone(),
             &options,
         )
@@ -993,9 +1003,10 @@ impl JournalAgent {
 
         script.then("native_children", json!({"ref":"."}));
         let turn = agent
-            .prompt("publish finite work", pending::<()>(), |_| Ok(()))
+            .prompt("publish finite work")
             .await
-            .unwrap();
+            .unwrap()
+            .into_record();
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         assert_eq!(turn.id, first_local);
         let host = own_host.get().unwrap().clone();
@@ -1038,13 +1049,10 @@ impl JournalAgent {
         self.script.then(tool, args);
         let turn = self
             .agent
-            .prompt(
-                "check unavailable Jobs observation",
-                pending::<()>(),
-                |_| Ok(()),
-            )
+            .prompt("check unavailable Jobs observation")
             .await
-            .unwrap();
+            .unwrap()
+            .into_record();
         assert_eq!(turn.outcome, Outcome::Failed);
         assert!(
             turn.error.as_deref().is_some_and(|e| e.contains(reason)),
@@ -1057,9 +1065,10 @@ impl JournalAgent {
         self.script.then(name, args);
         let turn = self
             .agent
-            .prompt("observe one page", pending::<()>(), |_| Ok(()))
+            .prompt("observe one page")
             .await
-            .unwrap();
+            .unwrap()
+            .into_record();
         Self::output(name, &turn)
     }
 
@@ -1101,7 +1110,7 @@ impl JournalAgent {
         Self::output(name, &turn)
     }
 
-    fn output(name: &str, turn: &Turn) -> ToolOutput {
+    fn output(name: &str, turn: &TurnRecord) -> ToolOutput {
         assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
         let [record] = turn.tool_records.as_slice() else {
             panic!("expected one observation")
@@ -1231,7 +1240,8 @@ async fn journaled_agent_tree_descends_registered_child_then_returns_to_parent_g
     let mut delegated = None;
     let turn = parent
         .agent
-        .prompt("delegate a read-only child", pending::<()>(), |event| {
+        .prompt("delegate a read-only child")
+        .on_output(|event| {
             if let AgentEvent::Started { turn_id, .. } = event {
                 delegated = Some(delegate(
                     &store,
@@ -1244,7 +1254,8 @@ async fn journaled_agent_tree_descends_registered_child_then_returns_to_parent_g
             Ok(())
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Completed);
     let binding = delegated.unwrap();
     let child_ref = agent_ref(&binding);
@@ -1732,9 +1743,10 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
         .then("read", json!({"path":"payload.txt","numbered":false}));
     let seed = target
         .agent
-        .prompt("seed history", pending::<()>(), |_| Ok(()))
+        .prompt("seed history")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(seed.outcome, Outcome::Completed, "{:?}", seed.error);
     assert!(seed.tool_records[0]
         .output
@@ -1757,11 +1769,18 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
     options.agent_jobs.replace(router).unwrap();
     let configured = aw_host::LocalHost::new(actor.clone(), &options)
         .configure_with_runtime(
-            Agent::builder(script.clone(), AgentOptions::new("fixture", "model")).account(
-                AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
-                actor.clone(),
-                "local",
-            ),
+            Agent::builder()
+                .model(script.clone(), AgentOptions::new("fixture", "model"))
+                .account(
+                    AccountDescriptor::personal(
+                        "fixture",
+                        actor.clone(),
+                        "local",
+                        ["model".into()],
+                    ),
+                    actor.clone(),
+                    "local",
+                ),
         )
         .unwrap();
     let mut agent = configured.builder.build().unwrap();
@@ -1994,9 +2013,10 @@ async fn authored_native_history_read_preserves_redacted_causal_identity() {
         .unwrap();
     script.then("history_summary", json!({"ref":target_turn}));
     let denied = agent
-        .prompt("revoked child grant", pending::<()>(), |_| Ok(()))
+        .prompt("revoked child grant")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(denied.outcome, Outcome::Failed);
     let [parent, first] = denied.tool_records.as_slice() else {
         panic!("expected original parent and only the first sibling");
@@ -3329,9 +3349,10 @@ async fn controlled_foreign_turn_timeline_binds_observer_and_registration_not_ta
     caller.script.then("jobs_list", resume);
     let direct = caller
         .agent
-        .prompt("resume without Actor", pending::<()>(), |_| Ok(()))
+        .prompt("resume without Actor")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(direct.outcome, Outcome::Failed);
     assert!(direct
         .error
@@ -3886,7 +3907,8 @@ async fn queued_process_settles_between_turns() {
         }),
     )]);
     let options = AgentOptions::new("fixture", "model");
-    let seed = Agent::builder(script, options.clone())
+    let seed = Agent::builder()
+        .model(script, options.clone())
         .account(
             AccountDescriptor::personal("fixture", actor.clone(), "local", ["model".into()]),
             actor.clone(),

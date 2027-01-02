@@ -6,7 +6,7 @@ use aw_agent_core::*;
 use aw_tools::{sandbox::SandboxPolicy, sandbox_linux::RuntimeDirectory};
 use aw_tools_adapter::{configure_with_sandboxed_bash, BashSandbox, LocalToolOptions, ToolMode};
 use serde_json::json;
-use std::{env, fs, future::pending, os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc};
+use std::{env, fs, os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc};
 
 struct Workspace(PathBuf);
 
@@ -133,7 +133,7 @@ esac
     options.selected_tools = vec!["bash".into(), "batch".into()];
     options.private_state_dir = Some(private);
     let mut agent = configure_with_sandboxed_bash(
-        Agent::builder(Arc::new(Script), AgentOptions::new("fixture", "model")),
+        Agent::builder().model(Arc::new(Script), AgentOptions::new("fixture", "model")),
         PrincipalId::new("local").unwrap(),
         &options,
         &profile,
@@ -161,9 +161,10 @@ esac
         .unwrap();
 
     let turn = agent
-        .prompt("Run the two steps", pending::<()>(), |_| Ok(()))
+        .prompt("Run the two steps")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{:?}", turn.error);
     let [direct, graph] = turn.tool_records.as_slice() else {
         panic!("expected two Tool records: {:?}", turn.tool_records)

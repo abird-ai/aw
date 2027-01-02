@@ -1,5 +1,5 @@
 //! Finite generation. Media stays with the caller, never the text transcript.
-use crate::{AgentEvent, DeltaSink, Error, Outcome, ProviderSelection, Result, Turn, TurnOptions};
+use crate::{DeltaSink, Error, Outcome, ProviderSelection, Result, TurnOptions, TurnRecord};
 #[cfg(feature = "prompt-image")]
 use crate::{PromptMedia, PromptPart};
 pub use aw_agent_kernel::message::ContentType;
@@ -128,18 +128,15 @@ impl OutputSpec {
 }
 
 enum Input<'a> {
-    Text(&'a str),
+    Text(Cow<'a, str>),
     Parts(&'a [Part<'a>]),
 }
-
-pub(crate) type Delivery<'a> = dyn FnMut(&AgentEvent) -> Result<()> + Send + 'a;
 
 /// One submission. Provider selection and delivery are not model settings.
 pub struct Generate<'a> {
     input: Input<'a>,
     options: Cow<'a, TurnOptions>,
     pub(crate) selected: Option<&'a ProviderSelection>,
-    pub(crate) delivery: Option<&'a mut Delivery<'a>>,
 }
 
 impl TurnOptions {
@@ -153,13 +150,20 @@ impl TurnOptions {
 }
 
 impl<'a> Generate<'a> {
-    pub fn text(text: &'a str) -> Self {
+    pub fn text(text: impl Into<Cow<'a, str>>) -> Self {
         Self {
-            input: Input::Text(text),
+            input: Input::Text(text.into()),
             options: Cow::Owned(TurnOptions::default()),
             selected: None,
-            delivery: None,
         }
+    }
+
+    #[cfg(feature = "prompt-image")]
+    pub(crate) fn ordered(parts: Vec<PromptPart>) -> Result<Self> {
+        TurnOptions::validate_ordered_parts(&parts, "")?;
+        let mut request = Self::text("");
+        request.options.to_mut().parts = parts;
+        Ok(request)
     }
 
     pub fn new(parts: &'a [Part<'a>]) -> Self {
@@ -191,20 +195,13 @@ impl<'a> Generate<'a> {
         self
     }
 
-    /// Opt into the existing fallible text event port, including provisional deltas.
-    /// This port cannot carry a non-text answer.
-    pub fn deliver(mut self, callback: &'a mut Delivery<'a>) -> Self {
-        self.delivery = Some(callback);
-        self
-    }
-
     pub(crate) fn prepare(self) -> Result<(String, Cow<'a, TurnOptions>)> {
         let prompt = match self.input {
             Input::Text(text) => text,
             Input::Parts([] | [Part::Text("")]) => {
                 return Err(Error::Config("empty generation input".into()));
             }
-            Input::Parts([Part::Text(text)]) => *text,
+            Input::Parts([Part::Text(text)]) => Cow::Borrowed(*text),
             #[cfg(feature = "prompt-image")]
             Input::Parts(parts) => {
                 if parts.len() > TurnOptions::MAX_INPUT_PARTS {
@@ -232,7 +229,7 @@ impl<'a> Generate<'a> {
         if prompt.len() > crate::limits::MAX_PROMPT_BYTES {
             return Err(Error::Limit("prompt exceeds 128 KiB"));
         }
-        Ok((prompt.to_owned(), self.options))
+        Ok((prompt.into_owned(), self.options))
     }
 }
 
@@ -245,34 +242,58 @@ enum StoredPart {
 
 /// A Turn and, only on acceptance, the final round's ordered answer.
 #[derive(Debug)]
-pub struct Generation {
-    turn: Turn,
+pub struct Turn {
+    pub(crate) record: TurnRecord,
+    delegations: Vec<crate::Delegation>,
     parts: Vec<StoredPart>,
+    #[cfg(feature = "structured-output")]
+    pub(crate) schema: Option<crate::OutputSchema>,
+    #[cfg(feature = "structured-output")]
+    pub(crate) withheld_invalid: bool,
 }
 
-impl Generation {
-    pub(crate) fn new(turn: Turn, content: Content) -> Self {
+impl Turn {
+    pub(crate) fn new(
+        record: TurnRecord,
+        content: Content,
+        delegations: Vec<crate::Delegation>,
+        _options: &TurnOptions,
+        #[cfg(feature = "structured-output")] withheld_invalid: bool,
+    ) -> Self {
         Self {
-            turn,
+            record,
+            delegations,
             parts: content.parts,
+            #[cfg(feature = "structured-output")]
+            schema: _options.output_schema.clone(),
+            #[cfg(feature = "structured-output")]
+            withheld_invalid,
         }
     }
 
-    pub fn turn(&self) -> &Turn {
-        &self.turn
+    /// Direct specialist evidence, in admission order. Never reconstructed
+    /// from the parent transcript or sent to the parent model.
+    pub fn delegations(&self) -> &[crate::Delegation] {
+        &self.delegations
+    }
+
+    /// Durable evidence. Contains neither generated media nor its original disclosure grant.
+    pub fn record(&self) -> &TurnRecord {
+        &self.record
     }
 
     /// Keep the text transcript and receipts, dropping any generated media.
-    pub fn into_turn(self) -> Turn {
-        self.turn
+    pub fn into_record(self) -> TurnRecord {
+        self.record
     }
 
+    /// Accepted final round only; never prior progress or a rejected proposal.
     pub fn answer(&self) -> Option<Answer<'_>> {
-        if self.turn.outcome != Outcome::Completed {
+        if self.record.outcome != Outcome::Completed {
             return None;
         }
         Some(Answer {
-            text: &self.turn.context_messages.last()?.content,
+            text: &self.record.context_messages.last()?.content,
             parts: &self.parts,
         })
     }
@@ -285,6 +306,14 @@ pub struct Answer<'a> {
 }
 
 impl<'a> Answer<'a> {
+    /// The complete text answer, never a caption cut from mixed output.
+    pub fn text(self) -> Option<&'a str> {
+        self.parts
+            .iter()
+            .all(|part| matches!(part, StoredPart::Text(_)))
+            .then_some(self.text)
+    }
+
     pub fn parts(self) -> impl Iterator<Item = Part<'a>> {
         let text = self.text;
         self.parts

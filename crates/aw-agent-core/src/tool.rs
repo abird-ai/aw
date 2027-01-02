@@ -20,6 +20,13 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(feature = "structured-output")]
+mod function;
+#[cfg(feature = "typed")]
+pub use function::read;
+#[cfg(feature = "structured-output")]
+pub use function::{read_with_schema, ReadFunction};
+
 pub const MAX_TOOL_CALLS_PER_ROUND: usize = aw_agent_kernel::turn::MAX_BATCH;
 const MAX_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
 pub const MAX_TOOL_ARGUMENT_BYTES: usize = 64 * 1024;
@@ -863,6 +870,12 @@ pub trait Tool: Any + Send + Sync {
         false
     }
 
+    /// Trusted, stateless local Read that may be shared by fresh specialist
+    /// executions. The declaration alone never grants or upgrades a Tool.
+    fn reusable_read(&self) -> bool {
+        false
+    }
+
     /// Check any independently launched private work before resident disclosure.
     fn check_resource_domain(&self, _domain: Option<&crate::ResourceDomain>) -> Result<()> {
         Ok(())
@@ -1344,6 +1357,7 @@ impl std::ops::Deref for RegisteredTool {
 /// Selected at whole-batch preflight. Only ordinary calls can enter a wave.
 #[derive(Clone)]
 pub(crate) enum NativeDispatch<'a> {
+    Specialist(Arc<crate::agent::specialist::Prepared>),
     Component(Arc<dyn crate::resident::PreparedRead>),
     Ordinary,
     Reviewed(&'a dyn NativeToolApproval),
@@ -1478,6 +1492,7 @@ impl CapturedTool {
 
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
+    pub(crate) specialists: usize,
     pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
     revision: u64,
 }
@@ -1525,9 +1540,13 @@ impl ToolRegistry {
     }
     pub(crate) fn remove_catalog_entry(&mut self, name: &str) -> Result<()> {
         let next = self.next_revision()?;
-        self.tools
+        let removed = self
+            .tools
             .remove(name)
             .ok_or(Error::Unavailable("native Tool not in catalog"))?;
+        self.specialists -= usize::from(
+            removed.tool.as_ref().type_id() == std::any::TypeId::of::<crate::Specialist>(),
+        );
         self.revision = next;
         Ok(())
     }
@@ -1553,6 +1572,9 @@ impl ToolRegistry {
     }
     fn insert_checked(&mut self, entry: Arc<RegisteredTool>, revision: u64) {
         self.revision = revision.max(entry.registered_revision);
+        self.specialists += usize::from(
+            entry.tool.as_ref().type_id() == std::any::TypeId::of::<crate::Specialist>(),
+        );
         self.tools.insert(entry.spec.name.clone(), entry);
     }
     pub fn revision(&self) -> u64 {
@@ -3345,13 +3367,14 @@ mod binding_authority_tests {
                 panic!("tool configuration must not call the provider")
             }
         }
-        let mut agent = crate::Agent::builder(
-            Arc::new(NoModel),
-            crate::AgentOptions::new("fixture", "model"),
-        )
-        .tool(ReadTool("ungranted"))
-        .build()
-        .unwrap();
+        let mut agent = crate::Agent::builder()
+            .model(
+                Arc::new(NoModel),
+                crate::AgentOptions::new("fixture", "model"),
+            )
+            .tool(ReadTool("ungranted"))
+            .build()
+            .unwrap();
         let actor = agent.actor().clone();
         agent
             .register_host_tool(Arc::new(ReadTool("original")))

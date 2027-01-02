@@ -5,12 +5,16 @@
 //! but does not claim multi-process coordination, ACLs, shared provider accounts,
 //! distributed resources or authority-bearing private-state custody.
 
-use aw_agent_core::journal::InvocationTerminal;
 use aw_agent_core::{
     AdmittedInputSource, CompactionPlan, ContextCheck, Error, HistoryState, InvocationContext,
     InvocationIdentity, InvocationPurpose, InvocationScope, InvocationStart, JournalAppend,
     JournalEntry, JournalFuture, Outcome, PrincipalId, Result, SummaryInput, SummaryJournal,
-    SummaryResult, ToolRecord, Turn, TurnAdmission, TurnJournal, TurnSettlement, TurnStart,
+    SummaryResult, ToolRecord, TurnAdmission, TurnJournal, TurnRecord as Turn, TurnSettlement,
+    TurnStart,
+};
+use aw_store_api::transition::{
+    entry_tool_declarations, validate_binding, validate_entry, validate_entry_tool_declarations,
+    validate_finished, validate_title, validate_tool_declarations,
 };
 use aw_store_api::{
     AgentBindingInfo, BranchInfo, PortableSession, PortableSessionSource, SessionBackend,
@@ -114,12 +118,14 @@ struct Loaded {
     used_compaction_ids: std::collections::BTreeSet<String>,
 }
 
+// In-memory only. Reopen can inspect an interrupted Run but never inherit it.
+type Claims = std::collections::BTreeMap<String, std::sync::Weak<()>>;
 struct Inner {
     root: PathBuf,
     incarnation: String,
     owner_lock: File,
     owner_pid: u32,
-    gate: Mutex<()>,
+    gate: Mutex<Claims>,
 }
 
 impl Drop for Inner {
@@ -134,6 +140,8 @@ impl Drop for Inner {
 
 #[derive(Clone)]
 pub struct JsonlStore {
+    #[cfg(feature = "blocking")]
+    offload: bool,
     inner: Arc<Inner>,
 }
 
@@ -142,6 +150,7 @@ pub struct JsonlCursor {
     store: JsonlStore,
     owner: PrincipalId,
     session: String,
+    claim: Arc<()>,
 }
 #[derive(Clone)]
 struct JsonlCompactionJournal {
@@ -300,43 +309,6 @@ fn validate_id(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_title(title: &str) -> Result<()> {
-    if title.trim().is_empty()
-        || title.len() > 160
-        || title.chars().any(|c| c.is_control() && !matches!(c, '\t'))
-    {
-        return Err(Error::Config(
-            "session title needs 1..160 printable bytes".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_binding(binding: &SessionBinding) -> Result<()> {
-    if !binding.working_directory.is_absolute() || !binding.tool_root.is_absolute() {
-        return Err(Error::Config(
-            "stored execution paths must be absolute".into(),
-        ));
-    }
-    if binding.system_prompt.len() > aw_agent_core::limits::MAX_PROMPT_BYTES {
-        return Err(Error::Limit("system prompt too large"));
-    }
-    for value in [&binding.profile_hint, &binding.model_hint] {
-        if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
-            return Err(Error::Config("invalid profile/model hint".into()));
-        }
-    }
-    if binding.destination_fingerprint.len() != 64
-        || !binding
-            .destination_fingerprint
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(Error::Config("invalid destination fingerprint".into()));
-    }
-    Ok(())
-}
-
 fn validate_document(document: &PortableSession) -> Result<()> {
     if document.version != 1 {
         return Err(Error::Config("unsupported portable session version".into()));
@@ -384,21 +356,31 @@ impl JsonlStore {
         FileExt::try_lock_exclusive(&lock)
             .map_err(|_| Error::Conflict("another aw process owns this JSONL session directory"))?;
         Ok(Self {
+            #[cfg(feature = "blocking")]
+            offload: false,
             inner: Arc::new(Inner {
                 root,
                 incarnation,
                 owner_lock: lock,
                 owner_pid: std::process::id(),
-                gate: Mutex::new(()),
+                gate: Mutex::default(),
             }),
         })
+    }
+
+    /// Use bounded Tokio blocking workers for Turn journal I/O. Independent
+    /// non-Tokio callers keep their explicit synchronous execution profile.
+    #[cfg(feature = "blocking")]
+    pub fn offload_journal(mut self) -> Self {
+        self.offload = true;
+        self
     }
 
     pub fn root(&self) -> &Path {
         &self.inner.root
     }
 
-    fn gate(&self) -> Result<MutexGuard<'_, ()>> {
+    fn gate(&self) -> Result<MutexGuard<'_, Claims>> {
         if self.inner.owner_pid != std::process::id() {
             return Err(Error::Conflict("JSONL store belongs to another process"));
         }
@@ -413,16 +395,15 @@ impl JsonlStore {
         Ok(self.inner.root.join(format!("{session}.jsonl")))
     }
 
-    fn create_file(&self, session: &str) -> Result<File> {
-        let path = self.file(session)?;
+    fn create_file(path: &Path) -> Result<File> {
         let file = if aw_platform::secure_private_files_supported() {
-            aw_platform::open_private_new(&path)?
+            aw_platform::open_private_new(path)?
         } else {
             OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)
-                .open(&path)?
+                .open(path)?
         };
         Ok(file)
     }
@@ -435,7 +416,7 @@ impl JsonlStore {
         }
         let path = self.file(session)?;
         let metadata = fs::metadata(&path)?;
-        if metadata.len() > MAX_FILE_BYTES as u64 {
+        if metadata.len().saturating_add(bytes.len() as u64 + 1) > MAX_FILE_BYTES as u64 {
             return Err(Error::Limit("JSONL session exceeds 32 MiB"));
         }
         let mut file = OpenOptions::new().append(true).open(&path)?;
@@ -456,7 +437,10 @@ impl JsonlStore {
         parent_session: Option<String>,
         snapshot: Option<HistoryState>,
     ) -> Result<(SessionInfo, BranchInfo)> {
-        let mut file = self.create_file(&session.id)?;
+        let path = self.file(&session.id)?;
+        // Never publish a header-only fork on a failed or interrupted snapshot.
+        let staging = self.inner.root.join(id(".new")?);
+        let mut file = Self::create_file(&staging)?;
         let header = Record::Header {
             format: FORMAT.into(),
             version: if snapshot.as_ref().is_some_and(history_has_authored_tools) {
@@ -470,12 +454,22 @@ impl JsonlStore {
             branch: branch.clone(),
             parent_session,
         };
-        write_record(&mut file, &header)?;
-        if let Some(history) = snapshot {
-            write_record(&mut file, &Record::Snapshot { history })?;
-        }
-        file.flush()?;
-        file.sync_all()?;
+        let publish = (|| -> Result<()> {
+            write_record(&mut file, &header)?;
+            if let Some(history) = snapshot {
+                write_record(&mut file, &Record::Snapshot { history })?;
+            }
+            file.sync_all()?;
+            drop(file);
+            // Atomic no-replace, including when a key is reused.
+            fs::hard_link(&staging, &path)?;
+            Ok(())
+        })();
+        let cleanup = fs::remove_file(&staging);
+        publish?;
+        cleanup?;
+        #[cfg(unix)]
+        File::open(&self.inner.root)?.sync_all()?;
         let loaded = self.load(&session.id)?;
         session = loaded.header.session;
         branch = loaded.header.branch;
@@ -639,6 +633,7 @@ impl JsonlStore {
                     if turn.id != history.next_turn_id {
                         return Err(Error::Storage("finished turn ID mismatch"));
                     }
+                    history.needs_reconciliation |= turn.needs_reconciliation;
                     history.turns.push(turn);
                     history.next_turn_id = history
                         .next_turn_id
@@ -880,11 +875,41 @@ impl JsonlStore {
         Ok(agent_root(selected.created_at, selected.id, primary))
     }
 
+    fn copy_history(
+        &self,
+        loaded: Loaded,
+        name: &str,
+        new_id: String,
+    ) -> Result<Arc<dyn SessionCursor>> {
+        let session = loaded.header.session.id.clone();
+        let owner = loaded.header.session.owner.clone();
+        let at = now()?;
+        let mut info = loaded.header.session;
+        info.id = new_id.clone();
+        info.title = name.into();
+        info.imported = false;
+        info.root_node = "root".into();
+        info.created_at = at;
+        info.updated_at = at;
+        info.next_turn = loaded.history.next_turn_id;
+        let branch = BranchInfo {
+            id: MAIN_BRANCH.into(),
+            session_id: new_id.clone(),
+            name: MAIN_BRANCH.into(),
+            head: loaded.header.branch.head,
+            revision: loaded.header.branch.revision,
+            active_run: None,
+        };
+        self.write_new(info, branch, Some(session), Some(loaded.history))?;
+        Ok(self.cursor(owner, new_id))
+    }
+
     fn cursor(&self, owner: PrincipalId, session: String) -> Arc<dyn SessionCursor> {
         Arc::new(JsonlCursor {
             store: self.clone(),
             owner,
             session,
+            claim: Arc::new(()),
         })
     }
 }
@@ -912,72 +937,6 @@ fn file_micros(path: &Path) -> Result<i64> {
         .map_err(|_| Error::Storage("JSONL modification time before Unix epoch"))?
         .as_micros();
     i64::try_from(micros).map_err(|_| Error::Limit("timestamp overflow"))
-}
-
-fn entry_tool_declarations(
-    entry: &JournalEntry,
-) -> Option<&aw_agent_core::ToolDeclarationEvidence> {
-    match entry {
-        JournalEntry::ModelInvocationAdmitted { admission } => admission.tool_declarations.as_ref(),
-        JournalEntry::InvocationStarted {
-            tool_declarations, ..
-        } => tool_declarations.as_ref(),
-        JournalEntry::InvocationFinished { record } => record.tool_declarations.as_ref(),
-        _ => None,
-    }
-}
-
-fn validate_entry_tool_declarations(entries: &[JournalEntry], entry: &JournalEntry) -> Result<()> {
-    if let Some(evidence) = entry_tool_declarations(entry) {
-        evidence.validate()?;
-    }
-    match entry {
-        JournalEntry::InvocationStarted {
-            ordinal,
-            identity,
-            tool_declarations,
-        } => {
-            let admission = entries.iter().find_map(|entry| match entry {
-                JournalEntry::ModelInvocationAdmitted { admission }
-                    if admission.ordinal == *ordinal =>
-                {
-                    Some(admission)
-                }
-                _ => None,
-            });
-            if admission.is_some_and(|admission| {
-                (admission.tool_declarations.is_some() || tool_declarations.is_some())
-                    && (admission.identity != *identity
-                        || admission.tool_declarations != *tool_declarations)
-            }) {
-                return Err(Error::Storage(
-                    "JSONL Tool declarations differ from admission",
-                ));
-            }
-        }
-        JournalEntry::InvocationFinished { record } => {
-            let started = entries.iter().find_map(|entry| match entry {
-                JournalEntry::InvocationStarted {
-                    ordinal,
-                    identity,
-                    tool_declarations,
-                } if *ordinal == record.ordinal => Some((identity, tool_declarations)),
-                _ => None,
-            });
-            if (record.tool_declarations.is_some()
-                || started.is_some_and(|(_, tools)| tools.is_some()))
-                && !started.is_some_and(|(identity, tools)| {
-                    identity == &record.identity && tools == &record.tool_declarations
-                })
-            {
-                return Err(Error::Storage(
-                    "JSONL Tool declarations differ from original intent",
-                ));
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 fn history_has_authored_tools(history: &HistoryState) -> bool {
@@ -1011,60 +970,6 @@ fn record_has_tool_declarations(record: &Record) -> bool {
         Record::Snapshot { history } => history_has_tool_declarations(history),
         _ => false,
     }
-}
-
-fn validate_tool_declarations(entries: &[JournalEntry], turn: &Turn) -> Result<()> {
-    if !entries
-        .iter()
-        .any(|entry| entry_tool_declarations(entry).is_some())
-        && !turn
-            .invocations
-            .iter()
-            .any(|record| record.tool_declarations.is_some())
-    {
-        return Ok(());
-    }
-    let started = entries
-        .iter()
-        .filter_map(|entry| match entry {
-            JournalEntry::InvocationStarted {
-                ordinal,
-                identity,
-                tool_declarations,
-            } => Some((*ordinal, identity, tool_declarations)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if started.len() != turn.invocations.len()
-        || !started
-            .iter()
-            .zip(&turn.invocations)
-            .all(|((ordinal, identity, tools), record)| {
-                *ordinal == record.ordinal
-                    && *identity == &record.identity
-                    && *tools == &record.tool_declarations
-            })
-    {
-        return Err(Error::Storage(
-            "final JSONL Tool declaration evidence differs from original intent",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_finished(start: &TurnStart, turn: &Turn) -> Result<()> {
-    if turn.id != start.turn_id
-        || turn.prompt != start.prompt
-        || turn.actor.as_ref() != Some(&start.identity.actor)
-        || turn.model != start.identity.model
-        || turn.profile != start.identity.account_id
-    {
-        return Err(Error::Storage("final turn differs from admitted intent"));
-    }
-    if turn.answer.len() > aw_agent_core::limits::MAX_OUTPUT_BYTES {
-        return Err(Error::Limit("turn answer exceeds output bound"));
-    }
-    Ok(())
 }
 
 impl StoreBackend for JsonlStore {
@@ -1109,6 +1014,69 @@ fn agent_root(created_at: i64, session_id: String, primary: bool) -> AgentBindin
         project_handle: "0".into(),
         session_created_at: created_at,
         branch_created_at: created_at,
+    }
+}
+
+impl aw_store_api::SessionListing for JsonlStore {
+    fn page(
+        &self,
+        owner: &PrincipalId,
+        after: Option<&aw_store_api::SessionPosition>,
+        size: aw_store_api::PageSize,
+    ) -> Result<aw_store_api::SessionPage> {
+        let _gate = self.gate()?;
+        let mut page = Vec::<SessionInfo>::with_capacity(size.get() + 1);
+        self.visit_owned(owner, None, MAX_SESSIONS, |s, _| {
+            if after.is_none_or(|a| a.precedes(&s)) {
+                let i = page.partition_point(|p| (p.created_at, &p.id) < (s.created_at, &s.id));
+                if i <= size.get() {
+                    if page.len() > size.get() {
+                        page.pop();
+                    }
+                    page.insert(i, s);
+                }
+            }
+            Ok(())
+        })?;
+        aw_store_api::SessionPage::from_ordered(page, size)
+    }
+}
+
+impl aw_store_api::SessionFork for JsonlStore {
+    fn fork_at(
+        &self,
+        actor: &PrincipalId,
+        request: &aw_store_api::workflow::Fork,
+    ) -> Result<aw_store_api::OpenedBranch> {
+        let _gate = self.gate()?;
+        let source = self.load(&request.source().session_id)?;
+        if &source.header.session.owner != actor {
+            return Err(Error::Denied("JSONL fork owner mismatch"));
+        }
+        request.check(&source.header.branch, &source.history)?;
+        self.visit_owned(
+            actor,
+            Some(&source.header.session.id),
+            MAX_SESSIONS - 2,
+            |session, unresolved| {
+                check_sibling(
+                    &source.header.session.binding.tool_root,
+                    &session,
+                    unresolved,
+                )
+            },
+        )?;
+        let dest = request.destination(StoreKind::Jsonl)?;
+        let cursor = self.copy_history(source, request.title(), dest.session_id)?;
+        let loaded = self.load(cursor.session_id())?;
+        aw_store_api::OpenedBranch::new(
+            SessionView {
+                session: loaded.header.session,
+                branch: loaded.header.branch,
+                history: loaded.history,
+            },
+            cursor.journal(),
+        )
     }
 }
 
@@ -1268,26 +1236,7 @@ impl SessionBackend for JsonlStore {
             ));
         }
 
-        let at = now()?;
-        let new_id = id("js")?;
-        let mut info = loaded.header.session.clone();
-        info.id = new_id.clone();
-        info.title = name.into();
-        info.imported = false;
-        info.root_node = "root".into();
-        info.created_at = at;
-        info.updated_at = at;
-        info.next_turn = loaded.history.next_turn_id;
-        let branch = BranchInfo {
-            id: MAIN_BRANCH.into(),
-            session_id: new_id.clone(),
-            name: MAIN_BRANCH.into(),
-            head: loaded.header.branch.head,
-            revision: loaded.header.branch.revision,
-            active_run: None,
-        };
-        self.write_new(info, branch, Some(session.into()), Some(loaded.history))?;
-        Ok(self.cursor(owner.clone(), new_id))
+        self.copy_history(loaded, name, id("js")?)
     }
 
     fn export_document(
@@ -1473,39 +1422,29 @@ impl SessionCursor for JsonlCursor {
 
 // The same serial-attempt gate applies with or without a segmented admission.
 // This is a live writer check, not a new constraint on historical readers.
-fn next_invocation_ordinal(entries: &[JournalEntry]) -> Option<u32> {
-    let mut next = 1u32;
-    let mut open = None;
-    for entry in entries {
-        match entry {
-            JournalEntry::InvocationStarted {
-                ordinal,
-                identity,
-                tool_declarations,
-            } => {
-                if *ordinal != next || open.is_some() {
-                    return None;
-                }
-                open = Some((identity, tool_declarations));
-            }
-            JournalEntry::InvocationFinished { record } => {
-                if record.ordinal != next
-                    || open.take()? != (&record.identity, &record.tool_declarations)
-                    || InvocationTerminal::from_record(record).ok()? == InvocationTerminal::Unknown
-                {
-                    return None;
-                }
-                next = next.checked_add(1)?;
-            }
-            _ => {}
-        }
-    }
-    open.is_none().then_some(next)
-}
-
 impl JsonlCursor {
+    fn io<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> JournalFuture<'_, T> {
+        #[cfg(feature = "blocking")]
+        if self.store.offload {
+            let cursor = self.clone();
+            return Box::pin(aw_store_api::blocking(move || run(&cursor)));
+        }
+        Box::pin(async move { run(self) })
+    }
+
+    fn owns(&self, claims: &Claims) -> bool {
+        claims
+            .get(&self.session)
+            .is_some_and(|claim| claim.ptr_eq(&Arc::downgrade(&self.claim)))
+    }
     fn append_entry(&self, turn_id: u64, entry: JournalEntry) -> Result<()> {
-        let _gate = self.store.gate()?;
+        let claims = self.store.gate()?;
+        if !self.owns(&claims) {
+            return Err(Error::Conflict("not the original JSONL Turn owner"));
+        }
         let loaded = self.store.load(&self.session)?;
         let pending = loaded
             .pending
@@ -1513,193 +1452,10 @@ impl JsonlCursor {
         if pending.start.turn_id != turn_id {
             return Err(Error::Conflict("JSONL journal turn changed"));
         }
-        validate_entry_tool_declarations(&pending.entries, &entry)?;
-        // The shared validator owns Tool admission/settlement and prevents
-        // other journal work while an authored child is open.
-        aw_agent_core::journal::validate_tool_entry(&pending.entries, &entry).map_err(|error| {
-            if matches!(&entry, JournalEntry::ToolFinished { .. }) {
-                Error::Storage("JSONL tool result lacks exact unique durable effect intent")
-            } else {
-                error
-            }
-        })?;
-        match &entry {
-            JournalEntry::AuthoritySegmentStarted { segment } => {
-                segment.validate()?;
-                let unfinished_provider = next_invocation_ordinal(&pending.entries).is_none();
-                let mut open_tools = std::collections::BTreeSet::<String>::new();
-                for event in &pending.entries {
-                    match event {
-                        JournalEntry::ToolStarted { record, .. } => {
-                            open_tools.insert(record.call.id.clone());
-                        }
-                        JournalEntry::ToolFinished { record } => {
-                            open_tools.remove(&record.call.id);
-                        }
-                        _ => {}
-                    }
-                }
-                if unfinished_provider || !open_tools.is_empty() {
-                    return Err(Error::Conflict(
-                        "AuthoritySegment may advance only at a settled provider/tool boundary",
-                    ));
-                }
-                let prior = pending.entries.iter().filter_map(|entry| match entry {
-                    JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
-                    _ => None,
-                });
-                let mut last = 0u32;
-                for existing in prior {
-                    if existing.boundary_id == segment.boundary_id
-                        || existing.fingerprint == segment.fingerprint
-                    {
-                        return Err(Error::Denied(
-                            "AuthoritySegment boundary was already journaled",
-                        ));
-                    }
-                    last = last.max(existing.ordinal);
-                }
-                if segment.ordinal != last.saturating_add(1) {
-                    return Err(Error::Denied(
-                        "AuthoritySegment ordinal must advance exactly once",
-                    ));
-                }
-            }
-            JournalEntry::ModelInvocationAdmitted { admission } => {
-                admission.validate()?;
-                if admission.identity.actor != self.owner {
-                    return Err(Error::Denied(
-                        "ModelInvocationAdmission actor differs from Session owner",
-                    ));
-                }
-                let latest = pending
-                    .entries
-                    .iter()
-                    .rev()
-                    .find_map(|entry| match entry {
-                        JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
-                        _ => None,
-                    })
-                    .ok_or(Error::Denied(
-                        "ModelInvocationAdmission requires an AuthoritySegment",
-                    ))?;
-                if admission.authority_segment != latest.ordinal
-                    || admission.authority_fingerprint != latest.fingerprint
-                {
-                    return Err(Error::Denied(
-                        "ModelInvocationAdmission is not bound to current AuthoritySegment",
-                    ));
-                }
-                if pending.entries.iter().any(|entry| {
-                    matches!(
-                        entry,
-                        JournalEntry::ModelInvocationAdmitted { admission: prior }
-                            if prior.ordinal == admission.ordinal
-                                || prior.invocation_id == admission.invocation_id
-                    )
-                }) {
-                    return Err(Error::Denied(
-                        "ModelInvocationAdmission identity already used",
-                    ));
-                }
-                if next_invocation_ordinal(&pending.entries) != Some(admission.ordinal) {
-                    return Err(Error::Denied(
-                        "ModelInvocationAdmission overlaps or skips a provider attempt",
-                    ));
-                }
-            }
-            JournalEntry::InvocationStarted {
-                ordinal,
-                identity,
-                tool_declarations,
-            } => {
-                if identity.actor != self.owner
-                    || loaded.header.session.owner != self.owner
-                    || next_invocation_ordinal(&pending.entries) != Some(*ordinal)
-                {
-                    return Err(Error::Denied("invalid JSONL invocation identity/ordinal"));
-                }
-                if pending
-                    .entries
-                    .iter()
-                    .any(|entry| matches!(entry, JournalEntry::AuthoritySegmentStarted { .. }))
-                {
-                    let admission = pending
-                        .entries
-                        .iter()
-                        .rev()
-                        .find_map(|entry| match entry {
-                            JournalEntry::ModelInvocationAdmitted { admission }
-                                if admission.ordinal == *ordinal =>
-                            {
-                                Some(admission)
-                            }
-                            _ => None,
-                        })
-                        .ok_or(Error::Denied(
-                            "segmented JSONL invocation lacks ModelInvocationAdmission",
-                        ))?;
-                    let segment = pending
-                        .entries
-                        .iter()
-                        .rev()
-                        .find_map(|entry| match entry {
-                            JournalEntry::AuthoritySegmentStarted { segment } => Some(segment),
-                            _ => None,
-                        })
-                        .ok_or(Error::Denied(
-                            "segmented JSONL invocation lacks current AuthoritySegment",
-                        ))?;
-                    if &admission.identity != identity
-                        || &admission.tool_declarations != tool_declarations
-                        || admission.authority_segment != segment.ordinal
-                        || admission.authority_fingerprint != segment.fingerprint
-                    {
-                        return Err(Error::Denied(
-                            "JSONL invocation differs from its segment-bound admission",
-                        ));
-                    }
-                }
-            }
-            JournalEntry::InvocationFinished { record } => {
-                InvocationTerminal::from_record(record)?;
-                let latest = pending.entries.iter().rev().find(|prior| {
-                    matches!(
-                        prior,
-                        JournalEntry::InvocationStarted { .. }
-                            | JournalEntry::InvocationFinished { .. }
-                    )
-                });
-                if !matches!(latest,
-                    Some(JournalEntry::InvocationStarted { ordinal, identity, tool_declarations })
-                        if *ordinal == record.ordinal && identity == &record.identity
-                            && tool_declarations == &record.tool_declarations
-                ) {
-                    return Err(Error::Storage(
-                        "JSONL invocation result has no durable start intent",
-                    ));
-                }
-            }
-            JournalEntry::Assistant { message } => {
-                if message.role != aw_agent_core::Role::Assistant
-                    || message.provider_context.is_some()
-                {
-                    return Err(Error::Denied("invalid durable JSONL Assistant record"));
-                }
-            }
-            JournalEntry::ToolDenied { .. } | JournalEntry::ToolRevised { .. } => {}
-            JournalEntry::ToolStarted { source, .. } => {
-                if source
-                    .as_ref()
-                    .is_some_and(|source| source.claim_route.is_some())
-                {
-                    return Err(Error::Denied(
-                        "claim route evidence belongs to the original source journal",
-                    ));
-                }
-            }
-            JournalEntry::ToolFinished { .. } => {}
+        if loaded.header.session.owner != self.owner {
+            return Err(Error::Denied("JSONL session owner changed"));
         }
+        validate_entry(&self.owner, &pending.entries, &entry)?;
         let required_version = if aw_agent_core::journal::entry_has_authored_tool(&entry) {
             AUTHORED_TOOL_VERSION
         } else if entry_tool_declarations(&entry).is_some() {
@@ -1729,17 +1485,28 @@ impl TurnJournal for JsonlCursor {
             {
                 return Err(Error::Denied("JSONL journal caller differs from owner"));
             }
-            let _gate = self.store.gate()?;
-            let loaded = self.store.load(&self.session)?;
-            if loaded.header.session.owner != self.owner {
-                return Err(Error::Denied("JSONL session owner changed"));
-            }
-            if let ContextCheck::Admitted { turn_id, .. } = check {
-                if loaded.pending.as_ref().map(|p| p.start.turn_id) != Some(turn_id) {
-                    return Err(Error::Conflict("JSONL journal turn changed"));
+            let admitted = if let ContextCheck::Admitted { turn_id, .. } = check {
+                Some(turn_id)
+            } else {
+                None
+            };
+            self.io(move |cursor| {
+                let claims = cursor.store.gate()?;
+                let loaded = cursor.store.load(&cursor.session)?;
+                if loaded.pending.is_some() && !cursor.owns(&claims) {
+                    return Err(Error::Conflict("not the original JSONL Turn owner"));
                 }
-            }
-            Ok(())
+                if loaded.header.session.owner != cursor.owner {
+                    return Err(Error::Denied("JSONL session owner changed"));
+                }
+                if let Some(turn_id) = admitted {
+                    if loaded.pending.as_ref().map(|p| p.start.turn_id) != Some(turn_id) {
+                        return Err(Error::Conflict("JSONL journal turn changed"));
+                    }
+                }
+                Ok(())
+            })
+            .await
         })
     }
 
@@ -1755,14 +1522,19 @@ impl TurnJournal for JsonlCursor {
     }
 
     fn begin(&self, input: TurnAdmission) -> JournalFuture<'_, AdmittedInputSource> {
-        Box::pin(async move {
+        self.io(move |this| {
             let (start, source) = input.into_plain()?;
-            let _gate = self.store.gate()?;
-            if start.identity.actor != self.owner {
+            let mut claims = this.store.gate()?;
+            if start.prompt.trim().is_empty()
+                || start.prompt.len() > aw_agent_core::limits::MAX_PROMPT_BYTES
+            {
+                return Err(Error::Denied("invalid JSONL Turn prompt"));
+            }
+            if start.identity.actor != this.owner {
                 return Err(Error::Denied("JSONL turn actor differs from session owner"));
             }
-            let loaded = self.store.load(&self.session)?;
-            if loaded.header.session.owner != self.owner {
+            let loaded = this.store.load(&this.session)?;
+            if loaded.header.session.owner != this.owner {
                 return Err(Error::Denied("JSONL session owner changed"));
             }
             if loaded.pending.is_some() || loaded.history.needs_reconciliation {
@@ -1775,8 +1547,9 @@ impl TurnJournal for JsonlCursor {
                     "JSONL session advanced; reload before submitting",
                 ));
             }
-            self.store
-                .append(&self.session, &Record::TurnStarted { start })?;
+            this.store
+                .append(&this.session, &Record::TurnStarted { start })?;
+            claims.insert(this.session.clone(), Arc::downgrade(&this.claim));
             Ok(source.into())
         })
     }
@@ -1785,7 +1558,7 @@ impl TurnJournal for JsonlCursor {
         if matches!(entry, JournalEntry::InvocationStarted { .. }) {
             return Box::pin(async { Err(Error::Denied("invocation requires typed start")) });
         }
-        Box::pin(async move { self.append_entry(turn_id, entry) })
+        self.io(move |this| this.append_entry(turn_id, entry))
     }
 
     fn start_invocation(
@@ -1793,11 +1566,14 @@ impl TurnJournal for JsonlCursor {
         turn_id: u64,
         start: InvocationStart,
     ) -> JournalFuture<'_, JournalAppend> {
-        Box::pin(async move {
+        self.io(move |this| {
+            if start.exchange().is_some() || start.managed_admission().is_some() {
+                return Err(Error::Denied("JSONL cannot consume a checkpoint claim"));
+            }
             if start.retry_projection().is_some() {
                 return Err(Error::Denied("JSONL does not support retry comparison"));
             }
-            self.append_entry(turn_id, start.into_entry())?;
+            this.append_entry(turn_id, start.into_entry())?;
             Ok(JournalAppend::Committed)
         })
     }
@@ -1825,35 +1601,57 @@ impl TurnJournal for JsonlCursor {
         // JSONL has no retry or private attribution store. The full factual Turn
         // remains authoritative, including failed and interrupted attempts.
         let (turn, _, _) = end.into_parts();
-        Box::pin(async move {
-            let _gate = self.store.gate()?;
-            let loaded = self.store.load(&self.session)?;
+        self.io(move |this| {
+            let mut claims = this.store.gate()?;
+            let loaded = this.store.load(&this.session)?;
+            if !this.owns(&claims) || loaded.header.session.owner != this.owner {
+                return Err(Error::Conflict("not the original JSONL Turn owner"));
+            }
             let pending = loaded
                 .pending
                 .ok_or(Error::Conflict("JSONL journal has no active turn"))?;
-            validate_finished(&pending.start, &turn)?;
-            validate_tool_declarations(&pending.entries, &turn)?;
-            aw_agent_core::journal::validate_authored_projection(pending.entries, &turn)?;
-            self.store
-                .append(&self.session, &Record::TurnFinished { turn })
+            let review = aw_store_api::transition::validate_settlement(
+                &pending.start,
+                pending.entries,
+                &turn,
+            )?;
+            if review && !turn.needs_reconciliation {
+                return Err(Error::Conflict(
+                    "unfinished JSONL effects require inspection",
+                ));
+            }
+            this.store
+                .append(&this.session, &Record::TurnFinished { turn })?;
+            claims.remove(&this.session);
+            Ok(())
         })
     }
 
     fn acknowledge<'a>(&'a self, note: String) -> JournalFuture<'a, ()> {
-        let this = self.clone();
-        Box::pin(async move {
+        self.io(move |this| {
             if note.trim().is_empty() || note.len() > 4096 {
                 return Err(Error::Config("inspection note needs 1..4096 bytes".into()));
             }
-            let _gate = this.store.gate()?;
+            let mut claims = this.store.gate()?;
             let loaded = this.store.load(&this.session)?;
+            if loaded.header.session.owner != this.owner
+                || (!this.owns(&claims)
+                    && claims
+                        .get(&this.session)
+                        .and_then(std::sync::Weak::upgrade)
+                        .is_some())
+            {
+                return Err(Error::Conflict("another cursor owns this JSONL Turn"));
+            }
             if loaded.pending.is_none() && !loaded.history.needs_reconciliation {
                 return Err(Error::Conflict(
                     "JSONL session has nothing awaiting inspection",
                 ));
             }
             this.store
-                .append(&this.session, &Record::Acknowledged { note, at: now()? })
+                .append(&this.session, &Record::Acknowledged { note, at: now()? })?;
+            claims.remove(&this.session);
+            Ok(())
         })
     }
 }
@@ -1936,7 +1734,13 @@ mod tests {
             prompt: "hello".into(),
             identity: identity(actor.clone()),
         };
+        let stale = aw_store_api::workflow::Fork::new(&cursor.view().unwrap(), "stale", 1).unwrap();
         futures_lite::future::block_on(journal.begin(start.into())).unwrap();
+        let other = store
+            .open(&actor, &session.id, MAIN_BRANCH)
+            .unwrap()
+            .journal();
+        assert!(futures_lite::future::block_on(other.acknowledge("not mine".into())).is_err());
         let turn = Turn {
             id: 1,
             prompt: "hello".into(),
@@ -1952,8 +1756,18 @@ mod tests {
             context_messages: Vec::new(),
             needs_reconciliation: false,
         };
+        assert!(futures_lite::future::block_on(other.finish(turn.clone().into())).is_err());
+        drop(other);
         futures_lite::future::block_on(journal.finish(turn.into())).unwrap();
         assert_eq!(cursor.view().unwrap().history.turns.len(), 1);
+        use aw_store_api::SessionFork;
+        assert!(store.fork_at(&actor, &stale).is_err());
+        let request =
+            aw_store_api::workflow::Fork::new(&cursor.view().unwrap(), "exact", 2).unwrap();
+        let exact = store.fork_at(&actor, &request).unwrap();
+        assert_eq!(exact.view().history.turns[0].answer, "world");
+        assert!(store.fork_at(&actor, &request).is_err());
+        drop(exact);
 
         let fork = store
             .fork(&actor, &session.id, MAIN_BRANCH, "fork")
@@ -1962,7 +1776,7 @@ mod tests {
         assert_eq!(fork.view().unwrap().history.turns.len(), 1);
         assert!(root.join(format!("{}.jsonl", fork.session_id())).is_file());
         let roots = store.agent_bindings(&actor).unwrap();
-        assert_eq!(roots.len(), 2);
+        assert_eq!(roots.len(), 3);
         assert_eq!(roots[0].agent_handle, "0");
         assert_eq!(roots[1].agent_handle, roots[1].session_id);
         for root in roots {

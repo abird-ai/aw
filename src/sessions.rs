@@ -802,22 +802,23 @@ mod phase48_tests {
         let current =
             PersistentSession::create(store, actor.clone(), binding(&root, "profile-a"), "A")
                 .unwrap();
-        let mut agent = Agent::builder(
-            Arc::new(NoopProvider),
-            aw_agent_core::AgentOptions::new("profile-a", "fixture-model"),
-        )
-        .account(
-            aw_agent_core::AccountDescriptor::personal(
-                "profile-a",
-                actor.clone(),
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(NoopProvider),
+                aw_agent_core::AgentOptions::new("profile-a", "fixture-model"),
+            )
+            .account(
+                aw_agent_core::AccountDescriptor::personal(
+                    "profile-a",
+                    actor.clone(),
+                    "local",
+                    ["fixture-model".to_owned()],
+                ),
+                actor,
                 "local",
-                ["fixture-model".to_owned()],
-            ),
-            actor,
-            "local",
-        )
-        .build()
-        .unwrap();
+            )
+            .build()
+            .unwrap();
         current.apply(&mut agent).unwrap();
         let first = agent.execution_binding().unwrap().clone();
 

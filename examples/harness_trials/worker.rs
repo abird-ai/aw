@@ -274,20 +274,21 @@ pub fn builder(
     caller: &aw_agent_core::PrincipalId,
 ) -> aw_agent_core::AgentBuilder {
     let target = model();
-    Agent::builder(
-        provider,
-        AgentOptions::new(&target.account_id, &target.model),
-    )
-    .account(
-        AccountDescriptor::personal(
-            &target.account_id,
+    Agent::builder()
+        .model(
+            provider,
+            AgentOptions::new(&target.account_id, &target.model),
+        )
+        .account(
+            AccountDescriptor::personal(
+                &target.account_id,
+                caller.clone(),
+                &target.inference_executor,
+                [target.model],
+            ),
             caller.clone(),
-            &target.inference_executor,
-            [target.model],
-        ),
-        caller.clone(),
-        "local",
-    )
+            "local",
+        )
 }
 
 impl Host {

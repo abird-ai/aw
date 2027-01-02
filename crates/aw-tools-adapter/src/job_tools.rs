@@ -828,7 +828,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a.txt"), "a\n").unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -946,7 +946,7 @@ mod tests {
             })
             .unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -1760,7 +1760,7 @@ mod tests {
         fs::write(root.join("a.txt"), "old").unwrap();
         fs::write(root.join("b.txt"), "left").unwrap();
         let actor = PrincipalId::new("local").unwrap();
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnusedProvider),
             AgentOptions::new("fixture", "model"),
         );

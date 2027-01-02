@@ -1,18 +1,19 @@
-//! Recovery of an open direct Turn. No Actor/worker claim can be inferred
-//! from a journal scope. Those owners must retain their original gates.
+//! Recovery of a verified group. An Actor requires its original active claim
+//! in addition to the journal lease. Neither is inferred from history.
 use super::*;
 use journal::exchange::*;
 
 impl Agent {
     pub(super) fn check_exchange(&self, selected: &ProviderSelection) -> Result<()> {
         let journal = self.journal.as_deref().ok_or(INVALID)?;
-        if self.request_journal.is_some()
-            || self.executor.is_some()
+        if self.executor.is_some()
+            || self.round_policy.is_some()
             || self.execution_binding.is_some()
             || self.execution_scope.is_some()
             || self.frozen_harness.is_some()
             || self.revision_policy.is_some()
             || !self.compaction.empty()
+            || self.release.as_deref().is_some_and(|r| r.gates())
             || !self.turn_hooks().is_empty()
             || self.turn_context_program().is_some()
             || !self.context_blocks().is_empty()
@@ -25,7 +26,7 @@ impl Agent {
             || journal.owner_incarnation().is_none()
         {
             return Err(Error::Unavailable(
-                "exchange requires a plain scoped direct owner",
+                "exchange requires a plain scoped local owner",
             ));
         }
         let identity = selected.identity();
@@ -40,19 +41,33 @@ impl Agent {
 
     /// Claim the current journal's sealed Read successor, not a new Turn.
     /// Failed or abandoned claims require explicit owner reconciliation.
-    pub async fn continue_exchange<F>(
+    pub(crate) async fn resume_reads<F, C: Future<Output = ()> + Send>(
         &mut self,
-        expected: &ExchangeRef,
+        expected: &Checkpoint,
         operation: &str,
         selected: &ProviderSelection,
-        cancel: CancellationToken,
+        cancel: C,
         on_event: F,
-    ) -> Result<Turn>
+        managed: Option<(
+            &dyn crate::control::AgentStepGate,
+            &str,
+            &input_history::Source,
+        )>,
+    ) -> Result<crate::Turn>
     where
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
         self.check_exchange(selected)?;
-        if expected.head == [0; 32]
+        let input = match managed {
+            None => None,
+            Some((gate, ..)) => Some(
+                gate.authority_segment(expected.turn)?
+                    .ok_or(INVALID)?
+                    .fingerprint,
+            ),
+        };
+        if expected.input != input
+            || expected.head == [0; 32]
             || expected.turn != self.next_turn_id()
             || self.journal_scope()?.as_ref() != Some(&expected.scope)
             || operation.is_empty()
@@ -69,12 +84,13 @@ impl Agent {
         if owner.head(expected.turn)? != expected.head {
             return Err(INVALID);
         }
-        if cancel.is_cancelled() {
+        tokio::pin!(cancel);
+        if futures_util::FutureExt::now_or_never(cancel.as_mut()).is_some() {
             return Err(Error::Cancelled);
         }
         let claim = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(Error::Cancelled),
+            _ = cancel.as_mut() => Err(Error::Cancelled),
             result = owner.claim(expected, operation) => result,
         };
         let claim = claim.inspect_err(|error| {
@@ -84,6 +100,16 @@ impl Agent {
                 Error::Cancelled | Error::Timeout | Error::Storage(_) | Error::StorageDetail(_)
             );
         })?;
+        // A failed post-claim check must not free this Agent to start fresh.
+        self.persistence_fault = true;
+        match (managed, claim.segment.as_ref()) {
+            (None, None) => {}
+            (Some((gate, prompt, source)), Some(segment))
+                if prompt == claim.prefix.prompt
+                    && source == &claim.source
+                    && gate.authority_segment(expected.turn)?.as_ref() == Some(segment) => {}
+            _ => return Err(INVALID),
+        }
         if claim.binding.reference() != expected
             || claim.binding.operation() != operation
             || self.journal_owner_incarnation() != Some(claim.binding.incarnation())
@@ -96,6 +122,7 @@ impl Agent {
             self.persistence_fault = true;
             return Err(INVALID);
         }
+        self.persistence_fault = false;
         let input = (
             claim.prefix.prompt.clone(),
             claim.source.clone(),
@@ -104,15 +131,15 @@ impl Agent {
         let result = Box::pin(self.generate_inner(
             selected,
             input,
-            cancel.cancelled(),
+            cancel,
             (on_event, true),
-            None,
+            managed.map(|(gate, ..)| gate),
             &TurnOptions::default(),
         ))
         .await;
         // A claimed Turn can also fail before the driver reaches admission.
         self.persistence_fault |= result.is_err();
-        result.map(Generation::into_turn)
+        result
     }
 }
 
@@ -233,60 +260,58 @@ impl<'a> Cursor<'a> {
     }
 }
 
-impl<F> services::Services<'_, F> {
-    /// Freeze the offer after policy narrowing, before begin_model. Only the
-    /// existing owner seals. Recovery compares the already consumed claim.
-    pub(super) async fn successor(&mut self) -> Result<Option<Box<ExchangeBinding>>> {
-        let Some(cursor) = &mut self.exchange else {
-            return Ok(None);
-        };
-        let agent = self.agent;
-        cursor.check(agent, &self.identity.actor)?;
-        let round = self.machine.rounds();
-        if round == 0 {
-            return Ok(None);
-        }
+/// A complete batch, not merely the last member of a parallel execution wave.
+pub(super) struct ReadCut<'a> {
+    pub agent: &'a Agent,
+    pub prefix: &'a Turn,
+    pub messages: &'a [Message],
+    pub segment: Option<&'a AuthoritySegment>,
+    pub declarations: ToolDeclarationEvidence,
+    pub answer_limit: usize,
+}
+
+impl Cursor<'_> {
+    fn reference(&self, cut: &ReadCut<'_>, prefix: &Turn) -> Result<Checkpoint> {
+        let agent = cut.agent;
         let policy = &agent.tool_policy;
-        let prefix = &self.turn;
-        if self.provider_attempt_ordinal != round
-            || self.machine.calls_used() != prefix.tool_records.len() as u32
-            || prefix.actor.as_ref() != Some(&self.identity.actor)
-            || prefix.profile != self.identity.account_id
-            || prefix.model != self.identity.model
-            || prefix.answer.len() >= self.answer_limit
+        let actor = prefix.actor.as_ref().ok_or(INVALID)?;
+        self.check(agent, actor)?;
+        let history = cut
+            .messages
+            .len()
+            .checked_sub(cut.prefix.context_messages.len())
+            .ok_or(INVALID)?;
+        if !cut.messages.ends_with(&cut.prefix.context_messages)
+            || cut.messages.iter().any(|m| m.provider_context.is_some())
+            || cut
+                .segment
+                .is_some_and(|s| s.ordinal != 1 || s.boundary != AuthorityBoundaryKind::Input)
+            || prefix.answer.len() >= cut.answer_limit
             || prefix
                 .context_messages
                 .iter()
-                .any(|m| m.provider_context.is_some())
-            || self.messages.iter().any(|m| m.provider_context.is_some())
-            || !self.messages.ends_with(&prefix.context_messages)
+                .map(Message::context_bytes)
+                .sum::<usize>()
+                > tool::MAX_TRACE_BYTES
+            || prefix.invocations.is_empty()
+            || prefix.invocations.len() >= policy.max_model_rounds as usize
+            || prefix.invocations.len() >= crate::MAX_PROVIDER_ATTEMPTS_PER_TURN as usize
+            || prefix.tool_records.len() > policy.max_tool_calls as usize
             || prefix.tool_records.iter().any(|r| {
                 r.authored.is_some()
                     || r.effect != ToolEffect::Read
                     || r.status != ToolStatus::Succeeded
                     || r.output.as_ref().is_none_or(|o| o.is_error || o.truncated)
                     || r.execution_site != policy.execution_site
-                    || !cursor
-                        .grants
-                        .iter()
-                        .any(|g| g.binding().name == r.call.name)
+                    || !self.grants.iter().any(|g| g.binding().name == r.call.name)
             })
         {
             return Err(INVALID);
         }
-        OrderedMessages::new(&self.messages)?;
-        let request = ModelRequest::new(&self.identity.model, &self.messages, &self.specs);
-        let wire = self
-            .active_selection
-            .provider()
-            .retry_projection(RetryKind::ToolRound, &request)
-            .ok_or(Error::Unavailable(
-                "provider cannot project exact exchange request",
-            ))?;
+        OrderedMessages::new(&prefix.context_messages)?;
         let mut hash = Sha256::new();
-        hash.update(b"aw-direct-read-successor-v1\0");
-        hash.update(wire);
-        for grant in &cursor.grants {
+        hash.update(b"aw-completed-reads-v1\0");
+        for grant in &self.grants {
             let b = grant.binding();
             let (_, version) = agent.tools.pinned_tool(&b.name).ok_or(INVALID)?;
             hash.update(version.contract_version().to_be_bytes());
@@ -297,59 +322,124 @@ impl<F> services::Services<'_, F> {
             hash.update(b.name.as_bytes());
             hash.update([0]);
         }
+
         serde_json::to_writer(
             &mut hash,
             &(
-                &self.identity,
+                &cut.messages[..history],
                 prefix,
-                &self.messages,
-                self.tool_declarations,
+                cut.segment,
+                cut.declarations,
                 policy.max_model_rounds,
                 policy.max_tool_calls,
                 policy.max_parallel_reads,
                 policy.timeout,
-                self.answer_limit,
+                cut.answer_limit,
             ),
         )
         .map_err(|_| INVALID)?;
-        let reference = ExchangeRef {
-            head: cursor.owner.head(self.id)?,
-            scope: cursor.scope.clone(),
-            turn: self.id,
-            next_round: round + 1,
-            next_ordinal: self.provider_attempt_ordinal + 1,
+        let next = prefix.invocations.len() as u32 + 1;
+        Ok(Checkpoint {
+            head: self.owner.head(prefix.id)?,
+            scope: self.scope.clone(),
+            turn: prefix.id,
+            input: cut.segment.map(|s| s.fingerprint),
+            next_round: next,
+            next_ordinal: next,
             projection: hash.finalize().into(),
-        };
-        self.active_selection.revalidate()?;
-        let binding = match cursor.claimed.take() {
-            Some(binding) => binding,
-            None => {
-                // A local veto still settles the live Turn. Only crossing the
-                // durable seal boundary can leave a second claimant in play.
-                cursor.pending = true;
-                cursor
-                    .owner
-                    .seal(Successor {
-                        reference: reference.clone(),
-                        request,
-                        identity: &self.identity,
-                        declarations: self.tool_declarations,
-                        prefix,
-                        remaining_calls: policy.max_tool_calls - self.machine.calls_used(),
-                        remaining_rounds: policy.max_model_rounds - round,
-                        remaining_bytes: self.answer_limit - prefix.answer.len(),
-                        deadline: self.deadline,
-                    })
-                    .await?
+        })
+    }
+
+    /// Only for enrolled journals, before publishing any part of the final wave.
+    /// Factual receipts still survive an ineligible projection.
+    pub(super) async fn complete(&mut self, cut: ReadCut<'_>, wave_start: usize) -> Result<()> {
+        let mut prefix = cut.prefix.clone();
+        for record in &prefix.tool_records[wave_start..] {
+            let output = record.output.as_ref().ok_or(INVALID)?;
+            prefix.context_messages.push(tool_result_message(
+                prefix.id * 1024 + prefix.context_messages.len() as u64,
+                &record.call,
+                output,
+            ));
+        }
+        if !prefix.answer.is_empty() {
+            prefix.answer.push_str("\n\n");
+        }
+        let reference = match self.reference(&cut, &prefix) {
+            Ok(reference) => reference,
+            Err(_) => {
+                return cut
+                    .agent
+                    .journal
+                    .as_ref()
+                    .ok_or(INVALID)?
+                    .append(
+                        prefix.id,
+                        JournalEntry::ToolFinished {
+                            record: prefix.tool_records.last().ok_or(INVALID)?.clone(),
+                        },
+                    )
+                    .await
             }
         };
+        let policy = &cut.agent.tool_policy;
+        self.pending = true;
+        let binding = self
+            .owner
+            .complete(CompletedReads {
+                reference: reference.clone(),
+                segment: cut.segment,
+                identity: &prefix.invocations.last().ok_or(INVALID)?.identity,
+                declarations: cut.declarations,
+                prefix: &prefix,
+                remaining_calls: policy.max_tool_calls - prefix.tool_records.len() as u32,
+                remaining_rounds: policy.max_model_rounds - prefix.invocations.len() as u32,
+                remaining_bytes: cut.answer_limit - prefix.answer.len(),
+                deadline: self.deadline,
+            })
+            .await?;
         if binding.reference() != &reference
-            || Some(binding.incarnation()) != agent.journal_owner_incarnation()
-            || agent.journal_scope()?.as_ref() != Some(&reference.scope)
+            || Some(binding.incarnation()) != cut.agent.journal_owner_incarnation()
         {
             return Err(INVALID);
         }
-        cursor.check(agent, &self.identity.actor)?;
+        self.claimed = Some(binding);
+        Ok(())
+    }
+}
+
+impl<F> services::Services<'_, F> {
+    /// Recheck the completed work, not a speculative request, before admission.
+    pub(super) fn successor(&mut self) -> Result<Option<Box<ExchangeBinding>>> {
+        let cursor = self.exchange.as_mut().ok_or(INVALID)?;
+        cursor.check(self.agent, &self.identity.actor)?;
+        if self.machine.rounds() == 0 {
+            return Ok(None);
+        }
+        let prefix = &self.turn;
+        if self.provider_attempt_ordinal != self.machine.rounds()
+            || self.machine.calls_used() != prefix.tool_records.len() as u32
+            || prefix.actor.as_ref() != Some(&self.identity.actor)
+            || prefix.profile != self.identity.account_id
+            || prefix.model != self.identity.model
+        {
+            return Err(INVALID);
+        }
+        let binding = cursor.claimed.take().ok_or(INVALID)?;
+        let cut = ReadCut {
+            agent: self.agent,
+            prefix,
+            messages: &self.messages,
+            segment: self.journaled_authority_segment.as_ref(),
+            declarations: self.tool_declarations,
+            answer_limit: self.answer_limit,
+        };
+        if binding.reference() != &cursor.reference(&cut, prefix)?
+            || Some(binding.incarnation()) != self.agent.journal_owner_incarnation()
+        {
+            return Err(INVALID);
+        }
+        self.active_selection.revalidate()?;
         Ok(Some(Box::new(binding)))
     }
 }

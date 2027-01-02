@@ -2,18 +2,20 @@
 //! The comparison below is not authority. The owner additionally binds the
 //! original Run, canonical wire request, payments, input and live generation.
 use super::*;
-use crate::{InvocationScope, ModelRequest, Role};
+use crate::{InvocationScope, Role};
 use tokio::time::Instant;
 
 pub(crate) const INVALID: Error = Error::Denied("unverified Tool exchange");
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct ExchangeRef {
+pub struct Checkpoint {
     /// Original Run and immutable receipt head, not the mutable claim epoch.
     pub head: [u8; 32],
     pub scope: InvocationScope,
     pub turn: u64,
+    /// Original managed Input boundary. A direct claim cannot use this checkpoint.
+    pub input: Option<[u8; 32]>,
     pub next_round: u32,
     pub next_ordinal: u32,
     pub projection: [u8; 32],
@@ -22,7 +24,7 @@ pub struct ExchangeRef {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExchangeStatus {
     Unavailable,
-    Sealed(ExchangeRef),
+    Sealed(Checkpoint),
     Claimed,
     Advanced,
     Reconcile,
@@ -31,14 +33,14 @@ pub enum ExchangeStatus {
 /// Owner-private, not a portable resume token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExchangeBinding {
-    reference: ExchangeRef,
+    reference: Checkpoint,
     incarnation: String,
     epoch: u64,
     operation: String,
 }
 impl ExchangeBinding {
     pub fn new(
-        reference: ExchangeRef,
+        reference: Checkpoint,
         incarnation: String,
         epoch: u64,
         operation: String,
@@ -58,7 +60,7 @@ impl ExchangeBinding {
             operation,
         })
     }
-    pub fn reference(&self) -> &ExchangeRef {
+    pub fn reference(&self) -> &Checkpoint {
         &self.reference
     }
     pub fn epoch(&self) -> u64 {
@@ -72,10 +74,11 @@ impl ExchangeBinding {
     }
 }
 
-/// Exact next projection, borrowed under host custody. Never permission to send.
-pub struct Successor<'a> {
-    pub reference: ExchangeRef,
-    pub request: ModelRequest<'a>,
+/// Original evidence at the end of a complete Read group. No future model request.
+/// Commit the final receipt with the prefix and checkpoint, or neither.
+pub struct CompletedReads<'a> {
+    pub reference: Checkpoint,
+    pub segment: Option<&'a AuthoritySegment>,
     pub identity: &'a InvocationIdentity,
     pub declarations: ToolDeclarationEvidence,
     pub prefix: &'a Turn,
@@ -84,10 +87,17 @@ pub struct Successor<'a> {
     pub remaining_bytes: usize,
     pub deadline: Instant,
 }
-impl Successor<'_> {
+impl CompletedReads<'_> {
+    /// The terminal fact to append in the same transaction, before verify.
+    pub fn receipt(&self) -> Result<JournalEntry> {
+        Ok(JournalEntry::ToolFinished {
+            record: self.prefix.tool_records.last().ok_or(INVALID)?.clone(),
+        })
+    }
+
     /// Verify the original immutable journal, including intent and receipt order.
     pub fn verify(&self, entries: &[JournalEntry]) -> Result<()> {
-        receipts(self.prefix, entries)
+        receipts(self.prefix, entries, self.segment)
     }
 }
 
@@ -96,6 +106,7 @@ pub struct ClaimedExchange {
     pub(crate) binding: ExchangeBinding,
     pub(crate) prefix: Turn,
     pub(crate) source: InputSource,
+    pub(crate) segment: Option<AuthoritySegment>,
     pub(crate) deadline: Instant,
 }
 impl ClaimedExchange {
@@ -111,11 +122,19 @@ impl ClaimedExchange {
         if deadline <= Instant::now() || binding.reference.turn != prefix.id {
             return Err(INVALID);
         }
-        receipts(&prefix, entries)?;
+        let segment = match entries.first() {
+            Some(JournalEntry::AuthoritySegmentStarted { segment }) => Some(segment.clone()),
+            _ => None,
+        };
+        if segment.as_ref().map(|s| s.fingerprint) != binding.reference.input {
+            return Err(INVALID);
+        }
+        receipts(&prefix, entries, segment.as_ref())?;
         Ok(Self {
             binding,
             prefix,
             source,
+            segment,
             deadline,
         })
     }
@@ -128,14 +147,24 @@ pub trait ExchangeJournal: Send + Sync {
     /// authority and deadline. Compare again in seal, claim and start.
     fn head(&self, turn: u64) -> Result<[u8; 32]>;
     fn inspect(&self, turn: u64) -> JournalFuture<'_, ExchangeStatus>;
-    /// Verify original entries and wire projection, then commit the successor
-    /// under the existing live claim before admitting the next model attempt.
-    fn seal<'a>(&'a self, next: Successor<'a>) -> JournalFuture<'a, ExchangeBinding>;
+    /// Commit the exact final ToolFinished and the checkpoint in one transaction.
+    /// Verify the original head, actor, ordered facts and remaining allowances.
+    /// A nonrecoverable receipt is still a fact and grants no continuation.
+    fn complete<'a>(&'a self, group: CompletedReads<'a>) -> JournalFuture<'a, ExchangeBinding>;
+    /// Authorized lookup only. Never reconstruct from a transcript.
+    fn checkpoint(&self, turn: u64) -> JournalFuture<'_, Checkpoint> {
+        Box::pin(async move {
+            match self.inspect(turn).await? {
+                ExchangeStatus::Sealed(reference) => Ok(reference),
+                _ => Err(Error::Conflict("no available Read checkpoint")),
+            }
+        })
+    }
     /// Atomically fence old work and claim the exact current seal. No implicit
     /// release on drop. Require original scope, funding, Stop and access checks.
     fn claim<'a>(
         &'a self,
-        expected: &'a ExchangeRef,
+        expected: &'a Checkpoint,
         operation: &'a str,
     ) -> JournalFuture<'a, ClaimedExchange>;
     /// Verify that start_invocation consumed this binding atomically with the
@@ -145,7 +174,11 @@ pub trait ExchangeJournal: Send + Sync {
 
 // Strict subset: one invocation per Read group, serial or ordered waves.
 // The ordinary journal projection alone intentionally accepts more histories.
-fn receipts(turn: &Turn, entries: &[JournalEntry]) -> Result<()> {
+fn receipts(
+    turn: &Turn,
+    entries: &[JournalEntry],
+    segment: Option<&AuthoritySegment>,
+) -> Result<()> {
     if entries.len() > 512
         || turn.invocations.is_empty()
         || turn.invocations.len() >= crate::MAX_PROVIDER_ATTEMPTS_PER_TURN as usize
@@ -171,6 +204,9 @@ fn receipts(turn: &Turn, entries: &[JournalEntry]) -> Result<()> {
         }
         if message.role == Role::Assistant {
             answer = answer.strip_prefix(&message.content).ok_or(INVALID)?;
+            if !message.content.is_empty() || answer.len() != turn.answer.len() {
+                answer = answer.strip_prefix("\n\n").ok_or(INVALID)?;
+            }
         }
     }
     if !answer.is_empty()
@@ -180,6 +216,15 @@ fn receipts(turn: &Turn, entries: &[JournalEntry]) -> Result<()> {
     }
     let host = ToolSourceEvidence::trusted_host();
     let mut events = entries.iter();
+    if let Some(segment) = segment {
+        segment.validate()?;
+        if segment.ordinal != 1
+            || segment.boundary != AuthorityBoundaryKind::Input
+            || !matches!(events.next(), Some(JournalEntry::AuthoritySegmentStarted{segment:recorded}) if recorded==segment)
+        {
+            return Err(INVALID);
+        }
+    }
     let mut messages = turn.context_messages.iter();
     let Some(first) = messages.next() else {
         return Err(INVALID);
@@ -194,6 +239,19 @@ fn receipts(turn: &Turn, entries: &[JournalEntry]) -> Result<()> {
     }
     let mut offset = 0usize;
     for (i, invocation) in turn.invocations.iter().enumerate() {
+        if let Some(segment) = segment {
+            let expected = ModelInvocationAdmission::for_attempt(
+                turn.id,
+                invocation.ordinal,
+                &invocation.identity,
+                segment,
+                invocation.tool_declarations.ok_or(INVALID)?,
+            )?;
+            if !matches!(events.next(), Some(JournalEntry::ModelInvocationAdmitted{admission}) if *admission==expected)
+            {
+                return Err(INVALID);
+            }
+        }
         let Some(JournalEntry::InvocationStarted {
             ordinal,
             identity,

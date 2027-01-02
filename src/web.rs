@@ -3,7 +3,7 @@
 //! The original private Actor accepts bounded media. Reconnecting reads its receipt.
 use aw_agent_core::{
     AccountDescriptor, Agent, AgentEvent, CancellationToken, Error, InvocationIdentity,
-    PrincipalId, ProviderAccounts, Result, ToolRecord, Turn,
+    PrincipalId, ProviderAccounts, Result, ToolRecord, TurnRecord as Turn,
 };
 use aw_store::SessionStore;
 use axum::{
@@ -4548,19 +4548,20 @@ async fn admit_prompt(
                     .await?
                     .ok_or(Error::Storage("accepted web Input produced no Turn"))
             } else {
-                let generate = std::pin::pin!(agent.generate_from(
-                    source,
-                    aw_agent_core::Generate::text(&command.prompt)
-                        .using(&selected)
-                        .deliver(&mut publish),
-                    token.cancelled(),
-                    |_| {},
-                ));
+                use std::future::IntoFuture;
+                let generate = agent
+                    .generate_from(
+                        source,
+                        aw_agent_core::Generate::text(&command.prompt).using(&selected),
+                    )
+                    .on_output(&mut publish)
+                    .cancel_on(&token)
+                    .into_future();
                 match &worker {
                     Some(ticket) => ticket.scope(generate).await,
                     None => generate.await,
                 }
-                .map(aw_agent_core::Generation::into_turn)
+                .map(aw_agent_core::Turn::into_record)
             }
         };
         // The Actor driver is large. Move only a pinned borrow through the
@@ -5419,12 +5420,13 @@ mod tests {
         browser: Option<BrowserOrigins>,
     ) -> (Router, AppState, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let agent = Agent::builder(
-            Arc::new(Echo(calls.clone())),
-            AgentOptions::new("fixture", "test-model"),
-        )
-        .build()
-        .unwrap();
+        let agent = Agent::builder()
+            .model(
+                Arc::new(Echo(calls.clone())),
+                AgentOptions::new("fixture", "test-model"),
+            )
+            .build()
+            .unwrap();
         let (r, s) =
             application_with_workspace_origin(agent, None, None, address, CODE, browser).unwrap();
         (r, s, calls)
@@ -6826,7 +6828,8 @@ mod tests {
     #[test]
     fn local_web_requires_owner_settings() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let a = Agent::builder(Arc::new(Echo(calls)), AgentOptions::new("p", "m"))
+        let a = Agent::builder()
+            .model(Arc::new(Echo(calls)), AgentOptions::new("p", "m"))
             .build()
             .unwrap();
         let address = "0.0.0.0:8787".parse().unwrap();
@@ -6976,12 +6979,13 @@ mod tests {
 
     fn persistent_app() -> (Router, AppState, Arc<AtomicUsize>, PersistentSession) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let agent = Agent::builder(
-            Arc::new(Echo(calls.clone())),
-            AgentOptions::new("fixture", "test-model"),
-        )
-        .build()
-        .unwrap();
+        let agent = Agent::builder()
+            .model(
+                Arc::new(Echo(calls.clone())),
+                AgentOptions::new("fixture", "test-model"),
+            )
+            .build()
+            .unwrap();
         let (r, s, persistent) = persistent_agent_app(agent);
         (r, s, calls, persistent)
     }
@@ -7080,11 +7084,12 @@ mod tests {
             WebSession::configured(None, &config),
             Err(Error::Denied(_))
         ));
-        let agent = Agent::builder(
-            Arc::new(Echo(Arc::default())),
-            AgentOptions::new("fixture", "test-model"),
-        )
-        .build()?;
+        let agent = Agent::builder()
+            .model(
+                Arc::new(Echo(Arc::default())),
+                AgentOptions::new("fixture", "test-model"),
+            )
+            .build()?;
         let p = persistent_fixture(&agent);
         let session = WebSession::configured(Some(p.clone()), &config)?;
         let (router, app) = application_with_workspace_origin(
@@ -7304,10 +7309,10 @@ mod tests {
         let parent = Arc::new(Parent(OnceLock::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let mut agent =
-            Agent::builder(Arc::new(Script), AgentOptions::new("fixture", "test-model"))
-                .build()
-                .unwrap();
+        let mut agent = Agent::builder()
+            .model(Arc::new(Script), AgentOptions::new("fixture", "test-model"))
+            .build()
+            .unwrap();
         agent.register_host_tool(parent.clone()).unwrap();
         agent
             .register_host_tool(Arc::new(Leaf {
@@ -7652,12 +7657,13 @@ mod tests {
     fn surface_app() -> (Router, AppState, Arc<AtomicUsize>, SurfaceFixture) {
         let root = SurfaceFixture::new();
         let calls = Arc::new(AtomicUsize::new(0));
-        let agent = Agent::builder(
-            Arc::new(Echo(calls.clone())),
-            AgentOptions::new("fixture", "test-model"),
-        )
-        .build()
-        .unwrap();
+        let agent = Agent::builder()
+            .model(
+                Arc::new(Echo(calls.clone())),
+                AgentOptions::new("fixture", "test-model"),
+            )
+            .build()
+            .unwrap();
         let options = root.options();
         let (r, s) =
             application_with_workspace(agent, None, Some(options), HOST.parse().unwrap(), CODE)
@@ -7833,12 +7839,13 @@ mod tests {
             let root = SurfaceFixture::new();
             let (_, local) = local_fixture(root.0.clone(), Vec::new());
             let calls = Arc::new(AtomicUsize::new(0));
-            let agent = Agent::builder(
-                Arc::new(Echo(calls.clone())),
-                AgentOptions::new("fixture", "test-model"),
-            )
-            .build()
-            .unwrap();
+            let agent = Agent::builder()
+                .model(
+                    Arc::new(Echo(calls.clone())),
+                    AgentOptions::new("fixture", "test-model"),
+                )
+                .build()
+                .unwrap();
             let (router, state) = application_scoped(
                 agent,
                 None,

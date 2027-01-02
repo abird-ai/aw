@@ -228,7 +228,10 @@ pub fn parse_input(line: &str) -> Input<'_> {
         ("/queue", v) => Input::Queue(v.unwrap_or("")),
         #[cfg(feature = "durable")]
         ("/pending", Some(args))
-            if matches!(args.split_whitespace().next(), Some("pull" | "recover")) =>
+            if matches!(
+                args.split_whitespace().next(),
+                Some("pull" | "recover" | "saved")
+            ) =>
         {
             Input::PullPending(args)
         }

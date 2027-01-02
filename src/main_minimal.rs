@@ -612,18 +612,13 @@ impl Host {
             .ok_or_else(|| Error::Config("configure a provider/model before sending".into()))?;
         let selected = agent.default_selection()?;
         self.runtime
-            .block_on(agent.generate_from(
-                source.attribution(),
-                options.generate(&text).using(&selected).deliver(&mut sink),
-                async move {
+            .block_on(std::future::IntoFuture::into_future(agent.generate_from(source.attribution(),options.generate(&text).using(&selected)).on_output(&mut sink).cancel_when(async move {
                     tokio::select! {
                         _ = interrupt() => {},
                         _ = cancel.cancelled() => {},
                     }
-                },
-                |_| {},
-            ))
-            .map(aw_agent_core::Generation::into_turn)
+                })))
+            .map(aw_agent_core::Turn::into_record)
     }
 }
 

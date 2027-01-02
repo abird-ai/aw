@@ -10,7 +10,7 @@ use aw_agent_core::{
     runtime::{Delivery, HostRuntime},
     tool::{ToolBindingAuthority, WeakToolBindingAuthority},
     Agent, AgentEvent, AuthoritySegmentEvidence, Error, PrincipalId, ProviderAccounts,
-    ProviderSelection, Result, Turn,
+    ProviderSelection, Result, TurnRecord as Turn,
 };
 use aw_agent_kernel::{
     actor::ActorKey,
@@ -3826,35 +3826,19 @@ impl Service {
             }
             Ok(())
         };
+        let drive = self
+            .controller
+            .drive(agent, effective_selected, &proof)
+            .on_output(on_event);
         let drive = async {
-            match (effective_selected, parent_cancel) {
-                (Some(selected), Some(parent_cancel)) => {
-                    self.controller
-                        .run_once_verified_selected_with_cancel(
-                            agent,
-                            selected,
-                            parent_cancel,
-                            &proof,
-                            on_event,
-                        )
-                        .await
-                }
-                (Some(selected), None) => {
-                    self.controller
-                        .run_once_verified_selected(agent, selected, &proof, on_event)
-                        .await
-                }
-                (None, None) => {
-                    self.controller
-                        .run_once_verified(agent, &proof, on_event)
-                        .await
-                }
-                (None, Some(cancel)) => {
-                    self.controller
-                        .run_once_verified_with_cancel(agent, cancel, &proof, on_event)
-                        .await
-                }
-            }
+            let drive = match parent_cancel.as_ref() {
+                Some(cancel) => drive.cancel_on(cancel),
+                None => drive,
+            };
+            drive
+                .run_next()
+                .await
+                .map(|result| result.map(aw_agent_core::Turn::into_record))
         };
         // Keep the original controller, Queue permit and web receipt scopes.
         let drive = async {
@@ -4664,7 +4648,7 @@ mod tests {
                 wait,
             }) as Arc<dyn Provider>
         });
-        let builder = Agent::builder(provider, AgentOptions::new("fixture", "model"));
+        let builder = Agent::builder().model(provider, AgentOptions::new("fixture", "model"));
         let builder = match context_program {
             Some(program) => builder.shared_context_program(program),
             None => builder,

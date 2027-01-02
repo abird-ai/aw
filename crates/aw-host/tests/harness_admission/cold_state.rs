@@ -74,7 +74,8 @@ async fn cold_bind_native_refuses_to_recreate_lost_shared_state() -> Result<()> 
 
     let load = |db: &SessionStore, provider: Arc<MeteredCounter>| -> Result<_> {
         let increment = Arc::new(IncrementTool::default());
-        let mut agent = Agent::builder(provider, AgentOptions::new("fixture", "model"))
+        let mut agent = Agent::builder()
+            .model(provider, AgentOptions::new("fixture", "model"))
             .versioned_tool(increment.clone(), ComponentVersion::new("counter-v1", 1)?)
             .build()?;
         attach_journal(&mut agent, db, &caller, &canonical, &session.id, &branch.id);

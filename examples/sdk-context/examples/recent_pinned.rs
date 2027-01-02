@@ -10,10 +10,7 @@ use aw_store::{
     ApplyContext, ApplyMode, PlanKind, PrepareContext, Selection, SessionBinding, SessionStore,
     SourceSelection, TargetHead,
 };
-use std::{
-    future::pending,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Fixture(Mutex<Vec<(Role, String)>>);
@@ -53,7 +50,7 @@ impl ContextProgram for ExplainedRecipe {
 async fn compare() -> Result<()> {
     let store = SessionStore::in_memory()?;
     let fixture = Arc::new(Fixture::default());
-    let builder = || Agent::builder(fixture.clone(), AgentOptions::new("fixture", "model"));
+    let builder = || Agent::builder().model(fixture.clone(), AgentOptions::new("fixture", "model"));
     let mut source = builder().build()?;
     let actor = source.actor().clone();
     let (session, branch) = store.create(
@@ -70,20 +67,14 @@ async fn compare() -> Result<()> {
     )?;
     let (view, journal) = store.activate(&actor, &session.id, &branch.id)?;
     source.load_history(view.history, Some(Arc::new(journal)))?;
-    source
-        .prompt("Review alternatives", pending(), |_| Ok(()))
-        .await?;
+    source.prompt("Review alternatives").await?.into_record();
     let shared = store.context_target(&actor, &session.id, &branch.id)?;
     let baseline = store.fork(&actor, &session.id, "baseline", &shared.head)?;
     let bounded = store.fork(&actor, &session.id, "bounded", &shared.head)?;
     let prefixed = store.fork(&actor, &session.id, "prefixed", &shared.head)?;
-    source
-        .prompt("Compare α and β", pending(), |_| Ok(()))
-        .await?;
+    source.prompt("Compare α and β").await?.into_record();
     let reviewed = store.context_target(&actor, &session.id, &branch.id)?;
-    source
-        .prompt("Later findings", pending(), |_| Ok(()))
-        .await?;
+    source.prompt("Later findings").await?.into_record();
     let later = store.context_target(&actor, &session.id, &branch.id)?;
 
     let prepare = |after: &TargetHead, from: &TargetHead| {
@@ -209,7 +200,7 @@ async fn compare() -> Result<()> {
         }
         messages.push((Role::User, "Continue".into()));
         agent.load_history(view.history, Some(Arc::new(journal)))?;
-        let turn = agent.prompt("Continue", pending(), |_| Ok(())).await?;
+        let turn = agent.prompt("Continue").await?.into_record();
         assert_eq!(turn.outcome, Outcome::Completed);
         assert_eq!(*fixture.0.lock().unwrap(), messages);
         assert!(store

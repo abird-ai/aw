@@ -136,6 +136,7 @@ struct ActiveTurn {
     authority_segment: crate::AuthoritySegment,
     pending_authority_update: Option<crate::control::AuthorityUpdate>,
     token: CancellationToken,
+    read_checkpoints: bool,
     /// An aborted runner may have sent billable/model requests or tools.
     /// It is NEVER silently claimed again from the queue.
     uncertain: bool,
@@ -1254,6 +1255,51 @@ impl HostRuntime {
         Ok(segment)
     }
 
+    /// A transient take cannot become a queued text projection. Validate,
+    /// run the ordinary Runtime gates and claim under one lock or decline.
+    #[cfg(feature = "realtime")]
+    pub(crate) fn claim_immediate(
+        &mut self,
+        principal: &PrincipalId,
+        key: ActorKey,
+        turn: u64,
+        message: ActorMessage,
+    ) -> Result<ClaimedInput> {
+        let record = self.bound(principal, key, None)?;
+        if record.active.is_some()
+            || record.inbox.paused()
+            || !record.inbox.is_empty()
+            || self
+                .deferred
+                .values()
+                .any(|d| d.message.to == key && d.class == Class::Input)
+        {
+            return Err(Error::Conflict(
+                "immediate Input requires an idle, unheld Actor",
+            ));
+        }
+        let class = self.validate_message(principal, None, &message, turn)?;
+        let token = self.mint_continuation(principal, key, None)?;
+        match self.apply_hooks(class, message.clone(), token, 0)? {
+            Dispatch::Next(Some(original)) if original == message => {}
+            _ => {
+                return Err(Error::Denied(
+                    "live Input requires unchanged synchronous admission",
+                ))
+            }
+        }
+        self.finish_hook(
+            principal,
+            None,
+            turn,
+            class,
+            token,
+            Dispatch::Next(Some(message)),
+        )?;
+        self.claim_next_input(principal, key, None, turn, false)?
+            .ok_or(Error::Conflict("live Input could not be claimed"))
+    }
+
     /// Claim an Input only at a between-Turn safe point. It is removed from
     /// pending but retained as an *active* reservation until the real Agent
     /// has returned a settled Turn. A dropped/failed runner leaves Unknown,
@@ -1264,6 +1310,7 @@ impl HostRuntime {
         key: ActorKey,
         epoch: Option<NonZeroU64>,
         turn: u64,
+        read_checkpoints: bool,
     ) -> Result<Option<ClaimedInput>> {
         let record = self.bound(principal, key, epoch)?;
         if record.active.is_some() {
@@ -1321,6 +1368,7 @@ impl HostRuntime {
             authority_segment,
             pending_authority_update: None,
             token: cancellation.clone(),
+            read_checkpoints,
             uncertain: false,
         });
         Ok(Some(ClaimedInput {
@@ -1394,6 +1442,11 @@ impl HostRuntime {
             .ok_or(Error::Conflict(
                 "same-Turn authority update requires exact active Turn",
             ))?;
+        if active.read_checkpoints {
+            return Err(Error::Unavailable(
+                "checkpointed Reads cannot cross a steering boundary",
+            ));
+        }
         if active.pending_authority_update.is_some() {
             return Err(Error::Conflict(
                 "same-Turn authority update already pending at a safe boundary",
@@ -1664,6 +1717,50 @@ impl HostRuntime {
             .as_ref()
             .is_some_and(|active| active.turn_id == turn && !active.uncertain))
     }
+    /// Reenter only the original abandoned claim. Never consume an inbox item,
+    /// reset cancellation, or reconstruct an Actor from transcript evidence.
+    pub(crate) fn recover_claim(
+        &mut self,
+        principal: &PrincipalId,
+        key: ActorKey,
+        epoch: Option<NonZeroU64>,
+        turn: u64,
+    ) -> Result<ClaimedInput> {
+        let record = self.bound(principal, key, epoch)?;
+        let active = record
+            .active
+            .as_ref()
+            .ok_or(Error::Conflict("no retained Actor claim"))?;
+        if !active.uncertain
+            || !active.read_checkpoints
+            || active.turn_id != turn
+            || active.token.is_cancelled()
+            || active.pending_authority_update.is_some()
+            || active.authority_segment.ordinal != 1
+            || record.pause_current
+            || record.inbox.paused()
+            || record.inbox.has_urgent_input(turn)
+            || !self.actors.check(key).is_ok_and(|actor| {
+                !actor.state.terminal() && actor.state != ActorState::CancelRequested
+            })
+            || self.actors.check(active.message.from).is_err()
+        {
+            return Err(Error::Conflict("original Actor claim cannot resume"));
+        }
+        let claimed = ClaimedInput {
+            message: active.message.clone(),
+            turn_id: turn,
+            authority_segment: active.authority_segment.clone(),
+            cancellation: active.token.clone(),
+        };
+        self.agents
+            .get_mut(&key)
+            .and_then(|r| r.active.as_mut())
+            .expect("retained Actor")
+            .uncertain = false;
+        Ok(claimed)
+    }
+
     pub(crate) fn active_input(
         &self,
         principal: &PrincipalId,
@@ -1871,6 +1968,22 @@ impl HostRuntime {
         epoch: Option<NonZeroU64>,
     ) -> Result<usize> {
         Ok(self.bound(principal, key, epoch)?.inbox.len())
+    }
+    pub(crate) fn observation(
+        &self,
+        principal: &PrincipalId,
+        key: ActorKey,
+        epoch: Option<NonZeroU64>,
+        last: Option<(u64, crate::Outcome)>,
+    ) -> Result<crate::watcher::Snapshot> {
+        let record = self.bound(principal, key, epoch)?;
+        Ok(crate::watcher::Snapshot {
+            pending: record.inbox.len(),
+            held: record.inbox.paused(),
+            active: record.active.as_ref().map(|a| a.turn_id),
+            uncertain: record.active.as_ref().is_some_and(|a| a.uncertain),
+            last,
+        })
     }
     pub(crate) fn has_work(
         &self,
@@ -2245,7 +2358,7 @@ mod tests {
             .send(&user(), Some(nz(1)), msg(actor, actor, 1, Kind::Input), 1)
             .unwrap();
         assert!(runtime
-            .claim_next_input(&user(), actor, Some(nz(1)), 1)
+            .claim_next_input(&user(), actor, Some(nz(1)), 1, false)
             .unwrap()
             .is_some());
         (runtime, actor)
@@ -2277,7 +2390,7 @@ mod tests {
             .send(&user(), Some(nz(1)), msg(actor, actor, 2, Kind::Input), 2)
             .unwrap();
         assert!(runtime
-            .claim_next_input(&user(), actor, Some(nz(1)), 2)
+            .claim_next_input(&user(), actor, Some(nz(1)), 2, false)
             .unwrap()
             .is_some());
         assert!(matches!(receiver.try_recv(), Ok(HookFlow::Next(None))));
@@ -2645,7 +2758,7 @@ mod tests {
         r.send(&user(), Some(nz(1)), msg(root, key, 1, Kind::Input), 1)
             .unwrap();
         let claimed = r
-            .claim_next_input(&user(), key, Some(nz(1)), 1)
+            .claim_next_input(&user(), key, Some(nz(1)), 1, false)
             .unwrap()
             .unwrap();
         assert_eq!(claimed.message.from, root);
@@ -2857,12 +2970,14 @@ mod tests {
         assert_eq!(r.pending(&user(), child, Some(nz(1))).unwrap(), 1);
         // The only production data admission is now a tracked claim.
         let admitted = r
-            .claim_next_input(&user(), child, Some(nz(1)), 1)
+            .claim_next_input(&user(), child, Some(nz(1)), 1, false)
             .unwrap()
             .unwrap();
         assert_eq!(admitted.message.id, 1);
         assert_eq!(r.pending(&user(), child, Some(nz(1))).unwrap(), 0);
-        assert!(r.claim_next_input(&user(), child, Some(nz(1)), 1).is_err());
+        assert!(r
+            .claim_next_input(&user(), child, Some(nz(1)), 1, false)
+            .is_err());
         r.send(&user(), Some(nz(1)), msg(child, root, 1, Kind::Notify), 1)
             .unwrap();
         assert!(r
@@ -3051,7 +3166,7 @@ mod tests {
         r.send(&user(), Some(nz(1)), msg(root, root, 1, Kind::Input), 1)
             .unwrap();
         let claim = r
-            .claim_next_input(&user(), root, Some(nz(1)), 1)
+            .claim_next_input(&user(), root, Some(nz(1)), 1, false)
             .unwrap()
             .unwrap();
         let cancel = msg(
@@ -3126,7 +3241,7 @@ mod tests {
         assert_eq!(stale[0].turn, TurnTarget::Exact(2));
         assert_eq!(r.pending(&user(), root, Some(nz(1))).unwrap(), 0);
         assert!(r
-            .claim_next_input(&user(), root, Some(nz(1)), 3)
+            .claim_next_input(&user(), root, Some(nz(1)), 3, false)
             .unwrap()
             .is_none());
     }

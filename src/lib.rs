@@ -423,7 +423,10 @@ pub fn configured_oauth_execution_with_runtime<'a>(
         PrincipalId::new(aw_platform::local_principal()?)?
     };
     let (account, provider) = oauth_provider_account(settings, &actor, store)?;
-    let builder = Agent::builder(provider, options).account(account, actor.clone(), "local");
+    let builder =
+        Agent::builder()
+            .model(provider, options)
+            .account(account, actor.clone(), "local");
     let configured =
         aw_host::LocalHost::new(actor, tool_options).configure_with_runtime(builder)?;
     Ok(ConfiguredExecution {
@@ -499,11 +502,9 @@ fn unconfigured_for_actor<'a>(
         "local",
         ["__unconfigured".into()],
     );
-    let builder = Agent::builder(Arc::new(UnconfiguredProvider), options).account(
-        account,
-        actor.clone(),
-        "local",
-    );
+    let builder = Agent::builder()
+        .model(Arc::new(UnconfiguredProvider), options)
+        .account(account, actor.clone(), "local");
     let configured =
         aw_host::LocalHost::new(actor, tool_options).configure_with_runtime(builder)?;
     let agent = configured.builder.build()?;
@@ -528,7 +529,7 @@ pub fn configured_agent_builder(settings: &config::Settings) -> Result<AgentBuil
     options.system_prompt = settings.system_prompt.clone();
     options.request_timeout = settings.request_timeout;
     options.max_output_bytes = settings.max_output_bytes;
-    Ok(Agent::builder(provider, options))
+    Ok(Agent::builder().model(provider, options))
 }
 
 /// Default composition with no extra native extension registrations.
@@ -693,7 +694,7 @@ mod execution_policy_tests {
         };
         // Local-only limits are deliberately irrelevant while local tools are off.
         options.limits.result_bytes = 1;
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(UnconfiguredProvider),
             AgentOptions::new("fixture", "model"),
         );
@@ -720,11 +721,12 @@ mod execution_policy_tests {
         use aw_store::{MemorySecretStore, OAuthTokenSet};
         use config::{GenerationOptions, Profile, ProviderKind, Verbosity};
 
-        let agent = Agent::builder(
-            Arc::new(UnconfiguredProvider),
-            AgentOptions::new("base", "writer"),
-        )
-        .build()?;
+        let agent = Agent::builder()
+            .model(
+                Arc::new(UnconfiguredProvider),
+                AgentOptions::new("base", "writer"),
+            )
+            .build()?;
         let actor = agent.actor();
         let store = SessionStore::in_memory()?;
         let secrets = MemorySecretStore::default();
@@ -811,11 +813,12 @@ mod execution_policy_tests {
         use config::{GenerationOptions, Profile, ProviderKind, Settings, Verbosity};
         use std::time::Duration;
 
-        let agent = Agent::builder(
-            Arc::new(UnconfiguredProvider),
-            AgentOptions::new("base", "writer"),
-        )
-        .build()?;
+        let agent = Agent::builder()
+            .model(
+                Arc::new(UnconfiguredProvider),
+                AgentOptions::new("base", "writer"),
+            )
+            .build()?;
         let actor = agent.actor();
         let store = SessionStore::in_memory()?;
         let mut profile = Profile::for_endpoint(ProviderKind::Openai, "https://fixture.invalid/v1");

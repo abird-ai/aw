@@ -50,7 +50,8 @@ fn descriptor() -> AccountDescriptor {
     AccountDescriptor::personal("personal", person(), "laptop", ["m1".into(), "m2".into()])
 }
 fn build() -> Result<Agent> {
-    Agent::builder(Arc::new(Delegated), AgentOptions::new("personal", "m1"))
+    Agent::builder()
+        .model(Arc::new(Delegated), AgentOptions::new("personal", "m1"))
         .delegated_account(descriptor(), person(), "owner")
         .build()
 }
@@ -64,46 +65,44 @@ fn explicit_personal_default_does_not_require_server_credentials() {
 }
 #[test]
 fn ordinary_registration_still_refuses_nonlocal_default() {
-    assert!(
-        Agent::builder(Arc::new(Delegated), AgentOptions::new("personal", "m1"))
-            .account(descriptor(), person(), "owner")
-            .build()
-            .is_err()
-    );
+    assert!(Agent::builder()
+        .model(Arc::new(Delegated), AgentOptions::new("personal", "m1"))
+        .account(descriptor(), person(), "owner")
+        .build()
+        .is_err());
 }
 #[test]
 fn local_provider_cannot_masquerade_as_device() {
-    assert!(Agent::builder(
-        Arc::new(Local::default()),
-        AgentOptions::new("personal", "m1")
-    )
-    .delegated_account(descriptor(), person(), "owner")
-    .build()
-    .is_err());
+    assert!(Agent::builder()
+        .model(
+            Arc::new(Local::default()),
+            AgentOptions::new("personal", "m1")
+        )
+        .delegated_account(descriptor(), person(), "owner")
+        .build()
+        .is_err());
 }
 #[test]
 fn wrong_principal_cannot_use_personal_default() {
-    assert!(
-        Agent::builder(Arc::new(Delegated), AgentOptions::new("personal", "m1"))
-            .delegated_account(
-                descriptor(),
-                PrincipalId::new("internal:test:bob").unwrap(),
-                "owner"
-            )
-            .build()
-            .is_err()
-    );
+    assert!(Agent::builder()
+        .model(Arc::new(Delegated), AgentOptions::new("personal", "m1"))
+        .delegated_account(
+            descriptor(),
+            PrincipalId::new("internal:test:bob").unwrap(),
+            "owner"
+        )
+        .build()
+        .is_err());
 }
 #[test]
 fn wrong_account_binding_is_denied() {
     let mut d = descriptor();
     d.id = "different".into();
-    assert!(
-        Agent::builder(Arc::new(Delegated), AgentOptions::new("different", "m1"))
-            .delegated_account(d, person(), "owner")
-            .build()
-            .is_err()
-    );
+    assert!(Agent::builder()
+        .model(Arc::new(Delegated), AgentOptions::new("different", "m1"))
+        .delegated_account(d, person(), "owner")
+        .build()
+        .is_err());
 }
 #[test]
 fn delegated_set_model_only_selects_pregranted_model() {
@@ -127,7 +126,8 @@ fn delegated_set_model_keeps_existing_lease_valid() {
 fn adding_a_model_cannot_republish_a_grant_revoked_or_replaced_during_binding() -> Result<()> {
     for replace in [false, true] {
         let provider = Arc::new(Local::default());
-        let mut agent = Agent::builder(provider.clone(), AgentOptions::new("personal", "m1"))
+        let mut agent = Agent::builder()
+            .model(provider.clone(), AgentOptions::new("personal", "m1"))
             .account(descriptor(), person(), "laptop")
             .build()?;
         let original = agent.default_selection()?;

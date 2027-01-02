@@ -167,7 +167,7 @@ mod tests {
     use aw_store::{
         ChatSpend, RetryCeilings, RetryMode, RetryPolicy, SessionBinding, SessionStore,
     };
-    use std::{future::pending, sync::Arc, time::Duration};
+    use std::{sync::Arc, time::Duration};
 
     const FLOOR: i64 = 4_102_444_800_000_000;
     const EMPTY: &[u8] = br#"{"data":{"total_credits":10,"total_usage":10}}"#;
@@ -239,7 +239,7 @@ mod tests {
                 ..Default::default()
             })?;
             agent.load_history(view.history, Some(Arc::new(handle.clone())))?;
-            agent.prompt("opening", pending(), |_| Ok(())).await?;
+            agent.prompt("opening").await?.into_record();
             let hint = store.recovery_hints(&actor, Some(&session.id))?.remove(0);
             Ok(Self {
                 handle,
@@ -287,7 +287,9 @@ mod tests {
     }
 
     fn agent() -> Result<Agent> {
-        Agent::builder(Arc::new(OutOfCredit), AgentOptions::new("fixture", "m")).build()
+        Agent::builder()
+            .model(Arc::new(OutOfCredit), AgentOptions::new("fixture", "m"))
+            .build()
     }
 
     #[tokio::test]

@@ -14,8 +14,8 @@ use aw_agent_core::{
     ModelIntent, ModelOutput, ModelReply, NativeStateWriter, NativeToolCall, Outcome, PrincipalId,
     Provider, ProviderAccounts, ProviderSelection, RequestSupport, Role, StateContract, StateScope,
     Tool, ToolCall, ToolContext, ToolEffect, ToolFuture, ToolOutput, ToolParallelism,
-    ToolPolicyLifecycle, ToolSelection, ToolSpec, ToolStatus, ToolVisibilityScope, Turn, View,
-    ViewFailure, ViewHandle,
+    ToolPolicyLifecycle, ToolSelection, ToolSpec, ToolStatus, ToolVisibilityScope,
+    TurnRecord as Turn, View, ViewFailure, ViewHandle,
 };
 use aw_control::{
     ActivateHarnessRequest, AgentRef, ComponentBinding, ComponentRef, ComponentRole, DecimalU64,
@@ -553,7 +553,8 @@ fn load_agent(
 ) -> Agent {
     let mut options = AgentOptions::new("fixture", "model");
     options.system_prompt = "legacy instructions".into();
-    let mut builder = Agent::builder(provider, options)
+    let mut builder = Agent::builder()
+        .model(provider, options)
         .account(
             AccountDescriptor::personal(
                 "fixture",
@@ -840,9 +841,7 @@ async fn fresh_agents_take_default_and_custom_first_turns_from_one_installation(
     drop(inventory);
     for (i, (context, binding)) in bindings.into_iter().enumerate() {
         assert_eq!(agents[i].tool_parallelism(), strategies[i]);
-        let turn = agents[i]
-            .prompt(names[i], std::future::pending(), |_| Ok(()))
-            .await?;
+        let turn = agents[i].prompt(names[i]).await?.into_record();
         assert_eq!((turn.id, turn.outcome), (1, Outcome::Completed));
         assert_eq!(&turn.invocations[0].identity, routes[i].identity());
         assert_eq!(
@@ -958,7 +957,8 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .unwrap()
         .is_none());
 
-    let mut unjournaled = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
+    let mut unjournaled = Agent::builder()
+        .model(provider.clone(), AgentOptions::new("fixture", "model"))
         .build()
         .unwrap();
     unjournaled
@@ -1076,14 +1076,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     assert!(provider.prompts.lock().unwrap().is_empty());
 
     let turn = agent
-        .generate(
-            aw_agent_core::Generate::text("first exact turn").using(&selected),
-            std::future::pending(),
-            |_| {},
-        )
+        .generate(aw_agent_core::Generate::text("first exact turn").using(&selected))
         .await
         .unwrap()
-        .into_turn();
+        .into_record();
     assert_eq!(turn.answer, "original loop result");
     assert_eq!(turn.id, 1);
     assert_eq!(turn.prompt, "first exact turn");
@@ -1233,9 +1229,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
     );
 
     let second = agent
-        .prompt("second exact turn", std::future::pending(), |_| Ok(()))
+        .prompt("second exact turn")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(second.id, 2);
     assert_eq!(second.answer, "original loop result");
     assert_eq!(second.prompt, "second exact turn");
@@ -1644,13 +1641,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         "native-context-attach",
     );
     let third = agent
-        .prompt(
-            "third revised hook turn",
-            std::future::pending(),
-            |_| Ok(()),
-        )
+        .prompt("third revised hook turn")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(third.id, 3);
     assert_eq!(third.invocations.len(), 1);
     assert_eq!(&third.invocations[0].identity, next_route.identity());
@@ -1744,9 +1738,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         "unchanged Context still pins replaced Strategy"
     );
     let fourth = agent
-        .prompt("fourth host-only turn", std::future::pending(), |_| Ok(()))
+        .prompt("fourth host-only turn")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(fourth.id, 4);
     assert_eq!(
         *provider.models.lock().unwrap(),
@@ -1902,10 +1897,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         restored_lifecycle.clone(),
         restored_tool_calls.clone(),
     );
-    assert!(missing
-        .prompt("must not run", std::future::pending(), |_| Ok(()))
-        .await
-        .is_err());
+    assert!(missing.prompt("must not run").await.is_err());
     assert_eq!(provider.prompts.lock().unwrap().len(), 4);
     assert_eq!(
         service.harnesses().binding(&context, &canonical).unwrap(),
@@ -2062,7 +2054,8 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         ..activation
     };
     let fifth = missing
-        .prompt("fifth exact turn", std::future::pending(), |event| {
+        .prompt("fifth exact turn")
+        .on_output(|event| {
             if matches!(event, aw_agent_core::AgentEvent::Started { .. }) {
                 let aw_store::HarnessActivationStart::Prepared(change) = store
                     .host_harness_activate_prepare(
@@ -2079,7 +2072,8 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
             Ok(())
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(fifth.answer, "original loop result");
     assert_eq!(
         service
@@ -2186,9 +2180,10 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .restore_installed(&context, &live, &mut missing)
         .unwrap();
     let sixth = missing
-        .prompt("next on original Agent", std::future::pending(), |_| Ok(()))
+        .prompt("next on original Agent")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(sixth.id, 6);
     assert!(provider.prompts.lock().unwrap()[5]
         .iter()
@@ -2208,10 +2203,7 @@ async fn frozen_native_activation_drives_original_turns_and_recovers_exact_prove
         .unwrap();
     assert!(missing.frozen_provider_selection().is_err());
     assert!(restored_selection.revalidate().is_err());
-    assert!(missing
-        .prompt("revoked original owner", std::future::pending(), |_| Ok(()))
-        .await
-        .is_err());
+    assert!(missing.prompt("revoked original owner").await.is_err());
     assert_eq!(restored_hook_calls.load(Ordering::Relaxed), 2);
     assert_eq!(provider.prompts.lock().unwrap().len(), 6);
     assert_eq!(tool_calls.spec.load(Ordering::Relaxed), 1);
@@ -2299,10 +2291,7 @@ impl Tool for IncrementTool {
 }
 
 async fn increment(agent: &mut Agent) -> Turn {
-    agent
-        .prompt("increment", std::future::pending(), |_| Ok(()))
-        .await
-        .unwrap()
+    agent.prompt("increment").await.unwrap().into_record()
 }
 
 #[tokio::test]
@@ -2321,17 +2310,18 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
     let harnesses = service.harnesses();
     let lifecycle = Arc::new(SchedulingLifecycle::default());
     let tool = Arc::new(IncrementTool::default());
-    let mut agent = Agent::builder(
-        Arc::new(CounterProvider),
-        AgentOptions::new("fixture", "model"),
-    )
-    .versioned_tool(
-        tool.clone(),
-        aw_agent_core::ComponentVersion::new("counter-v1", 1).unwrap(),
-    )
-    .tool_policy_lifecycle(lifecycle.clone())
-    .build()
-    .unwrap();
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(CounterProvider),
+            AgentOptions::new("fixture", "model"),
+        )
+        .versioned_tool(
+            tool.clone(),
+            aw_agent_core::ComponentVersion::new("counter-v1", 1).unwrap(),
+        )
+        .tool_policy_lifecycle(lifecycle.clone())
+        .build()
+        .unwrap();
     attach_journal(
         &mut agent,
         &store,
@@ -2547,7 +2537,8 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
     let mut change = Some(change);
     enroll(&prepared, &agent, &state_ref).unwrap();
     let first = agent
-        .prompt("increment", std::future::pending(), |event| {
+        .prompt("increment")
+        .on_output(|event| {
             if matches!(event, aw_agent_core::AgentEvent::Started { .. }) {
                 let result = change.take().unwrap().commit().map(|_| ());
                 assert!(
@@ -2563,7 +2554,8 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
             Ok(())
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert!(change.is_none());
     assert_eq!(first.answer, "published 1", "{:?}", first.error);
     let before = publisher.current().unwrap();
@@ -2824,8 +2816,7 @@ async fn prepared_state_writer_follows_the_installed_toolset_and_binding_generat
         "{claim:?}"
     );
     assert!(matches!(
-        peer.prompt("increment", std::future::pending(), |_| Ok(()))
-            .await,
+        peer.prompt("increment").await,
         Err(aw_agent_core::Error::Conflict(
             "journal belongs to another Store incarnation"
         ))

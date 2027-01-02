@@ -8,8 +8,8 @@ use aw::session_process::{run_worker_with, SessionProcess};
 use aw_agent_core::{
     resident::SessionExecutor, usage_for, Agent, AgentEvent, AgentOptions, ComponentVersion,
     ModelCall, ModelFuture, ModelIntent, ModelOutput, ModelReply, Outcome, Provider,
-    RequestSupport, Result, Role, Tool, ToolCall, ToolOutput, ToolStatus, Turn, Usage,
-    UsageSummary,
+    RequestSupport, Result, Role, Tool, ToolCall, ToolOutput, ToolStatus, TurnRecord as Turn,
+    Usage, UsageSummary,
 };
 use aw_host::execution::{components::WorkerImage, Placement, Supervisor, Worker};
 use serde_json::{json, Value};
@@ -160,7 +160,7 @@ fn session(
         Probe::direct()
     });
     let options = AgentOptions::new("fixture", "pid");
-    let mut agent = Agent::builder(provider.clone(), options).build()?;
+    let mut agent = Agent::builder().model(provider.clone(), options).build()?;
     agent.register_host_tool(probe.clone())?;
     agent.set_session_executor(executor);
     Ok((agent, provider, probe))
@@ -169,13 +169,15 @@ fn session(
 async fn tool_pid(agent: &mut Agent) -> Result<u32> {
     let mut deltas = Vec::new();
     let turn = agent
-        .prompt("pid", pending(), |event| {
+        .prompt("pid")
+        .on_output(|event| {
             if let AgentEvent::Delta { turn_id, text } = event {
                 deltas.push((*turn_id, text.clone()));
             }
             Ok(())
         })
-        .await?;
+        .await?
+        .into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{turn:?}");
     assert_eq!(turn.tool_records.len(), 1);
     let record = &turn.tool_records[0];
@@ -252,7 +254,8 @@ async fn scenario(sandboxed: bool) -> Result<()> {
 
     let mut started = None;
     let lost = a
-        .prompt("abort", pending(), |event| {
+        .prompt("abort")
+        .on_output(|event| {
             if let AgentEvent::ToolStarted { record, .. } = event {
                 assert!(
                     started.replace(record.clone()).is_none(),
@@ -261,7 +264,8 @@ async fn scenario(sandboxed: bool) -> Result<()> {
             }
             Ok(())
         })
-        .await?;
+        .await?
+        .into_record();
     interrupted(&lost);
     assert!(a.residence_lost());
     let mut intent = started.expect("missing acknowledged Tool intent");
@@ -281,13 +285,13 @@ async fn scenario(sandboxed: bool) -> Result<()> {
     // Check exact paired evidence: the valid sibling was never malformed.
     let (mut resident, _, _) = session(Some(executor))?;
     let (mut local, _, _) = session(None)?;
-    let expected = local.prompt("mixed", pending(), |_| Ok(())).await?;
-    let mixed = resident.prompt("mixed", pending(), |_| Ok(())).await?;
+    let expected = local.prompt("mixed").await?.into_record();
+    let mixed = resident.prompt("mixed").await?.into_record();
     assert_eq!(mixed.outcome, Outcome::Completed, "{mixed:?}");
     assert_eq!(mixed.tool_records.len(), 2);
     assert_eq!(mixed.tool_records, expected.tool_records);
     assert_ne!(mixed.tool_records[0].output, mixed.tool_records[1].output);
-    let partial = resident.prompt("partial", pending(), |_| Ok(())).await?;
+    let partial = resident.prompt("partial").await?.into_record();
     assert_eq!(partial.outcome, Outcome::Incomplete, "{partial:?}");
     assert_eq!(partial.answer, "not done");
     assert!(!resident.residence_lost());
@@ -368,7 +372,7 @@ async fn delegated() -> Result<()> {
         .resources("tasks-max=16".parse()?)
         .tools(Placement::per_agent(worker));
     let prepared = supervisor.prepare(&plan, &pins, &owner)?;
-    let builder = Agent::builder(
+    let builder = Agent::builder().model(
         Arc::new(Loopback::default()),
         AgentOptions::new("fixture", "pid"),
     );
@@ -398,7 +402,7 @@ async fn lifecycle() -> Result<()> {
     let capacity = Arc::new(tokio::sync::Semaphore::new(1));
     let limited = process.clone().with_capacity(capacity.clone());
     let (mut refused, provider, _) = session(Some(Arc::new(limited.clone().in_domain(domain))))?;
-    assert!(refused.prompt("pid", pending(), |_| Ok(())).await.is_err());
+    assert!(refused.prompt("pid").await.is_err());
     assert_eq!(provider.sends.load(Ordering::Relaxed), 0);
 
     assert_eq!(capacity.available_permits(), 1, "proven no-start");
@@ -407,7 +411,7 @@ async fn lifecycle() -> Result<()> {
     let (mut second, sends, _) = session(Some(limited))?;
     let pid = tool_pid(&mut first).await?;
     assert!(matches!(
-        second.prompt("pid", pending(), |_| Ok(())).await,
+        second.prompt("pid").await,
         Err(aw_agent_core::Error::Unavailable(_))
     ));
     assert_eq!(sends.sends.load(Ordering::Relaxed), 0);
@@ -436,7 +440,7 @@ async fn lifecycle() -> Result<()> {
     observed.death.get().unwrap().cancel();
     idle.reset()?;
     assert!(idle.residence_lost());
-    assert!(idle.prompt("pid", pending(), |_| Ok(())).await.is_err());
+    assert!(idle.prompt("pid").await.is_err());
     assert_eq!(provider.sends.load(Ordering::Relaxed), 2);
 
     // After preparation, before provider disclosure: same Tool name, new grant.
@@ -444,7 +448,8 @@ async fn lifecycle() -> Result<()> {
     let mut authority = a.fresh_execution_identity()?;
     let actor = a.actor().clone();
     let denied = a
-        .prompt("pid", pending(), |event| {
+        .prompt("pid")
+        .on_output(|event| {
             if matches!(event, AgentEvent::Started { .. }) {
                 authority.revoke_registered_source_tool(
                     &actor,
@@ -455,7 +460,8 @@ async fn lifecycle() -> Result<()> {
             }
             Ok(())
         })
-        .await?;
+        .await?
+        .into_record();
     assert_eq!(denied.outcome, Outcome::Failed);
     assert_eq!(provider.sends.load(Ordering::Relaxed), 0);
     assert!(!a.residence_lost());
@@ -464,10 +470,10 @@ async fn lifecycle() -> Result<()> {
     let (mut dropped, provider, _) = session(Some(Arc::new(process)))?;
     tokio::select! {
         _ = provider.entered.notified() => (),
-        result = dropped.prompt("hold", pending(), |_| Ok(())) => panic!("driver returned: {result:?}"),
+        result = dropped.prompt("hold") .into_future() => panic!("driver returned: {result:?}"),
     }
     assert!(dropped.residence_lost());
-    assert!(dropped.prompt("pid", pending(), |_| Ok(())).await.is_err());
+    assert!(dropped.prompt("pid").await.is_err());
     assert_eq!(provider.sends.load(Ordering::Relaxed), 1);
     Ok(())
 }
@@ -597,7 +603,7 @@ async fn placed_tool() -> Result<()> {
     let ready = deployment.start_shared(&shared).await?;
     let bind = async |placement: Placement| {
         let provider = Arc::new(Loopback::default());
-        let builder = Agent::builder(provider.clone(), AgentOptions::new("fixture", "pid"));
+        let builder = Agent::builder().model(provider.clone(), AgentOptions::new("fixture", "pid"));
         let mut agent = deployment
             .agent(builder)
             .shared(ready.clone())?
@@ -620,10 +626,10 @@ async fn placed_tool() -> Result<()> {
     assert_eq!(left, right);
     let first = tool_pid(&mut c).await?;
     assert_ne!(first, left);
-    interrupted(&a.prompt("abort", pending(), |_| Ok(())).await?);
+    interrupted(&a.prompt("abort").await?.into_record());
     assert_eq!(provider.sends.load(Ordering::Relaxed), 3);
     assert_eq!(
-        b.prompt("pid", pending(), |_| Ok(())).await?.tool_records[0].status,
+        b.prompt("pid").await?.into_record().tool_records[0].status,
         ToolStatus::Interrupted
     );
     assert_ne!(tool_pid(&mut c).await?, first);
@@ -643,7 +649,7 @@ async fn placed_tool() -> Result<()> {
     nested.set_session_executor(c.session_executor());
     session_worker::Parent::install(&mut nested, true)?;
     journal(&mut nested, &std::env::temp_dir())?;
-    let turn = nested.prompt("parent", pending(), |_| Ok(())).await?;
+    let turn = nested.prompt("parent").await?.into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{turn:?}");
     assert_eq!(turn.tool_records.len(), 2);
     assert!(turn.tool_records[1].authored.is_some());
@@ -685,7 +691,7 @@ async fn authored() -> Result<()> {
     let state = Arc::new(aw_agent_core::publication::channel(0u64).0);
     let writer = agent.bind_state_writer(agent.actor(), session_worker::STATE, state.clone())?;
     assert!(counter.writer.set(writer).is_ok());
-    let turn = agent.prompt("parent", pending(), |_| Ok(())).await?;
+    let turn = agent.prompt("parent").await?.into_record();
     assert_eq!(turn.outcome, Outcome::Completed, "{turn:?}");
     assert_eq!(turn.tool_records.len(), 2);
     assert!(turn.tool_records[1].authored.is_some());
@@ -696,7 +702,7 @@ async fn authored() -> Result<()> {
     // observer only after both Read receipts have settled.
     agent.register_host_hook(counter.clone())?;
     for value in 1..=2 {
-        let turn = agent.prompt("state", pending(), |_| Ok(())).await?;
+        let turn = agent.prompt("state").await?.into_record();
         assert_eq!(turn.answer, format!("pid:published {value}"), "{turn:?}");
         assert_eq!(state.current()?.value, value);
         assert_eq!(counter.observed.load(Ordering::Relaxed), value as usize);
@@ -740,14 +746,14 @@ async fn native_tools(constrained: bool) -> Result<()> {
         options.require_bash_approval = true;
     }
     let build = || {
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(Loopback::default()),
             AgentOptions::new("test", "read"),
         );
         configure(builder, aw_agent_core::PrincipalId::new("local")?, &options)?.build()
     };
     let mut direct = build()?;
-    let expected = direct.prompt("read", pending(), |_| Ok(())).await?;
+    let expected = direct.prompt("read").await?.into_record();
     let mut isolated = build()?;
     let options_mcp = aw_mcp::Options {
         stdio: vec![format!("fixture={}", std::env::current_exe()?.display())],
@@ -767,18 +773,18 @@ async fn native_tools(constrained: bool) -> Result<()> {
         assert!(isolated.resource_domain().unwrap().usage()?.tasks.unwrap() > 0);
     }
     journal(&mut isolated, &root)?;
-    let observed = isolated.prompt("read", pending(), |_| Ok(())).await?;
+    let observed = isolated.prompt("read").await?.into_record();
     assert_eq!(observed.outcome, Outcome::Completed, "{observed:?}");
     assert_eq!(observed.tool_records, expected.tool_records);
     assert_eq!(observed.tool_records[0].status, ToolStatus::Succeeded);
     assert!(observed.answer.contains("two"));
-    let wave = isolated.prompt("wave", pending(), |_| Ok(())).await?;
-    let local = direct.prompt("wave", pending(), |_| Ok(())).await?;
+    let wave = isolated.prompt("wave").await?.into_record();
+    let local = direct.prompt("wave").await?.into_record();
     assert_eq!(wave.outcome, Outcome::Completed, "{wave:?}");
     assert_eq!(wave.tool_records, local.tool_records);
     assert_eq!(wave.tool_records.len(), 2);
     assert!(wave.answer.contains("three"), "{wave:?}");
-    let mcp = isolated.prompt("mcp", pending(), |_| Ok(())).await?;
+    let mcp = isolated.prompt("mcp").await?.into_record();
     assert_eq!(mcp.answer, "pid:source-bound", "{mcp:?}");
     let reviewer = Arc::new(Review::default());
     for prompt in ["write", "batch", "jobs", "bash"] {
@@ -787,17 +793,16 @@ async fn native_tools(constrained: bool) -> Result<()> {
         }
         let turn = aw_tools_adapter::approval::with_responder(
             reviewer.clone(),
-            isolated.prompt(
-                if prompt == "bash" && constrained {
+            isolated
+                .prompt(if prompt == "bash" && constrained {
                     "limited-shell"
                 } else {
                     prompt
-                },
-                pending(),
-                |_| Ok(()),
-            ),
+                })
+                .into_future(),
         )
-        .await?;
+        .await?
+        .into_record();
         assert_eq!(turn.outcome, Outcome::Completed, "{prompt}: {turn:?}");
         assert_eq!(
             turn.tool_records[0].status,
@@ -826,3 +831,4 @@ async fn native_tools(constrained: bool) -> Result<()> {
     fs::remove_dir(root)?;
     Ok(())
 }
+use std::future::IntoFuture;

@@ -81,6 +81,7 @@ struct Member {
     agent: AgentKey,
     // The executor, its leases and the broker's retirement guard pin this slot.
     slot: Weak<Gate<()>>,
+    executor: Weak<dyn SessionExecutor>,
 }
 
 impl Group {
@@ -139,16 +140,73 @@ impl Group {
     }
 
     pub fn bind(&self, prepared: &Prepared<'_>, agent: &mut Agent) -> Result<()> {
+        if agent.session_executor().is_some() {
+            return Err(Error::Conflict("Agent already has a Session executor"));
+        }
+        prepared.require_components(agent)?;
+        let executor = self.reserve(prepared)?;
+        agent.bind_execution_owner(prepared.session().binding().clone())?;
+        agent.set_session_executor(Some(executor));
+        Ok(())
+    }
+
+    /// Bind a plain specialist to an already selected worker. Reserve a
+    /// separate lane before disclosure: a parent must never wait on itself.
+    pub fn place(
+        &self,
+        parent: &Agent,
+        child: &Prepared<'_>,
+        target: &Group,
+        specialist: aw_agent_core::Specialist,
+        current_generation: impl Fn() -> Result<u64> + Send + Sync + 'static,
+    ) -> Result<aw_agent_core::Specialist> {
+        let grant = child
+            .child_grant()
+            .ok_or(Error::Denied("missing specialist placement grant"))?;
+        let offer = grant.offer();
+        if grant.harness().is_some()
+            || !child.routes().is_empty()
+            || (matches!(offer.child(), Child::WithParent) && !std::ptr::eq(self, target))
+            || (matches!(offer.child(), Child::Own(_)) && std::ptr::eq(self, target))
+        {
+            return Err(Error::Denied("incompatible specialist placement"));
+        }
+        let parent_executor = parent.session_executor().ok_or(LOST)?;
+        let bound = self.members.lock().map_err(|_| LOST)?.iter().any(|member| {
+            &member.agent == offer.parent()
+                && member
+                    .executor
+                    .upgrade()
+                    .is_some_and(|e| Arc::ptr_eq(&e, &parent_executor))
+        });
+        if !bound || self.opens.is_closed() {
+            return Err(Error::Denied("wrong specialist parent"));
+        }
+        let generation = grant.generation();
+        let origin = self.opens.clone();
+        let opens = target.opens.clone();
+        let check = move || {
+            if origin.is_closed() || opens.is_closed() || current_generation()? != generation {
+                return Err(Error::Denied("specialist placement changed"));
+            }
+            Ok(())
+        };
+        check()?;
+        specialist.in_worker(
+            parent,
+            child.session().binding().clone(),
+            target.reserve(child)?,
+            check,
+        )
+    }
+
+    fn reserve(&self, prepared: &Prepared<'_>) -> Result<Arc<dyn SessionExecutor>> {
         if prepared.domain != self.domain
             || prepared.group() != &self.key
             || specification(prepared)? != &self.worker
         {
             return Err(Error::Denied("wrong Agent group"));
         }
-        if agent.session_executor().is_some() {
-            return Err(Error::Conflict("Agent already has a Session executor"));
-        }
-        prepared.require_components(agent)?;
         let binding = prepared.session().binding();
         let mut members = self.members.lock().map_err(|_| LOST)?;
         if self.opens.is_closed() {
@@ -164,21 +222,20 @@ impl Group {
             return Err(Error::Limit("Agent group full"));
         }
         let slot = Arc::new(Gate::new(()));
+        let executor: Arc<dyn SessionExecutor> = Arc::new(Executor {
+            domain: self.domain.clone(),
+            binding: binding.clone(),
+            opens: self.opens.clone(),
+            slot: slot.clone(),
+            live: Arc::new(Gate::new(())),
+        });
         members.push(Member {
             session: binding.session_id().to_owned(),
             agent: prepared.agent().clone(),
             slot: Arc::downgrade(&slot),
+            executor: Arc::downgrade(&executor),
         });
-        drop(members);
-        agent.bind_execution_owner(binding.clone())?;
-        agent.set_session_executor(Some(Arc::new(Executor {
-            domain: self.domain.clone(),
-            binding: binding.clone(),
-            opens: self.opens.clone(),
-            slot,
-            live: Arc::new(Gate::new(())),
-        })));
-        Ok(())
+        Ok(executor)
     }
 }
 

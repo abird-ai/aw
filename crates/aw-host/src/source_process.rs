@@ -698,7 +698,7 @@ mod tests {
         NamedSourceAccess, PrincipalId, Provider, Role, SandboxDriverRegistry, SchemaSupport,
         SourceAccess, SourceBinding, SourceDriverRegistry, SourceDriverSchemas, SourceName,
         SourceSetLimit, ToolCall, ToolEffect, ToolOutput, ToolRecord, ToolSource,
-        ToolSourceEvidence, ToolStatus, Turn, TurnJournal, TurnStart,
+        ToolSourceEvidence, ToolStatus, TurnJournal, TurnRecord as Turn, TurnStart,
     };
     use aw_store::{
         SandboxEffectOrigin, SandboxEffectPlan, SandboxEffectRequest, SandboxGrantPolicy,
@@ -1109,7 +1109,7 @@ mod tests {
         let mut options = LocalToolOptions::new(&source_root, ToolMode::Trusted);
         options.bash = Some(bash());
         options.selected_tools = vec!["bash".into()];
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(NoInference),
             AgentOptions::new("fixture", "fixture"),
         );
@@ -2819,7 +2819,7 @@ mod tests {
         let ambient = temp.0.join("unapproved-root");
         let mut options = LocalToolOptions::new(&ambient, ToolMode::Workspace);
         options.selected_tools = vec!["read".into(), "write".into()];
-        let builder = Agent::builder(
+        let builder = Agent::builder().model(
             Arc::new(NoInference),
             AgentOptions::new("fixture", "fixture"),
         );
@@ -2834,7 +2834,7 @@ mod tests {
                     &store,
                     actor.clone(),
                     agent_binding.clone(),
-                    Agent::builder(
+                    Agent::builder().model(
                         Arc::new(NoInference),
                         AgentOptions::new("fixture", "fixture"),
                     ),

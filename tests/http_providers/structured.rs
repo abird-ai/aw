@@ -1,6 +1,5 @@
 use super::{
-    compaction::Echo, config, messages_sse as messages, pending, script, sse, Duration,
-    HttpProvider,
+    compaction::Echo, config, messages_sse as messages, script, sse, Duration, HttpProvider,
 };
 use aw_agent_core::{
     Agent, AgentEvent, AgentOptions, OutputSchema, PrincipalId, StructuredAnswer, ToolEffect,
@@ -69,7 +68,8 @@ fn echo_agent(profile: config::Profile) -> aw::Result<Agent> {
     let http = HttpProvider::new(profile, Duration::from_secs(3))?;
     let mut policy = ToolPolicy::default();
     policy.permit_host(PrincipalId::new("local")?, "echo", &ToolEffect::Unknown)?;
-    Agent::builder(Arc::new(http), AgentOptions::new("work", "writer"))
+    Agent::builder()
+        .model(Arc::new(http), AgentOptions::new("work", "writer"))
         .tool_policy(policy)
         .tool(Echo)
         .build()
@@ -93,7 +93,7 @@ async fn ollama_rejects_incompatible_tool_history_before_started() -> aw::Result
     .await;
     let profile = config::Profile::for_endpoint(ProviderKind::Ollama, base);
     let mut agent = echo_agent(profile.clone())?;
-    let first = agent.prompt("echo", pending(), |_| Ok(())).await?;
+    let first = agent.prompt("echo").await?.into_record();
     assert_eq!(first.answer, "done");
     assert_eq!(first.tool_records.len(), 1);
     let actor = agent.actor().clone();
@@ -123,8 +123,10 @@ async fn ollama_rejects_incompatible_tool_history_before_started() -> aw::Result
     let no_tools = TurnOptions::default().with_generation(admitted);
     for request in [&no_tools, &options] {
         let result = agent
-            .generate(request.generate("answer"), pending(), |event| {
+            .generate(request.generate("answer"))
+            .on_event(|event| {
                 assert!(!matches!(event, AgentEvent::Started { .. }));
+                Ok(())
             })
             .await;
         assert!(result.is_err());
@@ -133,9 +135,9 @@ async fn ollama_rejects_incompatible_tool_history_before_started() -> aw::Result
 
     agent.reset()?;
     let turn = agent
-        .generate(options.generate("answer"), pending(), |_| {})
+        .generate(options.generate("answer"))
         .await?
-        .into_turn();
+        .into_record();
     assert_eq!(
         schema.answer(&turn),
         Some(StructuredAnswer::Validated(json!({"value":1})))
@@ -164,14 +166,10 @@ async fn responses_aggregate_refusal_suppresses_a_confirmed_call() -> aw::Result
     let (mut agent, rx) = super::metered_echo_agent(ProviderKind::OpenaiResponses, base)?;
     let schema = value_schema()?;
     let result = agent
-        .generate(
-            aw_agent_core::Generate::text("go").schema(&schema),
-            pending(),
-            |_| {},
-        )
+        .generate(aw_agent_core::Generate::text("go").schema(&schema))
         .await?;
     assert!(result.answer().is_none());
-    let turn = result.into_turn();
+    let turn = result.into_record();
     let (_, body) = requests[0].try_recv().unwrap();
     assert_eq!(body["tools"][0]["name"], "echo");
     assert_eq!(body["text"]["format"]["strict"], true);
@@ -208,10 +206,7 @@ async fn messages_schema_requires_tool_input_before_dispatch() -> aw::Result<()>
         ..Default::default()
     });
     options.output_schema = Some(value_schema()?);
-    let turn = agent
-        .generate(options.generate("go"), pending(), |_| {})
-        .await?
-        .into_turn();
+    let turn = agent.generate(options.generate("go")).await?.into_record();
     let (_, body) = requests[0].try_recv().unwrap();
     assert_eq!(body["tools"][0]["name"], "echo");
     assert_eq!(body["output_config"]["format"]["type"], "json_schema");
@@ -239,10 +234,7 @@ async fn empty_structured_answer_cannot_reuse_json_from_a_tool_round() -> aw::Re
         ..Default::default()
     });
     options.output_schema = Some(schema.clone());
-    let turn = agent
-        .generate(options.generate("go"), pending(), |_| {})
-        .await?
-        .into_turn();
+    let turn = agent.generate(options.generate("go")).await?.into_record();
     assert_eq!(turn.invocations.len(), 2);
     assert_eq!(turn.context_messages[1].content, progress);
     assert_eq!(turn.context_messages[2].content, "from-tool");
@@ -303,24 +295,18 @@ async fn native_schema_spans_tools_but_not_the_next_turn() -> aw::Result<()> {
             .is_err());
         profile.validate_model_options("writer", &options)?;
         let mut agent = echo_agent(profile)?;
-        let turn = agent
-            .generate(options.generate("go"), pending(), |_| {})
-            .await?
-            .into_turn();
+        let turn = agent.generate(options.generate("go")).await?.into_record();
         assert_eq!(
             schema.answer(&turn),
             Some(StructuredAnswer::Validated(json!({"value":1}))),
             "{kind:?}: {:?}",
             turn.error
         );
-        assert_eq!(
-            agent.prompt("next", pending(), |_| Ok(())).await?.answer,
-            "plain"
-        );
+        assert_eq!(agent.prompt("next").await?.into_record().answer, "plain");
         let refused = agent
-            .generate(options.generate("decline"), pending(), |_| {})
+            .generate(options.generate("decline"))
             .await?
-            .into_turn();
+            .into_record();
         assert_eq!(
             schema.answer(&refused),
             Some(StructuredAnswer::Refused),

@@ -1,6 +1,6 @@
 //! The real Agent loop, without network, storage or credentials.
 use aw_agent_core::*;
-use std::{future::pending, sync::Arc};
+use std::sync::Arc;
 
 struct ProgressThen(&'static str);
 
@@ -32,18 +32,21 @@ impl Provider for ProgressThen {
 #[tokio::test]
 async fn only_the_final_round_can_supply_an_answer() -> Result<()> {
     for last in ["", "finished"] {
-        let mut agent =
-            Agent::builder(Arc::new(ProgressThen(last)), AgentOptions::new("p", "m")).build()?;
+        let mut agent = Agent::builder()
+            .model(Arc::new(ProgressThen(last)), AgentOptions::new("p", "m"))
+            .build()?;
         let result = agent
-            .generate(Generate::text("go"), pending(), |event| {
+            .generate(Generate::text("go"))
+            .on_event(|event| {
                 assert!(!matches!(event, AgentEvent::Delta { .. }));
+                Ok(())
             })
             .await?;
-        assert_eq!(result.turn().invocations.len(), 2);
+        assert_eq!(result.record().invocations.len(), 2);
         // A no-effect denial does not emit the ordinary execution separator.
-        assert_eq!(result.turn().answer, format!("checking{last}"));
+        assert_eq!(result.record().answer, format!("checking{last}"));
         if last.is_empty() {
-            assert_eq!(result.turn().outcome, Outcome::Incomplete);
+            assert_eq!(result.record().outcome, Outcome::Incomplete);
             assert!(result.answer().is_none());
         } else {
             let mut parts = result.answer().unwrap().parts();
@@ -57,8 +60,9 @@ async fn only_the_final_round_can_supply_an_answer() -> Result<()> {
 #[tokio::test]
 async fn invalid_requests_never_enter_the_turn() -> Result<()> {
     use ContentType::{Binary, Image, Text};
-    let mut agent =
-        Agent::builder(Arc::new(ProgressThen("")), AgentOptions::new("p", "m")).build()?;
+    let mut agent = Agent::builder()
+        .model(Arc::new(ProgressThen("")), AgentOptions::new("p", "m"))
+        .build()?;
     assert!(OutputSpec::allow([Text]).require([Image]).is_err());
     for spec in [
         OutputSpec::allow([]),
@@ -66,17 +70,14 @@ async fn invalid_requests_never_enter_the_turn() -> Result<()> {
         OutputSpec::allow([Image]),
     ] {
         assert!(agent
-            .generate(Generate::text("go").output(spec), pending(), |_| panic!())
+            .generate(Generate::text("go").output(spec))
+            .on_event(|_| panic!())
             .await
             .is_err());
     }
     assert!(agent
-        .generate_from(
-            Default::default(),
-            Generate::text("go"),
-            pending(),
-            |_| panic!(),
-        )
+        .generate_from(Default::default(), Generate::text("go"))
+        .on_event(|_| panic!())
         .await
         .is_err());
     assert!(agent.turns().is_empty());
@@ -215,7 +216,7 @@ mod media {
                     Fragments::FalseRefusal => return Err(Error::BeforeDispatch("not sent")),
                     Fragments::Cancel => {
                         self.1.cancel();
-                        return pending().await;
+                        return std::future::pending().await;
                     }
                     _ => {}
                 }
@@ -260,12 +261,14 @@ mod media {
             options.max_output_bytes = pixel().bytes().len() + 4;
             options.retry.pre_dispatch_retries = 1;
             let stop = CancellationToken::new();
-            let mut agent =
-                Agent::builder(Arc::new(Interleaved(case, stop.clone())), options).build()?;
+            let mut agent = Agent::builder()
+                .model(Arc::new(Interleaved(case, stop.clone())), options)
+                .build()?;
             let result = agent
-                .generate(Generate::text("go").output(spec), stop.cancelled(), |_| {})
+                .generate(Generate::text("go").output(spec))
+                .cancel_when(stop.cancelled())
                 .await?;
-            let turn = result.turn();
+            let turn = result.record();
             assert_eq!(turn.invocations.len(), 1);
             if matches!(case, Complete) {
                 let parts = result.answer().unwrap().parts().collect::<Vec<_>>();
@@ -329,7 +332,9 @@ mod media {
     }
 
     fn agent() -> Result<Agent> {
-        Agent::builder(Arc::new(EchoParts), AgentOptions::new("p", "m")).build()
+        Agent::builder()
+            .model(Arc::new(EchoParts), AgentOptions::new("p", "m"))
+            .build()
     }
 
     #[tokio::test]
@@ -345,7 +350,7 @@ mod media {
         ];
         let spec = OutputSpec::allow([Text, Image]).require([Text, Image])?;
         let result = agent()?
-            .generate(Generate::new(&input).output(spec), pending(), |_| {})
+            .generate(Generate::new(&input).output(spec))
             .await?;
         let answer = result.answer().unwrap();
         let parts = answer.parts().collect::<Vec<_>>();
@@ -366,7 +371,7 @@ mod media {
                 assert!(std::ptr::eq(media.bytes(), image.bytes()));
             }
         }
-        assert_eq!(result.turn().answer, "héllo!");
+        assert_eq!(result.record().answer, "héllo!");
         Ok(())
     }
 
@@ -378,11 +383,9 @@ mod media {
         };
         let mut host = agent()?;
         let image = OutputSpec::allow([Image]);
-        let result = host
-            .generate(options.generate("").output(image), pending(), |_| {})
-            .await?;
-        assert_eq!(result.turn().outcome, Outcome::Completed);
-        assert!(result.turn().answer.is_empty());
+        let result = host.generate(options.generate("").output(image)).await?;
+        assert_eq!(result.record().outcome, Outcome::Completed);
+        assert!(result.record().answer.is_empty());
         assert!(matches!(
             result.answer().unwrap().parts().next(),
             Some(Part::Media(_))
@@ -392,13 +395,11 @@ mod media {
             .contains(&aw_agent_kernel::turn::Event::TextCompleted));
 
         let both = OutputSpec::allow([Image, Text]).require([Image, Text])?;
-        let result = agent()?
-            .generate(options.generate("").output(both), pending(), |_| {})
-            .await?;
-        assert_eq!(result.turn().outcome, Outcome::Incomplete);
+        let result = agent()?.generate(options.generate("").output(both)).await?;
+        assert_eq!(result.record().outcome, Outcome::Incomplete);
         assert!(result.answer().is_none());
         let result = agent()?
-            .generate(options.generate("prefix").output(both), pending(), |_| {})
+            .generate(options.generate("prefix").output(both))
             .await?;
         let parts = result.answer().unwrap().parts().collect::<Vec<_>>();
         assert!(matches!(
@@ -415,25 +416,20 @@ mod media {
         let input = [Part::media(&media)];
         let mut limits = AgentOptions::new("p", "m");
         limits.max_output_bytes = media.bytes().len() - 1;
-        let small = Agent::builder(Arc::new(EchoParts), limits).build()?;
+        let small = Agent::builder()
+            .model(Arc::new(EchoParts), limits)
+            .build()?;
         for (mut host, spec) in [(agent()?, OutputSpec::default()), (small, image)] {
-            let result = host
-                .generate(Generate::new(&input).output(spec), pending(), |_| {})
-                .await?;
-            assert_eq!(result.turn().outcome, Outcome::Failed);
+            let result = host.generate(Generate::new(&input).output(spec)).await?;
+            assert_eq!(result.record().outcome, Outcome::Failed);
             assert!(result.answer().is_none());
-            let receipt = &result.turn().invocations[0];
+            let receipt = &result.record().invocations[0];
             assert_eq!(receipt.outcome, "stream_rejected");
             assert_eq!(receipt.meta.as_ref().unwrap().usage.output_tokens, Some(2));
         }
         assert!(agent()?
-            .generate(
-                Generate::new(&input)
-                    .output(image)
-                    .deliver(&mut |_| panic!()),
-                pending(),
-                |_| panic!(),
-            )
+            .generate(Generate::new(&input).output(image))
+            .on_output(|_| panic!())
             .await
             .is_err());
         Ok(())
@@ -454,7 +450,7 @@ mod media {
         let input = [Part::media(&audio), Part::Text("next"), Part::media(&video)];
         let spec = OutputSpec::allow([Audio, Text, Video]).require([Audio, Video])?;
         let result = agent()?
-            .generate(Generate::new(&input).output(spec), pending(), |_| {})
+            .generate(Generate::new(&input).output(spec))
             .await?;
         assert!(result
             .answer()

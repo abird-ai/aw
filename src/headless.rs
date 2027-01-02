@@ -2,7 +2,7 @@
 //! the ONE hosted Agent. No provider/tool/Session implementation lives here.
 //! The adapter never serializes provider-private continuation, auth headers,
 //! credential stores or mutable source grants.
-use aw_agent_core::{AgentEvent, CancellationToken, Error, Outcome, Result, Turn};
+use aw_agent_core::{AgentEvent, CancellationToken, Error, Outcome, Result, TurnRecord as Turn};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{

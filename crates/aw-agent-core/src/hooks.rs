@@ -1,6 +1,7 @@
 //! Nonblocking typed hook *service* over Runtime/Message, not another
 //! authority engine. An asynchronous hook returns Defer and the host later
 //! resumes its one-shot continuation; callbacks themselves must not block.
+mod typed;
 use crate::extension::{Hook, HookContext, HookEvent};
 use crate::{Error, Result};
 use aw_agent_kernel::{
@@ -15,6 +16,11 @@ use std::sync::{
     Arc,
 };
 use std::{panic::AssertUnwindSafe, time::Duration};
+pub use typed::{
+    approval, child, context, input, media, model, step, tool, turn, BatchFinished, Before, Change,
+    Compaction, Gate, Hooks, On, Review,
+};
+pub(crate) use typed::{Fact, Release};
 
 /// The ONLY authority that can mint and resume a deferred hosted Agent
 /// callback. The owner is the same HostRuntime as Actor/Message/Envelope;

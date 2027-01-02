@@ -11,8 +11,8 @@ use std::sync::Arc;
 /// Terminal value for a Turn submitted with a caller-selected answer schema.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "status", content = "value", rename_all = "snake_case")]
-pub enum StructuredAnswer {
-    Validated(Value),
+pub enum StructuredAnswer<T = Value> {
+    Validated(T),
     Refused,
     Incomplete,
     Invalid,
@@ -24,7 +24,73 @@ pub struct OutputSchema {
     validator: Arc<jsonschema::Validator>,
 }
 
+/// Checked answer contract and local decoder. No second model call.
+#[derive(Debug)]
+pub struct TypedSchema<T> {
+    schema: OutputSchema,
+    marker: std::marker::PhantomData<fn() -> T>,
+}
+impl<T> std::ops::Deref for TypedSchema<T> {
+    type Target = OutputSchema;
+    fn deref(&self) -> &OutputSchema {
+        &self.schema
+    }
+}
+impl<T: serde::de::DeserializeOwned> TypedSchema<T> {
+    pub fn decode(&self, turn: &crate::Turn) -> Result<Option<StructuredAnswer<T>>> {
+        if !turn.schema.as_ref().is_some_and(|bound| {
+            Arc::ptr_eq(&bound.schema, &self.schema.schema)
+                || bound.schema() == self.schema.schema()
+        }) {
+            return Err(Error::Conflict(
+                "answer contract differs from submitted schema",
+            ));
+        }
+        if let Some(answer) = turn.answer() {
+            let text = answer
+                .text()
+                .ok_or(Error::Protocol("structured answer must be text"))?;
+            // Settlement validated these exact bytes. Never decode progress.
+            let value = serde_json::from_str(text)
+                .map_err(|_| Error::Protocol("answer does not match local type"))?;
+            return Ok(Some(StructuredAnswer::Validated(value)));
+        }
+        if turn.withheld_invalid {
+            return Ok(Some(StructuredAnswer::Invalid));
+        }
+        Ok(match self.schema.answer(turn.record()) {
+            Some(StructuredAnswer::Refused) => Some(StructuredAnswer::Refused),
+            Some(StructuredAnswer::Incomplete) => Some(StructuredAnswer::Incomplete),
+            Some(StructuredAnswer::Invalid) => Some(StructuredAnswer::Invalid),
+            _ => None,
+        })
+    }
+}
+
 impl OutputSchema {
+    pub fn typed<T: serde::de::DeserializeOwned>(self) -> TypedSchema<T> {
+        TypedSchema {
+            schema: self,
+            marker: std::marker::PhantomData,
+        }
+    }
+
+    /// Use the same closed, portable schema subset as from_slice.
+    #[cfg(feature = "typed")]
+    pub fn of<T: schemars::JsonSchema + serde::de::DeserializeOwned>() -> Result<TypedSchema<T>> {
+        let mut settings = schemars::generate::SchemaSettings::draft2020_12();
+        settings.meta_schema = None;
+        settings.inline_subschemas = true;
+        let schema = settings.into_generator().into_root_schema_for::<T>();
+        let bytes = serde_json::to_vec(&schema)
+            .map_err(|_| Error::Protocol("cannot encode answer schema"))?;
+        Ok(Self::from_slice(&bytes)?.typed())
+    }
+
+    pub(crate) fn accepts(&self, value: &Value) -> bool {
+        self.validator.is_valid(value)
+    }
+
     pub const MAX_BYTES: usize = 64 * 1024;
 
     /// Closed object schemas with required properties, arrays, scalar types, enums

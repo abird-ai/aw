@@ -1077,7 +1077,7 @@ impl ChildLease {
         agent: &mut Agent,
         selected: &ProviderSelection,
         cancel: CancellationToken,
-    ) -> Result<aw_agent_core::Turn> {
+    ) -> Result<aw_agent_core::TurnRecord> {
         match &self.driver {
             ChildDriver::Participant(owner) => {
                 owner
@@ -1086,14 +1086,9 @@ impl ChildLease {
             }
             ChildDriver::Owner(controller, task) => {
                 controller
-                    .run_once_verified_selected_with_cancel(
-                        agent,
-                        selected,
-                        cancel,
-                        &|message, turn| task.verify(self.parent, self.key, message, turn),
-                        |_| Ok(()),
-                    )
-                    .await?
+                    .drive(agent, Some(selected), &|message, turn| task.verify(self.parent, self.key, message, turn))
+                    .cancel_on(&cancel)
+                    .run_next().await?.map(aw_agent_core::Turn::into_record)
             }
         }
         .ok_or(Error::Conflict(

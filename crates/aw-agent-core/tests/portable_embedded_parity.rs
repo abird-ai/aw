@@ -13,12 +13,9 @@ use aw_agent_core::{
 };
 use aw_agent_kernel::{capability::SourceKind, turn::Event};
 use serde_json::{json, Value};
-use std::{
-    future::pending,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 
 #[derive(Default)]
@@ -148,7 +145,8 @@ impl TurnJournal for JournalFixture {
 }
 fn agent(proof: Arc<Proof>, fail_receipt: bool) -> Agent {
     let provider = Arc::new(ProviderFixture(proof.clone()));
-    let mut agent = Agent::builder(provider, AgentOptions::new("model-account", "fixture"))
+    let mut agent = Agent::builder()
+        .model(provider, AgentOptions::new("model-account", "fixture"))
         .build()
         .unwrap();
     let origin = ToolSource::new(SourceKind::Extension, "device-mcp", 42).unwrap();
@@ -175,9 +173,10 @@ async fn hosted_and_no_std_embedded_emit_identical_real_turn_transitions() {
     let mut hosted = agent(proof.clone(), false);
     assert!(hosted.portable_trace().is_empty());
     let result = hosted
-        .prompt("Please echo device", pending(), |_| Ok(()))
+        .prompt("Please echo device")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(result.outcome, Outcome::Completed);
     assert_eq!(result.answer, "turn finished");
     assert_eq!(proof.effects.load(Ordering::SeqCst), 1);
@@ -221,19 +220,17 @@ async fn failed_durable_receipt_prevents_replay_in_hosted_shared_kernel() {
     let proof = Arc::new(Proof::default());
     let mut hosted = agent(proof.clone(), true);
     let first = hosted
-        .prompt("Please echo device", pending(), |_| Ok(()))
+        .prompt("Please echo device")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(first.outcome, Outcome::Failed);
     assert!(first.needs_reconciliation);
     assert!(hosted.needs_reconciliation());
     assert!(hosted.portable_trace().contains(&Event::Blocked));
     assert_eq!(proof.effects.load(Ordering::SeqCst), 1);
     let before = proof.provider_calls.load(Ordering::SeqCst);
-    assert!(hosted
-        .prompt("retry forbidden", pending(), |_| Ok(()))
-        .await
-        .is_err());
+    assert!(hosted.prompt("retry forbidden").await.is_err());
     assert_eq!(proof.effects.load(Ordering::SeqCst), 1);
     assert_eq!(proof.provider_calls.load(Ordering::SeqCst), before);
 }

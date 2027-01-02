@@ -1,12 +1,11 @@
 # aw-store
 
-Optional SQLite host crate for `aw-agent-core`'s journal interface. The headless core does not depend on this crate. Nodes are immutable; receipts precede effects. History never restores provider credentials or grants. See [SDK](../../.agents/docs/SDK.md) and [State](../../.agents/docs/STATE.md).
+Choose a backend explicitly. SQLite is the local default. Disable default
+features for a JSONL-only or contract-only SDK. No automatic backend
+selection, migration or network connection.
 
-## SQLite schema v81
-
-- The owner initializes a fresh Store from [schema.sql](schema.sql), the sole schema source. Existing databases require AW's unchanged SQLite `application_id` and `user_version = 81`. All older schemas are refused; there is no in-place migration.
-- Owner/service holds `owner.lock` exclusively. Explicit trusted-local direct peers share the lock only with one another and require an existing current Store. They cannot initialize or restore it.
-
-## Historical: Phase 10 / source 0.11.0
-
-Schema 2 introduced pinned plans, summary operations/artifacts, additive/compact/one-shot application, source-read releases, dependency propagation and export controls. [Context implementation](../../.agents/docs/CONTEXT-FLOW-IMPLEMENTATION.md).
+- [SQLite](../aw-store-sqlite/README.md): local owner, unchanged v81 format.
+- [JSONL](../aw-store-jsonl/src/lib.rs): lightweight single-owner sessions.
+- [PostgreSQL](../aw-store-postgres/README.md): native transactions on provisioned application data.
+- [Shared contracts](../aw-store-api/src/lib.rs): capabilities are not grants.
+- [Session SDK](../../.agents/docs/SDK.md): managed execution and history.

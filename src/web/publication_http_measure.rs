@@ -78,7 +78,7 @@ async fn shipping_session_http_sse_publication_measurement() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    let agent = Agent::builder(
+    let agent = Agent::builder().model(
         Arc::new(Echo(calls.clone())),
         AgentOptions::new("fixture", "test-model"),
     ).build().unwrap();

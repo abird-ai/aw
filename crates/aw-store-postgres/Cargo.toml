@@ -1,0 +1,21 @@
+[package]
+name = "aw-store-postgres"
+version = "0.17.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+license = "MIT"
+description = "Native asynchronous access to application-owned PostgreSQL Session data"
+
+[dependencies]
+aw-agent-core = { path = "../aw-agent-core", version = "=0.17.0" }
+aw-store-api = { path = "../aw-store-api", version = "=0.17.0" }
+deadpool-postgres = "=0.14.1"
+tokio-postgres = "=0.7.17"
+tokio = { version = "=1.48.0", default-features = false, features = ["time", "rt"] }
+serde_json = { workspace = true }
+serde = { workspace = true }
+getrandom = "=0.3.4"
+
+[lints.rust]
+unsafe_code = "forbid"

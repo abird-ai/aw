@@ -1,10 +1,7 @@
 use aw_agent_core::*;
-use std::{
-    future::pending,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 struct MemoryJournal {
     fail: &'static str,
@@ -72,12 +69,13 @@ fn setup(fail: &'static str) -> (Agent, Arc<AtomicUsize>, Arc<MemoryJournal>) {
         fail,
         events: Mutex::new(vec![]),
     });
-    let mut a = Agent::builder(
-        Arc::new(Echo(calls.clone())),
-        AgentOptions::new("fixture", "model"),
-    )
-    .build()
-    .unwrap();
+    let mut a = Agent::builder()
+        .model(
+            Arc::new(Echo(calls.clone())),
+            AgentOptions::new("fixture", "model"),
+        )
+        .build()
+        .unwrap();
     a.load_history(HistoryState::default(), Some(j.clone()))
         .unwrap();
     (a, calls, j)
@@ -85,14 +83,16 @@ fn setup(fail: &'static str) -> (Agent, Arc<AtomicUsize>, Arc<MemoryJournal>) {
 #[tokio::test]
 async fn durable_order_precedes_provider_and_final_observer() {
     let (mut a, c, j) = setup("");
-    a.prompt("hi", pending::<()>(), |e| {
-        if matches!(e, AgentEvent::Finished { .. }) {
-            assert_eq!(j.events.lock().unwrap().last(), Some(&"finish"));
-        }
-        Ok(())
-    })
-    .await
-    .unwrap();
+    a.prompt("hi")
+        .on_output(|e| {
+            if matches!(e, AgentEvent::Finished { .. }) {
+                assert_eq!(j.events.lock().unwrap().last(), Some(&"finish"));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .into_record();
     assert_eq!(c.load(Ordering::SeqCst), 1);
     assert_eq!(
         *j.events.lock().unwrap(),
@@ -108,30 +108,24 @@ async fn durable_order_precedes_provider_and_final_observer() {
 #[tokio::test]
 async fn begin_error_prevents_provider() {
     let (mut a, c, _) = setup("begin");
-    assert!(a.prompt("hi", pending::<()>(), |_| Ok(())).await.is_err());
+    assert!(a.prompt("hi").await.is_err());
     assert_eq!(c.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
 async fn invocation_intent_failure_prevents_model_dispatch() {
     let (mut a, c, _) = setup("invocation_start");
-    let t = a.prompt("hi", pending::<()>(), |_| Ok(())).await.unwrap();
+    let t = a.prompt("hi").await.unwrap().into_record();
     assert_eq!(t.outcome, Outcome::Failed);
     assert_eq!(c.load(Ordering::SeqCst), 0);
-    assert!(a
-        .prompt("again", pending::<()>(), |_| Ok(()))
-        .await
-        .is_err());
+    assert!(a.prompt("again").await.is_err());
 }
 #[tokio::test]
 async fn final_write_failure_blocks_retries_and_acknowledgement() {
     let (mut a, c, _) = setup("finish");
-    assert!(a.prompt("hi", pending::<()>(), |_| Ok(())).await.is_err());
+    assert!(a.prompt("hi").await.is_err());
     assert!(a.turns().is_empty());
     assert!(a.needs_reconciliation());
-    assert!(a
-        .prompt("again", pending::<()>(), |_| Ok(()))
-        .await
-        .is_err());
+    assert!(a.prompt("again").await.is_err());
     assert!(a.acknowledge_reconciliation("inspected").await.is_err());
     assert_eq!(c.load(Ordering::SeqCst), 1);
 }
@@ -139,7 +133,8 @@ async fn final_write_failure_blocks_retries_and_acknowledgement() {
 async fn started_observer_error_is_durably_settled_without_inference() {
     let (mut a, c, j) = setup("");
     let t = a
-        .prompt("hi", pending::<()>(), |e| {
+        .prompt("hi")
+        .on_output(|e| {
             if matches!(e, AgentEvent::Started { .. }) {
                 Err(Error::Protocol("observer refused"))
             } else {
@@ -147,7 +142,8 @@ async fn started_observer_error_is_durably_settled_without_inference() {
             }
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(t.outcome, Outcome::Failed);
     assert_eq!(c.load(Ordering::SeqCst), 0);
     assert_eq!(*j.events.lock().unwrap(), vec!["begin", "finish"]);
@@ -172,7 +168,7 @@ fn restore_rejects_invalid_next_id() {
 #[tokio::test]
 async fn restore_refuses_hidden_provider_continuations() {
     let (mut a, _, _) = setup("");
-    a.prompt("hi", pending::<()>(), |_| Ok(())).await.unwrap();
+    a.prompt("hi").await.unwrap().into_record();
     let mut state = a.history_state();
     state.turns[0].context_messages[0].provider_context = Some("not portable".into());
     assert!(a.load_history(state, None).is_err());
@@ -229,13 +225,14 @@ fn refused_scope_replacement_keeps_original_journal_scope_and_history() {
         refuse: AtomicBool::new(false),
         calls: Mutex::new(Vec::new()),
     });
-    let mut agent = Agent::builder(
-        Arc::new(Echo(Arc::new(AtomicUsize::new(0)))),
-        AgentOptions::new("scope-fixture", "model"),
-    )
-    .scope_lifecycle(gate.clone())
-    .build()
-    .unwrap();
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(Echo(Arc::new(AtomicUsize::new(0)))),
+            AgentOptions::new("scope-fixture", "model"),
+        )
+        .scope_lifecycle(gate.clone())
+        .build()
+        .unwrap();
     let a = InvocationScope {
         session_id: "session-a".into(),
         branch_id: "main".into(),
@@ -295,14 +292,15 @@ fn refused_scope_replacement_keeps_original_journal_scope_and_history() {
 #[tokio::test]
 async fn history_load_preserves_current_account_and_grants() {
     let (mut a, _, _) = setup("");
-    a.prompt("hi", pending::<()>(), |_| Ok(())).await.unwrap();
+    a.prompt("hi").await.unwrap().into_record();
     let h = a.history_state();
-    let mut other = Agent::builder(
-        Arc::new(Echo(Arc::new(AtomicUsize::new(0)))),
-        AgentOptions::new("new-account", "new-model"),
-    )
-    .build()
-    .unwrap();
+    let mut other = Agent::builder()
+        .model(
+            Arc::new(Echo(Arc::new(AtomicUsize::new(0)))),
+            AgentOptions::new("new-account", "new-model"),
+        )
+        .build()
+        .unwrap();
     other.load_history(h, None).unwrap();
     assert_eq!(other.default_identity().unwrap().account_id, "new-account");
     assert!(other.tool_specs().is_empty());
@@ -399,23 +397,22 @@ async fn aw_p6_10f_failed_original_tool_intent_append_does_not_enter_os_effect_o
             &ToolEffect::Write,
         )
         .unwrap();
-    let mut agent = Agent::builder(
-        Arc::new(ProposeOriginalWrite(paid_calls.clone())),
-        AgentOptions::new("journal-intent-fault", "model"),
-    )
-    .tool_policy(policy)
-    .tool(RevokedAfterWrite {
-        available,
-        executions: executions.clone(),
-    })
-    .build()
-    .unwrap();
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(ProposeOriginalWrite(paid_calls.clone())),
+            AgentOptions::new("journal-intent-fault", "model"),
+        )
+        .tool_policy(policy)
+        .tool(RevokedAfterWrite {
+            available,
+            executions: executions.clone(),
+        })
+        .build()
+        .unwrap();
     agent
         .load_history(HistoryState::default(), Some(journal.clone()))
         .unwrap();
-    let _ = agent
-        .prompt("Write after durable start", pending::<()>(), |_| Ok(()))
-        .await;
+    let _ = agent.prompt("Write after durable start").await;
     assert_eq!(
         paid_calls.load(Ordering::SeqCst),
         1,
@@ -433,9 +430,7 @@ async fn aw_p6_10f_failed_original_tool_intent_append_does_not_enter_os_effect_o
         "failed durable original intent is not a retry permit"
     );
     assert!(agent
-        .prompt("never replay uncertain proposal", pending::<()>(), |_| Ok(
-            ()
-        ))
+        .prompt("never replay uncertain proposal")
         .await
         .is_err());
     assert_eq!(paid_calls.load(Ordering::SeqCst), 1);
@@ -460,24 +455,26 @@ async fn aw_p6_10f_write_source_revoked_after_effect_preserves_receipt_but_block
             &ToolEffect::Write,
         )
         .unwrap();
-    let mut agent = Agent::builder(
-        Arc::new(ProposeOriginalWrite(paid_calls.clone())),
-        AgentOptions::new("source-race", "model"),
-    )
-    .tool_policy(policy)
-    .tool(RevokedAfterWrite {
-        available: available.clone(),
-        executions: executions.clone(),
-    })
-    .build()
-    .unwrap();
+    let mut agent = Agent::builder()
+        .model(
+            Arc::new(ProposeOriginalWrite(paid_calls.clone())),
+            AgentOptions::new("source-race", "model"),
+        )
+        .tool_policy(policy)
+        .tool(RevokedAfterWrite {
+            available: available.clone(),
+            executions: executions.clone(),
+        })
+        .build()
+        .unwrap();
     agent
         .load_history(HistoryState::default(), Some(journal.clone()))
         .unwrap();
     let result = agent
-        .prompt("perform one authorized Write", pending::<()>(), |_| Ok(()))
+        .prompt("perform one authorized Write")
         .await
-        .unwrap();
+        .unwrap()
+        .into_record();
     assert_eq!(paid_calls.load(Ordering::SeqCst), 1);
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert!(!available.load(Ordering::SeqCst));
@@ -511,10 +508,7 @@ async fn aw_p6_10f_write_source_revoked_after_effect_preserves_receipt_but_block
         agent.needs_reconciliation(),
         "already-executed Write still needs inspection on failed Turn"
     );
-    assert!(agent
-        .prompt("do not retry this Write", pending::<()>(), |_| Ok(()))
-        .await
-        .is_err());
+    assert!(agent.prompt("do not retry this Write").await.is_err());
     assert_eq!(
         paid_calls.load(Ordering::SeqCst),
         1,

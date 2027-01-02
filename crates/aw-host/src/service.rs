@@ -26,6 +26,9 @@ use aw_extensions::{ProcessAgentView, ProcessViewRequest};
 use aw_store::SessionStore;
 use aw_tools::execution_ref::ExecutionRef;
 
+mod collaborator;
+pub use aw_store::ChildDelivery;
+pub use collaborator::Collaborator;
 pub mod control;
 pub mod erasure;
 pub mod events;

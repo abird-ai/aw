@@ -11,6 +11,8 @@ publish = false
 [features]
 default = []
 structured-output = ["dep:jsonschema"]
+typed = ["structured-output", "dep:schemars"]
+realtime = ["prompt-media"]
 prompt-media = ["prompt-image", "aw-tools/prompt-media"]
 prompt-image = ["dep:aw-tools"]
 native-ui = ["dep:aw-ui-extension"]
@@ -27,6 +29,7 @@ aw-ui-extension = { version = "=0.17.0", path = "../aw-ui-extension", optional =
 aw-agent-kernel = { version = "=0.17.0", path = "../aw-agent-kernel" }
 sha2 = "=0.10.9"
 aw-routing = { version = "=0.17.0", path = "../aw-routing", optional = true }
+schemars = { version = "=1.2.2", optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 serde_json = { workspace = true }

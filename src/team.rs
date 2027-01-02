@@ -439,7 +439,7 @@ pub(crate) fn run_command(command: Command) -> Result<u8> {
                     let (descriptor,provider,delegated)=providers.remove(&member.default_account).ok_or(Error::Denied("default unavailable"))?;
                     let mut options=AgentOptions::new(member.default_account.clone(),member.default_model.clone());
                     options.system_prompt=SYSTEM.into();options.request_timeout=Duration::from_secs(prepared.config.timeout_seconds);
-                    let builder=Agent::builder(provider,options);
+                    let builder=Agent::builder().model(provider,options);
                     let mut agent = if delegated {
                         builder.delegated_account(descriptor, actor.clone(), "local")
                     } else {

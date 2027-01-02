@@ -1,6 +1,6 @@
 //! Example transport only. This does not authenticate users or call a real LLM.
 use aw_agent_core::*;
-use std::{collections::BTreeSet, future::pending, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc};
 struct Fixture(&'static str);
 impl Provider for Fixture {
     fn invoke<'a>(&'a self, _: ModelCall<'a>, out: &'a mut ModelOutput<'_>) -> ModelFuture<'a> {
@@ -52,11 +52,12 @@ async fn main() -> Result<()> {
         },
         Arc::new(Fixture("[fixture] Shared account response")),
     )?;
-    let mut conversation = Agent::builder(
-        Arc::new(Fixture("unused")),
-        AgentOptions::new("default", "fixture"),
-    )
-    .build()?;
+    let mut conversation = Agent::builder()
+        .model(
+            Arc::new(Fixture("unused")),
+            AgentOptions::new("default", "fixture"),
+        )
+        .build()?;
     for (actor, account) in [
         (&alice, "alice-account"),
         (&bob, "bob-account"),
@@ -64,15 +65,11 @@ async fn main() -> Result<()> {
     ] {
         let selected = accounts.select(actor, account, "fixture")?;
         let turn = conversation
-            .generate(
-                Generate::text("Continue this shared thread.").using(&selected),
-                pending(),
-                |_| {},
-            )
+            .generate(Generate::text("Continue this shared thread.").using(&selected))
             .await?;
         println!(
             "{}",
-            serde_json::to_string(&turn.turn().invocations)
+            serde_json::to_string(&turn.record().invocations)
                 .map_err(|_| Error::Protocol("example serialization"))?
         );
     }

@@ -7,7 +7,7 @@ use crate::{
 };
 use crate::{
     Error, InvocationIdentity, InvocationRecord, Message, PrincipalId, Result, ToolCall,
-    ToolEffect, ToolRecord, ToolSource, ToolStatus, Turn,
+    ToolEffect, ToolRecord, ToolSource, ToolStatus, TurnRecord as Turn,
 };
 use aw_agent_kernel::capability::{Source, SourceKind};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use std::{future::Future, pin::Pin};
 
 pub mod exchange;
 pub use exchange::{
-    ClaimedExchange, ExchangeBinding, ExchangeJournal, ExchangeRef, ExchangeStatus, Successor,
+    Checkpoint, ClaimedExchange, CompletedReads, ExchangeBinding, ExchangeJournal, ExchangeStatus,
 };
 
 pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -221,6 +221,38 @@ pub struct ModelInvocationAdmission {
 }
 
 impl ModelInvocationAdmission {
+    pub(crate) fn for_attempt(
+        id: u64,
+        ordinal: u32,
+        identity: &InvocationIdentity,
+        segment: &AuthoritySegment,
+        declarations: ToolDeclarationEvidence,
+    ) -> Result<Self> {
+        let identity_bytes = serde_json::to_vec(identity)
+            .map_err(|_| Error::Protocol("cannot encode provider admission identity"))?;
+        let mut hash = Sha256::new();
+        hash.update(b"aw-model-invocation-admission-v2\0");
+        hash.update(id.to_be_bytes());
+        hash.update(ordinal.to_be_bytes());
+        hash.update(segment.ordinal.to_be_bytes());
+        hash.update(segment.fingerprint);
+        hash.update((identity_bytes.len() as u64).to_be_bytes());
+        hash.update(identity_bytes);
+        hash.update(declarations.version.to_be_bytes());
+        hash.update(declarations.count.to_be_bytes());
+        hash.update(declarations.sha256);
+        let admission = Self {
+            ordinal,
+            invocation_id: format!("mi_{:x}", hash.finalize()),
+            authority_segment: segment.ordinal,
+            authority_fingerprint: segment.fingerprint,
+            identity: identity.clone(),
+            tool_declarations: Some(declarations),
+        };
+        admission.validate()?;
+        Ok(admission)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.ordinal == 0
             || self.ordinal > crate::MAX_PROVIDER_ATTEMPTS_PER_TURN
@@ -1060,6 +1092,7 @@ impl<'a> ContextCheck<'a> {
 #[derive(Clone, Debug)]
 pub struct InvocationStart {
     pub(crate) exchange: Option<Box<ExchangeBinding>>,
+    pub(crate) managed_admission: Option<Box<ModelInvocationAdmission>>,
     ordinal: u32,
     identity: InvocationIdentity,
     tool_declarations: Option<ToolDeclarationEvidence>,
@@ -1068,6 +1101,12 @@ pub struct InvocationStart {
 }
 
 impl InvocationStart {
+    /// Only on a managed checkpoint successor. Record immediately before
+    /// InvocationStarted, in the same transaction that consumes the claim.
+    pub fn managed_admission(&self) -> Option<&ModelInvocationAdmission> {
+        self.managed_admission.as_deref()
+    }
+
     pub fn exchange(&self) -> Option<&ExchangeBinding> {
         self.exchange.as_deref()
     }
@@ -1089,6 +1128,7 @@ impl InvocationStart {
             retry_projection: None,
             opening_retry: false,
             exchange: None,
+            managed_admission: None,
         })
     }
 
@@ -1241,8 +1281,9 @@ impl RequestBinding {
 /// records. Dropped futures/panics leave started records for explicit recovery;
 /// replaying journal data must NEVER invoke providers or tools.
 pub trait TurnJournal: Send + Sync {
-    /// Opt in only if start_invocation atomically consumes every exchange
-    /// binding and settlement invalidates open seals. Never infer support.
+    /// Opt in only if each start (including start_planned_invocation) atomically
+    /// consumes the exact binding, records any managed admission and reservation,
+    /// and settlement invalidates open checkpoints. Never infer support.
     fn exchanges(&self) -> Option<&dyn ExchangeJournal> {
         None
     }

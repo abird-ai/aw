@@ -1,7 +1,10 @@
 //! One headless execution path for CLI/web/embedded clients. No HTTP, TTY,
 //! filesystem or subprocess implementation is in this crate.
 use crate::{
-    conversation::InvocationRecord, retry::RetryPolicy, tool::kernel_effect as portable_effect, *,
+    conversation::{InvocationRecord, Turn},
+    retry::RetryPolicy,
+    tool::kernel_effect as portable_effect,
+    *,
 };
 use aw_agent_kernel::{
     capability::Effect as PortableEffect,
@@ -12,6 +15,15 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 
 mod authored_read;
 mod drive;
+pub(crate) mod specialist;
+mod submission;
+#[cfg(feature = "structured-output")]
+pub use specialist::SpecialistAnswer;
+pub use specialist::{
+    AcceptedInput, Agents, BackgroundInput, Delegation, DelegationProgress, DelegationStage,
+    Specialist, SubmissionRef,
+};
+pub use submission::Submission;
 pub(crate) mod exchange;
 mod services;
 pub(crate) use drive::Driver;
@@ -163,10 +175,26 @@ pub enum AgentEvent {
         message: String,
     },
 }
+/// Choose either an existing authorized selection or an explicit provider and model.
+pub struct AgentSetup;
+
+impl AgentSetup {
+    pub fn provider(self, selected: ProviderSelection) -> AgentBuilder {
+        let id = selected.identity();
+        let options = AgentOptions::new(&id.account_id, &id.model);
+        Agent::builder_from_selection(selected, options)
+    }
+
+    pub fn model(self, provider: Arc<dyn Provider>, options: AgentOptions) -> AgentBuilder {
+        AgentBuilder::new(provider, options)
+    }
+}
+
 pub struct AgentBuilder {
     provider: Arc<dyn Provider>,
     options: AgentOptions,
     hooks: Vec<Arc<dyn Hook>>,
+    release: Option<Arc<crate::hooks::Release>>,
     context_program: Option<Arc<dyn ContextProgram>>,
     tools: Vec<(Arc<dyn Tool>, Option<ComponentVersion>)>,
     tool_policy: ToolPolicy,
@@ -180,6 +208,36 @@ pub struct AgentBuilder {
     selected_parent: Option<(ProviderSelection, Option<PrincipalId>)>,
 }
 impl AgentBuilder {
+    fn new(provider: Arc<dyn Provider>, options: AgentOptions) -> AgentBuilder {
+        AgentBuilder {
+            provider,
+            options,
+            hooks: Vec::new(),
+            release: None,
+            context_program: None,
+            tools: Vec::new(),
+            tool_policy: ToolPolicy::default(),
+            binding_authority: crate::tool::ToolBindingAuthority::default(),
+            scope_lifecycles: Vec::new(),
+            tool_policy_lifecycles: Vec::new(),
+            round_policy: None,
+            revision_policy: None,
+            account: None,
+            delegated_default: false,
+            selected_parent: None,
+        }
+    }
+
+    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.options.system_prompt = instructions.into();
+        self
+    }
+
+    /// Register trusted native Tools. This does not grant access to them.
+    pub fn tools<T: Tool + 'static>(self, tools: impl IntoIterator<Item = T>) -> Self {
+        tools.into_iter().fold(self, Self::tool)
+    }
+
     /// Fix one trusted native pending-context program for this Agent lifetime.
     /// Construction validates scope without evaluating project or creating authority.
     pub fn context_program(self, program: impl ContextProgram + 'static) -> Self {
@@ -188,6 +246,16 @@ impl AgentBuilder {
     pub fn shared_context_program(mut self, program: Arc<dyn ContextProgram>) -> Self {
         self.context_program = Some(program);
         self
+    }
+    /// Install trusted selectors as ordinary gates and released-fact observers.
+    pub fn hooks(mut self, hooks: crate::Hooks) -> Result<Self> {
+        hooks.validate()?;
+        if self.release.is_some() {
+            return Err(Error::Conflict("lifecycle handlers already installed"));
+        }
+        self.hooks.extend(hooks.gates);
+        self.release = hooks.release.shared();
+        Ok(self)
     }
     pub fn hook(self, hook: impl Hook + 'static) -> Self {
         self.shared_hook(Arc::new(hook))
@@ -279,6 +347,9 @@ impl AgentBuilder {
         self.options.validate()?;
         self.tool_policy.validate()?;
         crate::extension::validate_hooks(&self.hooks)?;
+        if let Some(release) = &self.release {
+            release.check_count(self.hooks.len())?;
+        }
         let mut tools = ToolRegistry::default();
         for (tool, version) in self.tools {
             tools.register_with_name(tool, ToolSource::trusted_host(), version)?;
@@ -350,6 +421,8 @@ impl AgentBuilder {
         let binding_authority = self.binding_authority.clone();
         binding_authority.publish(&tools, &self.tool_policy)?;
         Ok(Agent {
+            lineage: None,
+            delegation_events: None,
             executor: None,
             residence: resident::Slot::Idle,
             compaction: Default::default(),
@@ -357,6 +430,7 @@ impl AgentBuilder {
             provider,
             options: self.options,
             hooks: self.hooks,
+            release: self.release,
             context_program: self.context_program,
             tools,
             tool_policy: self.tool_policy,
@@ -436,6 +510,9 @@ impl ToolDisclosure<'_> {
         }
         for spec in self.specs {
             access.check_tool(&spec.name, None)?;
+            if agent.tools.specialists != 0 {
+                agent.check_specialist_disclosure(&spec.name)?;
+            }
         }
         if let Some(grants) = self.grants {
             if access.round_tools.is_some() {
@@ -499,6 +576,7 @@ impl TurnAccess<'_> {
     }
 
     async fn check(&self, reader: &mut SelectionReader) -> Result<()> {
+        self.agent.check_ancestry()?;
         if let Some(journal) = &self.agent.journal {
             reader.revalidate()?;
             if !self.admitted {
@@ -668,6 +746,8 @@ impl ExecutorBinding {
 }
 
 pub struct Agent {
+    lineage: Option<Arc<specialist::Lineage>>,
+    delegation_events: Option<broadcast::Sender<DelegationProgress>>,
     executor: Option<ExecutorBinding>,
     residence: resident::Slot,
     pub(crate) compaction: crate::compaction::live::Live,
@@ -675,6 +755,7 @@ pub struct Agent {
     provider: Arc<dyn Provider>,
     options: AgentOptions,
     hooks: Vec<Arc<dyn Hook>>,
+    release: Option<Arc<crate::hooks::Release>>,
     context_program: Option<Arc<dyn ContextProgram>>,
     tools: ToolRegistry,
     tool_policy: ToolPolicy,
@@ -772,23 +853,8 @@ impl Agent {
         }))
     }
 
-    pub fn builder(provider: Arc<dyn Provider>, options: AgentOptions) -> AgentBuilder {
-        AgentBuilder {
-            provider,
-            options,
-            hooks: Vec::new(),
-            context_program: None,
-            tools: Vec::new(),
-            tool_policy: ToolPolicy::default(),
-            binding_authority: crate::tool::ToolBindingAuthority::default(),
-            scope_lifecycles: Vec::new(),
-            tool_policy_lifecycles: Vec::new(),
-            round_policy: None,
-            revision_policy: None,
-            account: None,
-            delegated_default: false,
-            selected_parent: None,
-        }
+    pub fn builder() -> AgentSetup {
+        AgentSetup
     }
 
     /// Build a child Agent around the exact already-authorized parent
@@ -799,7 +865,7 @@ impl Agent {
         selection: ProviderSelection,
         options: AgentOptions,
     ) -> AgentBuilder {
-        let mut builder = Self::builder(selection.provider_arc(), options);
+        let mut builder = AgentBuilder::new(selection.provider_arc(), options);
         builder.selected_parent = Some((selection, None));
         builder
     }
@@ -811,7 +877,7 @@ impl Agent {
         selection: ProviderSelection,
         options: AgentOptions,
     ) -> AgentBuilder {
-        let mut builder = Self::builder(selection.provider_arc(), options);
+        let mut builder = AgentBuilder::new(selection.provider_arc(), options);
         builder.selected_parent = Some((selection, Some(owner)));
         builder
     }
@@ -1128,6 +1194,9 @@ impl Agent {
         ordered_hooks: Vec<Arc<dyn Hook>>,
     ) -> Result<Vec<Arc<dyn Hook>>> {
         let count = self.hooks.len().saturating_add(ordered_hooks.len());
+        if let Some(release) = &self.release {
+            release.check_count(count)?;
+        }
         if count > crate::limits::MAX_AGENT_HOOKS {
             return Err(Error::Limit("too many hooks"));
         }
@@ -1300,6 +1369,8 @@ impl Agent {
             self.validate_context_program(program.as_ref())?;
         }
         Ok(Self {
+            lineage: None,
+            delegation_events: None,
             executor: self
                 .executor
                 .as_ref()
@@ -1310,6 +1381,7 @@ impl Agent {
             provider: self.provider.clone(),
             options: self.options.clone(),
             hooks: self.hooks.clone(),
+            release: self.release.clone(),
             context_program: self.context_program.clone(),
             tools: self.tools.clone(),
             tool_policy: self.tool_policy.clone(),
@@ -1498,6 +1570,49 @@ impl Agent {
             .map(|hook| hook.name().to_owned())
             .collect()
     }
+    /// Panics caught in this registration's in-process observers.
+    pub fn hook_observer_failures(&self) -> u64 {
+        self.release
+            .as_deref()
+            .map_or(0, crate::hooks::Release::failures)
+    }
+
+    pub(crate) fn lifecycle(&self) -> Option<&crate::hooks::Release> {
+        self.release.as_deref()
+    }
+
+    fn batch_finished(&self, turn_id: u64, round: u32, calls: usize) {
+        if let Some(handlers) = self.lifecycle() {
+            handlers.fact(crate::hooks::Fact::Batch(&crate::hooks::BatchFinished {
+                turn_id,
+                round,
+                calls,
+            }));
+        }
+    }
+
+    pub(crate) fn reviews_answer(&self) -> bool {
+        self.release.as_ref().is_some_and(|r| r.reviews())
+    }
+
+    pub(crate) fn register_hooks(&mut self, hooks: crate::Hooks) -> Result<()> {
+        hooks.validate()?;
+        if self.release.is_some() {
+            return Err(Error::Conflict("lifecycle handlers already installed"));
+        }
+        if hooks.release.reviews() {
+            return Err(Error::Unavailable(
+                "finish review requires direct text execution",
+            ));
+        }
+        hooks
+            .release
+            .check_count(self.hooks.len() + hooks.gates.len())?;
+        self.install_source_batch(hooks.gates, Vec::new(), Vec::new())?;
+        self.release = hooks.release.shared();
+        Ok(())
+    }
+
     /// Attach a trusted-host selected hook to the existing Agent. The same
     /// ordered, bounded hook gates apply to CLI full and JSONL minimal.
     pub fn register_host_hook(&mut self, hook: Arc<dyn Hook>) -> Result<()> {
@@ -1560,6 +1675,9 @@ impl Agent {
         } else {
             let mut next = self.hooks.clone();
             next.extend(hooks);
+            if let Some(release) = &self.release {
+                release.check_count(next.len())?;
+            }
             crate::extension::validate_hooks(&next)?;
             crate::extension::validate_tool_scopes(&next, &self.binding_authority, &self.tools)?;
             Some(next)
@@ -1955,6 +2073,12 @@ impl Agent {
             .map(crate::provider::JournalBinding::new)
     }
 
+    pub(crate) fn uses_read_checkpoints(&self) -> bool {
+        self.journal
+            .as_deref()
+            .and_then(TurnJournal::exchanges)
+            .is_some()
+    }
     pub fn is_journaled(&self) -> bool {
         self.journal.is_some()
     }
@@ -2133,11 +2257,6 @@ impl Agent {
                     "request admission requires an owner incarnation",
                 ))?
                 .to_owned();
-            if journal.exchanges().is_some() {
-                return Err(Error::Unavailable(
-                    "request admission cannot replace exchange admission",
-                ));
-            }
             Some(Box::new(journal::RequestBinding {
                 journal,
                 scope,
@@ -2316,106 +2435,24 @@ impl Agent {
             .get_or_insert_with(|| broadcast::channel(128).0)
             .subscribe()
     }
-    pub async fn prompt<C, F>(
-        &mut self,
-        prompt: impl Into<String>,
-        cancel: C,
-        on_event: F,
-    ) -> Result<Turn>
-    where
-        C: Future<Output = ()> + Send,
-        F: FnMut(&AgentEvent) -> Result<()> + Send,
-    {
-        let selected = self.default_selection()?;
-        Box::pin(self.generate_inner(
-            &selected,
-            (prompt.into(), Default::default(), None),
-            cancel,
-            (on_event, true),
-            None,
-            &TurnOptions::default(),
-        ))
-        .await
-        .map(Generation::into_turn)
-    }
-
-    /// Submit ordered content. The observer receives lifecycle events, not previews.
-    /// Check `Generation::answer` for an accepted final round.
-    pub async fn generate<C, F>(
-        &mut self,
-        request: Generate<'_>,
-        cancel: C,
-        observe: F,
-    ) -> Result<Generation>
-    where
-        C: Future<Output = ()> + Send,
-        F: FnMut(&AgentEvent) + Send,
-    {
-        self.submit(None, request, cancel, observe).await
-    }
-
-    /// Trusted submission path. The host establishes the authenticated user's ACL
-    /// and explicitly selects that user's lease. Source labels stay out of settings.
-    pub async fn generate_from<C, F>(
-        &mut self,
-        source: crate::input_history::Source,
-        request: Generate<'_>,
-        cancel: C,
-        observe: F,
-    ) -> Result<Generation>
-    where
-        C: Future<Output = ()> + Send,
-        F: FnMut(&AgentEvent) + Send,
-    {
-        self.submit(Some(source), request, cancel, observe).await
-    }
-
-    async fn submit<C, F>(
-        &mut self,
-        source: Option<crate::input_history::Source>,
-        mut request: Generate<'_>,
-        cancel: C,
-        mut observe: F,
-    ) -> Result<Generation>
-    where
-        C: Future<Output = ()> + Send,
-        F: FnMut(&AgentEvent) + Send,
-    {
-        let default;
-        let selected = match request.selected {
-            Some(selected) => selected,
-            None if source.is_some() => {
-                return Err(Error::Denied(
-                    "trusted submission requires an explicit provider selection",
-                ));
-            }
-            None => {
-                default = self.default_selection()?;
-                &default
-            }
-        };
-        let mut delivery = request.delivery.take();
-        let (prompt, options) = request.prepare()?;
-        let deliver = delivery.is_some();
-        let callback = |event: &AgentEvent| {
-            if !matches!(event, AgentEvent::Delta { .. }) {
-                observe(event);
-            }
-            match delivery.as_mut() {
-                Some(send) => send(event),
-                None => Ok(()),
-            }
-        };
-        // Pin the large Turn future once at the host boundary.
-        Box::pin(self.generate_inner(
-            selected,
-            (prompt, source.unwrap_or_default(), None),
-            cancel,
-            (callback, deliver),
-            None,
-            &options,
-        ))
-        .await
+    #[cfg(feature = "realtime")]
+    pub(crate) fn check_capture(&self, selected: &ProviderSelection) -> Result<()> {
+        if self.is_journaled()
+            || self.needs_reconciliation()
+            || self.executor.is_some()
+            || self.execution_binding.is_some()
+            || self.execution_scope.is_some()
+            || self.frozen_harness.is_some()
+            || !self.compaction.empty()
+            || self.tools.specialists != 0
+            || selected.provider().delegated_binding().is_some()
+            || !selected.same_selection(&self.default_selection()?)
+        {
+            return Err(Error::Unavailable(
+                "capture requires an unfrozen in-memory owner",
+            ));
+        }
+        Ok(())
     }
 
     /// One Actor admission adapter over the SAME Agent turn loop. The optional
@@ -2424,11 +2461,15 @@ impl Agent {
     pub(crate) async fn prompt_with_step_gate<C, F>(
         &mut self,
         selected: Option<&ProviderSelection>,
-        input: (impl Into<String>, crate::input_history::Source),
+        input: (
+            String,
+            crate::input_history::Source,
+            Option<&crate::TurnOptions>,
+        ),
         cancel: C,
         on_event: F,
         gate: &dyn crate::control::AgentStepGate,
-    ) -> Result<Turn>
+    ) -> Result<crate::Turn>
     where
         C: Future<Output = ()> + Send,
         F: FnMut(&AgentEvent) -> Result<()> + Send,
@@ -2444,16 +2485,29 @@ impl Agent {
                 &default
             }
         };
+        let plain = TurnOptions::default();
+        let options = input.2.unwrap_or(&plain);
+        // The runtime claimed the canonical text projection, not another
+        // leading prompt. Supply the immutable parts exactly once.
+        let prompt = input.0;
+        #[cfg(feature = "realtime")]
+        let prompt = if !options.parts.is_empty() {
+            if !options.matches_prompt_text(&prompt) {
+                return Err(Error::Conflict("live Input projection changed"));
+            }
+            String::new()
+        } else {
+            prompt
+        };
         Box::pin(self.generate_inner(
             selected,
-            (input.0.into(), input.1, None),
+            (prompt, input.1, None),
             cancel,
-            (on_event, true),
+            (on_event, options.output.is_text()),
             Some(gate),
-            &TurnOptions::default(),
+            options,
         ))
         .await
-        .map(Generation::into_turn)
     }
 
     fn declaration_evidence(
@@ -2661,6 +2715,9 @@ impl Agent {
         if let Some(journal) = &self.journal {
             journal.validate_context(access.context_check()).await?;
         }
+        if let Some(handlers) = self.lifecycle() {
+            handlers.fact(crate::hooks::Fact::Prepared(&turn_id));
+        }
         Ok(ProviderProjection {
             messages,
             specs,
@@ -2721,12 +2778,41 @@ impl Agent {
         (mut on_event, deliver): (F, bool),
         step_gate: Option<&dyn crate::control::AgentStepGate>,
         options: &crate::TurnOptions,
-    ) -> Result<Generation>
+    ) -> Result<crate::Turn>
     where
         C: Future<Output = ()> + Send,
         F: FnMut(&AgentEvent) -> Result<()> + Send,
     {
         self.validate_frozen_execution(selected, step_gate)?;
+        if options.is_live() && step_gate.is_none() {
+            return Err(Error::Denied("live Input requires its original owner"));
+        }
+        let release = self.release.clone();
+        let review = self.reviews_answer();
+        // Only a direct local answer can be withheld here without a second
+        // disclosure path (journal, worker, Tool progress, or delegated host).
+        if review
+            && (self.journal.is_some()
+                || self.executor.is_some()
+                || step_gate.is_some()
+                || self.execution_binding.is_some()
+                || self.execution_scope.is_some()
+                || self.frozen_harness.is_some()
+                || !self.tools.tools.is_empty()
+                || !options.output.is_text()
+                || !self.compaction.empty()
+                || selected.provider().delegated_binding().is_some())
+        {
+            return Err(Error::Unavailable(
+                "finish review requires direct text execution",
+            ));
+        }
+        let mut on_event = |event: &AgentEvent| {
+            if let Some(release) = &release {
+                release.observe(event);
+            }
+            on_event(event)
+        };
         // Frozen execution uses the original registry reader, even if a caller
         // supplies matching metadata from a different ProviderAccounts instance.
         let active_selection = self
@@ -2755,7 +2841,7 @@ impl Agent {
         // private replay window or delegated executor can retain mixed output.
         if !options.output.is_text()
             && (deliver
-                || step_gate.is_some()
+                || (step_gate.is_some() && !options.is_live())
                 || self.journal.is_some()
                 || self.execution_binding.is_some()
                 || self.execution_scope.is_some()
@@ -2813,7 +2899,7 @@ impl Agent {
         let exchanges = self.journal.as_ref().and_then(|j| j.exchanges());
         if exchanges.is_some() || resume.is_some() {
             self.check_exchange(&active_selection)?;
-            if step_gate.is_some() || !options.is_empty() || exchanges.is_none() {
+            if !options.is_empty() || exchanges.is_none() {
                 return Err(journal::exchange::INVALID);
             }
         }
@@ -2875,6 +2961,7 @@ impl Agent {
                 return Err(e);
             }
         };
+        let family = specialist::Family::open(self, &active_selection, step_gate.is_some())?;
         let guarded = match &self.journal {
             Some(j) => j.requires_output_gate().await?,
             None => false,
@@ -2949,14 +3036,22 @@ impl Agent {
             && context_projection.is_none();
         let project_tools = capture && Self::checkpoint_tools(&specs);
         // Missing retry evidence only disables post-Tool redispatch.
-        let retry_grants = if residence.is_none()
-            && !specs.is_empty()
-            && (project_tools || self.options.retry.pre_dispatch_retries != 0)
-        {
-            self.capture_tool_grants(&identity.actor, &specs).ok()
-        } else {
-            None
-        };
+        let retry_grants =
+            if residence.is_none() && family.is_some() {
+                // Pin the offer before provider disclosure, not after its reply.
+                let registration = round_tools.as_ref().map(|round| round.installation(&specs));
+                Some(self.capture_tool_grants(
+                    &identity.actor,
+                    registration.as_deref().unwrap_or(&specs),
+                )?)
+            } else if residence.is_none()
+                && !specs.is_empty()
+                && (project_tools || self.options.retry.pre_dispatch_retries != 0)
+            {
+                self.capture_tool_grants(&identity.actor, &specs).ok()
+            } else {
+                None
+            };
         // Keep the Agent fenced if admission, paid work or settlement is
         // abandoned. Only a rejected admission or a settled Turn clears it.
         if residence.is_some() {
@@ -2984,7 +3079,7 @@ impl Agent {
             .options
             .max_output_bytes
             .saturating_sub(prior.map_or(0, |t| t.answer.len()));
-        let emit_deltas = deliver || self.events.is_some();
+        let emit_deltas = !review && (deliver || self.events.is_some());
         let mut original_callback = on_event;
         let mut held = Vec::<AgentEvent>::new();
         let sender = if guarded { None } else { self.events.clone() };
@@ -3049,6 +3144,7 @@ impl Agent {
         } else {
             (source, false)
         };
+        let journaled_authority_segment = resume.as_ref().and_then(|claim| claim.segment.clone());
         let turn = if let Some(claim) = resume {
             claim.prefix
         } else {
@@ -3071,9 +3167,9 @@ impl Agent {
         let final_content = generation::Content::default();
         let portable_trace = Vec::<PortableEvent>::new();
         let provider_attempt_ordinal = turn.invocations.len() as u32;
-        let journaled_authority_segment: Option<crate::AuthoritySegment> = None;
         let sources = Vec::new();
         let mut ports = services::Services {
+            family,
             agent: self,
             id,
             prompt,
@@ -3117,6 +3213,7 @@ impl Agent {
             return Err(execution.err().unwrap_or(journal::exchange::INVALID));
         }
         let services::Services {
+            family,
             mut turn,
             final_content,
             mut portable_trace,
@@ -3156,6 +3253,27 @@ impl Agent {
                 Outcome::Failed
             };
             turn.error.get_or_insert_with(|| e.to_string());
+        }
+        #[cfg(feature = "structured-output")]
+        let withheld_invalid = review
+            && turn.outcome == Outcome::Failed
+            && options.output_schema.as_ref().is_some_and(|schema| {
+                matches!(schema.answer(&turn), Some(crate::StructuredAnswer::Invalid))
+            });
+        if review && turn.outcome != Outcome::Completed {
+            // No reviewed answer was released. Keep the factual attempt and
+            // accounting, not a rejected or incomplete private candidate.
+            turn.answer.clear();
+            // A provider or validator diagnostic may itself quote candidate text.
+            turn.error = Some(
+                match turn.outcome {
+                    Outcome::Cancelled => "cancelled before answer release",
+                    Outcome::Incomplete => "incomplete answer withheld",
+                    _ => "answer withheld before release",
+                }
+                .into(),
+            );
+            turn.context_messages.retain(|m| m.role != Role::Assistant);
         }
         // Failed tool traces are retained but not silently replayed as complete
         // context. Even cancellation after a tool may have external side effects.
@@ -3229,6 +3347,14 @@ impl Agent {
                 }
             }
         }
+        let delegations = specialist::Family::finish(family, self.lineage.is_none());
+        if let Some(handlers) = &release {
+            for child in &delegations {
+                if child.outcome.is_some() && child.submission.is_none() {
+                    handlers.fact(crate::hooks::Fact::Child(child));
+                }
+            }
+        }
         let finished = AgentEvent::Finished { turn };
         if let Some(sender) = &self.events {
             let _ = sender.send(finished.clone());
@@ -3240,7 +3366,14 @@ impl Agent {
         if let Some(worker) = residence {
             self.residence.settle(worker, turn.can_advance_queue());
         }
-        Ok(Generation::new(turn, final_content))
+        Ok(crate::Turn::new(
+            turn,
+            final_content,
+            delegations,
+            options,
+            #[cfg(feature = "structured-output")]
+            withheld_invalid,
+        ))
     }
 }
 const INVALID_ARGUMENTS: &str = "invalid proposed tool arguments";
@@ -3459,7 +3592,8 @@ mod output_projection_tests {
             name,
             calls: AtomicUsize::new(0),
         });
-        let mut agent = Agent::builder(provider, AgentOptions::new("fixture", "model"))
+        let mut agent = Agent::builder()
+            .model(provider, AgentOptions::new("fixture", "model"))
             .hook(PassThroughHook)
             .build()
             .unwrap();
@@ -3471,10 +3605,7 @@ mod output_projection_tests {
                 observed_budget: observed_budget.clone(),
             }))
             .unwrap();
-        let turn = agent
-            .prompt("run", std::future::pending::<()>(), |_| Ok(()))
-            .await
-            .unwrap();
+        let turn = agent.prompt("run").await.unwrap().into_record();
         (turn, observed_budget.load(Ordering::SeqCst))
     }
 
@@ -3541,12 +3672,13 @@ mod output_projection_tests {
 
     #[test]
     fn parallel_policy_setters_remain_bounded_host_configuration_after_build() {
-        let mut agent = Agent::builder(
-            std::sync::Arc::new(ParallelPolicyProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                std::sync::Arc::new(ParallelPolicyProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .build()
+            .unwrap();
         let initial = agent.tool_policy.parallelism();
         agent
             .set_max_parallel_reads(initial.max_parallel_reads + 1)
@@ -3565,12 +3697,13 @@ mod output_projection_tests {
 
     #[test]
     fn host_parallel_setters_preserve_bounded_widen_and_narrow_sdk_contract() {
-        let mut agent = Agent::builder(
-            std::sync::Arc::new(ParallelPolicyProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                std::sync::Arc::new(ParallelPolicyProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .build()
+            .unwrap();
         agent.set_max_parallel_reads(64).unwrap();
         agent.set_parallel_bash(true, 48).unwrap();
         assert_eq!(agent.tool_policy.max_parallel_reads, 64);
@@ -3591,13 +3724,14 @@ mod output_projection_tests {
             validations: std::sync::atomic::AtomicUsize::new(0),
             applies: std::sync::atomic::AtomicUsize::new(0),
         });
-        let mut agent = Agent::builder(
-            std::sync::Arc::new(ParallelPolicyProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .tool_policy_lifecycle(lifecycle.clone())
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                std::sync::Arc::new(ParallelPolicyProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .tool_policy_lifecycle(lifecycle.clone())
+            .build()
+            .unwrap();
         let before = agent.tool_policy.parallelism();
         assert!(agent.set_max_parallel_reads(1).is_err());
         assert_eq!(agent.tool_policy.parallelism(), before);
@@ -3615,12 +3749,13 @@ mod output_projection_tests {
 
     #[test]
     fn execution_binding_is_one_time_and_idempotent() {
-        let mut agent = Agent::builder(
-            std::sync::Arc::new(ParallelPolicyProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                std::sync::Arc::new(ParallelPolicyProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .build()
+            .unwrap();
         let first =
             AgentExecutionBinding::from_trusted_host("/d:0/i:0/p:0/a:0", "session-a", "main")
                 .unwrap();
@@ -3839,7 +3974,8 @@ mod native_context_tests {
             ["model".into(), "next".into(), " ".into()],
         );
         let provider: Arc<dyn Provider> = Arc::new(InertProvider);
-        let mut agent = Agent::builder(provider.clone(), AgentOptions::new("fixture", "model"))
+        let mut agent = Agent::builder()
+            .model(provider.clone(), AgentOptions::new("fixture", "model"))
             .account(descriptor.clone(), actor.clone(), "local")
             .build()
             .unwrap();
@@ -3967,13 +4103,14 @@ mod native_context_tests {
             foreign: foreign_scope.clone(),
             invalid: fixed_invalid.clone(),
         });
-        let mut agent = Agent::builder(
-            Arc::new(InertProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .shared_context_program(fixed.clone())
-        .build()
-        .unwrap();
+        let mut agent = Agent::builder()
+            .model(
+                Arc::new(InertProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .shared_context_program(fixed.clone())
+            .build()
+            .unwrap();
         agent.journal = Some(Arc::new(Journal));
         let limits = aw_agent_kernel::envelope::Budget {
             max_model_rounds: 1,
@@ -3988,13 +4125,14 @@ mod native_context_tests {
             foreign: foreign_scope,
             invalid: selected_invalid.clone(),
         });
-        assert!(Agent::builder(
-            Arc::new(InertProvider),
-            AgentOptions::new("fixture", "model"),
-        )
-        .shared_context_program(selected.clone())
-        .build()
-        .is_err());
+        assert!(Agent::builder()
+            .model(
+                Arc::new(InertProvider),
+                AgentOptions::new("fixture", "model"),
+            )
+            .shared_context_program(selected.clone())
+            .build()
+            .is_err());
         selected_invalid.store(true, Ordering::SeqCst);
         assert!(agent
             .prepare_frozen_harness(pin(1), "one".into(), limits, ())
