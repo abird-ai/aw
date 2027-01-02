@@ -2632,21 +2632,30 @@ mod exchange {
             operation: &'a str,
         ) -> JournalFuture<'a, ClaimedExchange> {
             Box::pin(async move {
-                let mut row = self.row.lock().unwrap();
-                let (current, turn, deadline) = row.seal.as_ref().ok_or(STALE)?;
-                if current.epoch() != 1 || current.reference() != expected {
-                    return Err(STALE);
-                }
-                let binding =
-                    ExchangeBinding::new(expected.clone(), "owner".into(), 2, operation.into())?;
-                let claim = ClaimedExchange::new(
-                    binding.clone(),
-                    turn.clone(),
-                    Default::default(),
-                    *deadline,
-                    &row.entries,
-                )?;
-                row.seal.as_mut().unwrap().0 = binding;
+                let claim = {
+                    let mut row = self.row.lock().unwrap();
+                    let (current, turn, deadline) = row.seal.as_ref().ok_or(STALE)?;
+                    if current.epoch() != 1 || current.reference() != expected {
+                        return Err(STALE);
+                    }
+                    let binding = ExchangeBinding::new(
+                        expected.clone(),
+                        "owner".into(),
+                        2,
+                        operation.into(),
+                    )?;
+                    let claim = ClaimedExchange::new(
+                        binding.clone(),
+                        turn.clone(),
+                        Default::default(),
+                        *deadline,
+                        &row.entries,
+                    )?;
+                    row.seal.as_mut().unwrap().0 = binding;
+                    claim
+                };
+                // A durable claim can precede delivery of its acknowledgement.
+                tokio::task::yield_now().await;
                 Ok(claim)
             })
         }
@@ -2996,6 +3005,33 @@ mod exchange {
                 if lose_admission { 1 } else { 2 }
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn losing_the_claim_ack_fences_the_caller_without_repeating_reads() -> Result<()> {
+        let owner = Arc::new(Owner {
+            interrupt: true,
+            ..Default::default()
+        });
+        let proof = Arc::new(Proof::default());
+        let requests = Requests::default();
+        let mut original = open(&owner, &proof, &requests, Behavior::Immediate)?;
+        tokio::select! {
+            t=prompt(&mut original)=>panic!("expected seal: {t:?}"),
+            _=owner.sealed.notified()=>{}
+        }
+        let checkpoint = owner.checkpoint(1).await?;
+        let mut next = open(&owner, &proof, &requests, Behavior::Immediate)?;
+        let selected = next.default_selection()?;
+        let resume = next.turn(&selected).resume(&checkpoint, "restart");
+        assert!(futures_util::FutureExt::now_or_never(resume).is_none());
+        assert_eq!(owner.inspect(1).await?, ExchangeStatus::Claimed);
+        assert!(next.needs_reconciliation());
+        assert!(prompt(&mut next).await.is_err());
+        assert!(owner.claim(&checkpoint, "restart").await.is_err());
+        assert_eq!(proof.effects.load(Ordering::SeqCst), 2);
+        assert_eq!(proof.provider_calls.load(Ordering::SeqCst), 1);
         Ok(())
     }
 

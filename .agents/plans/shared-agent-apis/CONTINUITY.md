@@ -144,7 +144,9 @@ records remain available and authorized.
    successor or active effect and binds one new claim. Prove old work
    stopped or is fenced at every effect boundary. A lease timeout or worker
    replacement alone cannot do this. Do not invalidate historical evidence
-   just because the old lease expired.
+   just because the old lease expired. Return `Denied` or `Conflict` only
+   for a proven refusal. Once claim starts, an uncertain reply or dropped
+   `resume` before settlement fences the Agent; inspect the original key.
 3. **Rehydrate.** Core checks the exact original journal and ordered trace
    using [existing receipt checks](../../../crates/aw-agent-core/src/journal.rs).
    Derive the one legal `ReadyModel` state by a bounded, pure fold under

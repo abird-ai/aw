@@ -162,6 +162,8 @@ pub trait ExchangeJournal: Send + Sync {
     }
     /// Atomically fence old work and claim the exact current seal. No implicit
     /// release on drop. Require original scope, funding, Stop and access checks.
+    /// Return Denied or Conflict only for a confirmed refusal without a new
+    /// claim. An uncertain outcome must leave the caller fenced.
     fn claim<'a>(
         &'a self,
         expected: &'a Checkpoint,

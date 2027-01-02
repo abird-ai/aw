@@ -3,6 +3,18 @@
 use super::*;
 use journal::exchange::*;
 
+// Dropping the future can lose a successful claim or admission ACK. Keep
+// the Agent fenced until the owner proves refusal or returns a settled Turn.
+struct Recovery<'a> {
+    agent: &'a mut Agent,
+    armed: bool,
+}
+impl Drop for Recovery<'_> {
+    fn drop(&mut self) {
+        self.agent.persistence_fault |= self.armed;
+    }
+}
+
 impl Agent {
     pub(super) fn check_exchange(&self, selected: &ProviderSelection) -> Result<()> {
         let journal = self.journal.as_deref().ok_or(INVALID)?;
@@ -76,7 +88,12 @@ impl Agent {
         {
             return Err(INVALID);
         }
-        let owner = self
+        let mut recovery = Recovery {
+            agent: self,
+            armed: false,
+        };
+        let owner = recovery
+            .agent
             .journal
             .as_deref()
             .and_then(|j| j.exchanges())
@@ -88,20 +105,15 @@ impl Agent {
         if futures_util::FutureExt::now_or_never(cancel.as_mut()).is_some() {
             return Err(Error::Cancelled);
         }
+        recovery.armed = true;
         let claim = tokio::select! {
             biased;
             _ = cancel.as_mut() => Err(Error::Cancelled),
             result = owner.claim(expected, operation) => result,
         };
         let claim = claim.inspect_err(|error| {
-            // An interrupted handoff may already have fenced the old writer.
-            self.persistence_fault |= matches!(
-                error,
-                Error::Cancelled | Error::Timeout | Error::Storage(_) | Error::StorageDetail(_)
-            );
+            recovery.armed = !matches!(error, Error::Denied(_) | Error::Conflict(_));
         })?;
-        // A failed post-claim check must not free this Agent to start fresh.
-        self.persistence_fault = true;
         match (managed, claim.segment.as_ref()) {
             (None, None) => {}
             (Some((gate, prompt, source)), Some(segment))
@@ -112,23 +124,21 @@ impl Agent {
         }
         if claim.binding.reference() != expected
             || claim.binding.operation() != operation
-            || self.journal_owner_incarnation() != Some(claim.binding.incarnation())
+            || recovery.agent.journal_owner_incarnation() != Some(claim.binding.incarnation())
             || claim
                 .prefix
                 .invocations
                 .iter()
                 .any(|i| &i.identity != selected.identity())
         {
-            self.persistence_fault = true;
             return Err(INVALID);
         }
-        self.persistence_fault = false;
         let input = (
             claim.prefix.prompt.clone(),
             claim.source.clone(),
             Some(Box::new(claim)),
         );
-        let result = Box::pin(self.generate_inner(
+        let result = Box::pin(recovery.agent.generate_inner(
             selected,
             input,
             cancel,
@@ -138,7 +148,7 @@ impl Agent {
         ))
         .await;
         // A claimed Turn can also fail before the driver reaches admission.
-        self.persistence_fault |= result.is_err();
+        recovery.armed = result.is_err();
         result
     }
 }
