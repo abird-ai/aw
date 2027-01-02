@@ -33,9 +33,11 @@ copy a transcript or translate a Tool call into a second execution loop.
 - [Placement](../../../crates/aw-host/tests/component_workers.rs):
   `Group::place` on an authorized prepared Session, one reserved lane per
   model-only child. Repeated placement reserves an ordered set of distinct
-  child Sessions. A bounded catalog can group placed specialists;
-  don't mix those entries with direct ones. General recursive worker
-  hosting is separate.
+  child Sessions. [Nested placement](../../docs/SDK.md#choose-a-worker)
+  consumes an unused branch with its own explicit placements. The parent
+  group is immediate, not always the root. Named and catalog offers share
+  the same attempt ledger, depth checks and retirement. Don't mix placed
+  and direct entries. No automatic replenishment or general plugin hosting.
 - [Persistent](../../../crates/aw-host/src/service/collaborator.rs):
   `agents.collaborator` binds the original private child. One keyed
   background submission, not a wait while holding the parent's root.
@@ -1038,10 +1040,10 @@ capture merely because the viewer reconnected.
 | Hierarchical resource domains | Already implemented |
 | MCP clients, Tools and text data | Already implemented |
 | Persistent child addressing and continuation | Already implemented through existing child controls |
-| Simple `agent.as_tool(...)` composition | **Missing** |
-| Reusable configured specialist catalog | **Missing** |
-| Seamless per-specialist placement integration | **Needs integration** |
-| Unified ergonomic MCP configuration and prompt composition | **Needs design and integration** |
+| Simple `agent.as_tool(...)` composition | Fresh, same-selection local specialists with optional typed projection |
+| Reusable configured specialist catalog | `Agents` with explicit selection, ranking and metadata search; worker reservations remain single-use |
+| Per-specialist placement | Prepared SDK groups, including nested offers. No implicit provisioning or generic component transfer |
+| MCP configuration and prompt composition | [Connected selections](../../docs/SDK.md#select-mcp-capabilities-independently) with separate grants; combining prompts with local skills stays with the caller |
 | General shared-workspace concurrent execution | **Requires additional ownership and scheduling work** |
 
 Source boundaries:

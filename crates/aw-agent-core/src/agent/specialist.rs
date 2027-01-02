@@ -82,8 +82,8 @@ pub(super) struct Family {
     receipts: Vec<Delegation>,
 }
 pub(super) type Ledger = Arc<Mutex<Family>>;
-fn lock(ledger: &Ledger) -> std::sync::MutexGuard<'_, Family> {
-    ledger
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -93,12 +93,9 @@ impl Family {
         selection: &ProviderSelection,
         managed: bool,
     ) -> Result<Option<Ledger>> {
-        if let Some(parent) = &agent.lineage {
-            parent.check()?;
-            return Ok(Some(parent.ledger.clone()));
-        }
+        agent.check_ancestry()?;
         if agent.tools.specialists == 0 {
-            return Ok(None);
+            return Ok(agent.lineage.as_ref().map(|p| p.ledger.clone()));
         }
         let mut any = false;
         for registered in agent.tools.tools.values() {
@@ -117,6 +114,9 @@ impl Family {
                 s.check(selection)?;
                 any = true;
             }
+        }
+        if let Some(parent) = &agent.lineage {
+            return Ok(Some(parent.ledger.clone()));
         }
         Ok(any.then(|| {
             Arc::new(Mutex::new(Self {
@@ -206,15 +206,24 @@ impl Lineage {
 type Mapper = dyn Fn(&Value) -> Result<Input> + Send + Sync;
 type Projection = dyn Fn(&crate::Turn) -> Result<ToolOutput> + Send + Sync;
 struct Recipe {
-    template: Agent,
+    // A prepared subtree moves its Agent into the one-use reservation.
+    // Never manufacture fresh identities from private child registrations.
+    template: Option<Agent>,
+    authority: ToolBindingAuthority,
     selection: ProviderSelection,
     grants: Vec<CapturedToolGrant>,
 }
 impl Recipe {
+    fn fresh(&self) -> Result<Agent> {
+        self.template
+            .as_ref()
+            .ok_or(UNAVAILABLE)?
+            .fresh_execution_identity()
+    }
     fn check_grants(&self) -> Result<()> {
         for grant in &self.grants {
             grant.with_revalidated_binding(
-                &self.template.binding_authority,
+                &self.authority,
                 &self.selection.identity().actor,
                 || Ok(()),
             )?;
@@ -258,10 +267,8 @@ impl Agent {
         }
         Ok(())
     }
-    fn direct_specialist_owner(&self) -> Result<()> {
-        if self.executor.is_some()
-            || self.journal.is_some()
-            || self.execution_binding.is_some()
+    fn require_specialist_owner(&self) -> Result<()> {
+        if self.is_journaled()
             || self.execution_scope.is_some()
             || self.frozen_harness.is_some()
             || !self.compaction.empty()
@@ -273,28 +280,44 @@ impl Agent {
         }
         Ok(())
     }
+    fn direct_specialist_owner(&self) -> Result<()> {
+        if self.executor.is_some() || self.execution_binding.is_some() {
+            return Err(UNAVAILABLE);
+        }
+        self.require_specialist_owner()
+    }
     /// Make a reusable local definition without inheriting a live Session,
     /// subscriber, transcript or private continuation. Each call gets a fresh Turn.
     pub fn as_tool(&self, name: &str, description: &str) -> Result<Specialist> {
         self.direct_specialist_owner()?;
+        if self.tools.tools.values().any(|t| {
+            !t.source.is_trusted_host()
+                || (downcast(t.tool.as_ref()).is_none()
+                    && !(t.spec.effect == ToolEffect::Read
+                        && t.tool.reusable_read()
+                        && t.tool.native_approval().is_none()
+                        && t.tool.claim_route().is_none()
+                        && t.tool.read_component().is_none()))
+        }) {
+            return Err(Error::Unavailable(
+                "specialist requires shareable local definitions",
+            ));
+        }
+        let mut recipe = self.specialist_recipe()?;
+        let mut template = self.fresh_execution_identity()?;
+        template.events = None;
+        recipe.template = Some(template);
+        Specialist::task(name, description, Target::Fresh(Arc::new(recipe)))
+    }
+
+    fn specialist_recipe(&self) -> Result<Recipe> {
         if self.lineage.is_some()
             || self.context_program.is_some()
             || !self.context_blocks().is_empty()
             || !self.scope_lifecycles.is_empty()
             || !self.tool_policy_lifecycles.is_empty()
-            || self.tools.tools.values().any(|t| {
-                !t.source.is_trusted_host()
-                    || (downcast(t.tool.as_ref()).is_none()
-                        && !(t.spec.effect == ToolEffect::Read
-                            && t.tool.reusable_read()
-                            && t.tool.native_approval().is_none()
-                            && t.tool.claim_route().is_none()
-                            && t.tool.read_component().is_none()))
-            })
         {
-            return Err(Error::Unavailable(
-                "specialist requires shareable local definitions",
-            ));
+            return Err(UNAVAILABLE);
         }
         let selection = self.default_selection()?;
         selection.revalidate()?;
@@ -302,14 +325,12 @@ impl Agent {
             return Err(UNAVAILABLE);
         }
         let grants = self.capture_tool_grants(&selection.identity().actor, &self.tool_specs())?;
-        let mut template = self.fresh_execution_identity()?;
-        template.events = None;
-        let target = Target::Fresh(Arc::new(Recipe {
-            template,
+        Ok(Recipe {
+            template: None,
+            authority: self.binding_authority.clone(),
             grants,
             selection,
-        }));
-        Specialist::task(name, description, target)
+        })
     }
 }
 
@@ -612,10 +633,10 @@ impl Prepared {
             {
                 return Err(Error::Limit("specialist tree attempt budget exhausted"));
             }
-            let mut child = recipe.template.fresh_execution_identity()?;
-            if let Some(place) = &self.placement {
-                place.bind(agent, &mut child)?;
-            }
+            let mut child = match &self.placement {
+                Some(place) => place.claim(agent, recipe)?,
+                None => recipe.fresh()?,
+            };
             let reserve = lock(ledger).remaining.reserve(parent.as_deref(), &child);
             let progress = self.start(ledger, &ctx, parent.as_deref(), None);
             let slot = progress.slot;

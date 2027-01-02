@@ -161,6 +161,57 @@ impl Group {
         specialist: aw_agent_core::Specialist,
         current_generation: impl Fn() -> Result<u64> + Send + Sync + 'static,
     ) -> Result<aw_agent_core::Specialist> {
+        let check = self.check_placement(parent, child, target, current_generation)?;
+        specialist.in_worker(
+            parent,
+            child.session().binding().clone(),
+            target.reserve(child)?,
+            check,
+        )
+    }
+
+    /// Consume a fresh worker with its own placed specialists. `branch` must
+    /// already occupy this exact child Session in `target`, never a sibling.
+    pub fn place_nested(
+        &self,
+        parent: &Agent,
+        child: &Prepared<'_>,
+        target: &Group,
+        branch: Agent,
+        tool: (&str, &str),
+        current_generation: impl Fn() -> Result<u64> + Send + Sync + 'static,
+    ) -> Result<aw_agent_core::Specialist> {
+        let check = self.check_placement(parent, child, target, current_generation)?;
+        target.require_group(child)?;
+        target.require_member(&branch, child.agent())?;
+        if branch.execution_binding() != Some(child.session().binding()) {
+            return Err(Error::Denied("wrong specialist Session"));
+        }
+        branch.into_worker_tool(parent, tool.0, tool.1, check)
+    }
+
+    fn require_member(&self, agent: &Agent, key: &AgentKey) -> Result<()> {
+        let executor = agent.session_executor().ok_or(LOST)?;
+        let bound = self.members.lock().map_err(|_| LOST)?.iter().any(|member| {
+            &member.agent == key
+                && member
+                    .executor
+                    .upgrade()
+                    .is_some_and(|e| Arc::ptr_eq(&e, &executor))
+        });
+        if !bound || self.opens.is_closed() {
+            return Err(Error::Denied("wrong specialist group member"));
+        }
+        Ok(())
+    }
+
+    fn check_placement(
+        &self,
+        parent: &Agent,
+        child: &Prepared<'_>,
+        target: &Group,
+        current_generation: impl Fn() -> Result<u64> + Send + Sync + 'static,
+    ) -> Result<impl Fn() -> Result<()> + Send + Sync + 'static> {
         let grant = child
             .child_grant()
             .ok_or(Error::Denied("missing specialist placement grant"))?;
@@ -172,17 +223,7 @@ impl Group {
         {
             return Err(Error::Denied("incompatible specialist placement"));
         }
-        let parent_executor = parent.session_executor().ok_or(LOST)?;
-        let bound = self.members.lock().map_err(|_| LOST)?.iter().any(|member| {
-            &member.agent == offer.parent()
-                && member
-                    .executor
-                    .upgrade()
-                    .is_some_and(|e| Arc::ptr_eq(&e, &parent_executor))
-        });
-        if !bound || self.opens.is_closed() {
-            return Err(Error::Denied("wrong specialist parent"));
-        }
+        self.require_member(parent, offer.parent())?;
         let generation = grant.generation();
         let origin = self.opens.clone();
         let opens = target.opens.clone();
@@ -193,21 +234,21 @@ impl Group {
             Ok(())
         };
         check()?;
-        specialist.in_worker(
-            parent,
-            child.session().binding().clone(),
-            target.reserve(child)?,
-            check,
-        )
+        Ok(check)
     }
 
-    fn reserve(&self, prepared: &Prepared<'_>) -> Result<Arc<dyn SessionExecutor>> {
+    fn require_group(&self, prepared: &Prepared<'_>) -> Result<()> {
         if prepared.domain != self.domain
             || prepared.group() != &self.key
             || specification(prepared)? != &self.worker
         {
             return Err(Error::Denied("wrong Agent group"));
         }
+        Ok(())
+    }
+
+    fn reserve(&self, prepared: &Prepared<'_>) -> Result<Arc<dyn SessionExecutor>> {
+        self.require_group(prepared)?;
         let binding = prepared.session().binding();
         let mut members = self.members.lock().map_err(|_| LOST)?;
         if self.opens.is_closed() {

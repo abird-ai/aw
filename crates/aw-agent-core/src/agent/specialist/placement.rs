@@ -1,4 +1,4 @@
-//! Explicit placement of fresh model-only specialists. No listener
+//! Explicit placement of fresh specialist trees. No listener
 //! fallback, second workspace claim or transfer of a live parent lease.
 use super::*;
 use crate::resident::{EffectPort, SessionExecutor, WorkerImage, WorkerTool};
@@ -7,17 +7,46 @@ use std::sync::Weak;
 pub(super) const BRIDGE: &str = "aw.specialist.submit.v1";
 const INVALID: Error = Error::Denied("specialist placement unavailable");
 
+enum Reservation {
+    Lane(Arc<dyn SessionExecutor>),
+    Tree(Box<Agent>),
+}
+
 pub(super) struct Placement {
     parent: Weak<dyn SessionExecutor>,
     issuer: crate::tool::WeakToolBindingAuthority,
     pub(super) binding: AgentExecutionBinding,
-    worker: Mutex<Option<Arc<dyn SessionExecutor>>>,
+    reservation: Mutex<Option<Reservation>>,
+    children: Vec<Arc<Placement>>,
     check: Box<dyn Fn() -> Result<()> + Send + Sync>,
 }
 
 impl Placement {
     pub(super) fn authorize(&self) -> Result<()> {
-        catch_unwind(AssertUnwindSafe(|| (self.check)())).map_err(|_| INVALID)?
+        catch_unwind(AssertUnwindSafe(|| (self.check)())).map_err(|_| INVALID)??;
+        self.children.iter().try_for_each(|child| child.authorize())
+    }
+    // A spent branch retains disclosure checks, not its unused worker slots.
+    fn release_children(&self) {
+        for child in &self.children {
+            let unused = lock(&child.reservation).take();
+            if unused.is_some() {
+                child.release_children();
+            }
+        }
+    }
+    // Repeated Session IDs or aliases on one path would wait on an ancestor.
+    // Siblings may use independent groups, never another ancestor's lane.
+    fn check_path(&self, ancestor: &AgentExecutionBinding, depth: usize) -> Result<()> {
+        if depth > MAX_DEPTH
+            || self.binding.session_id() == ancestor.session_id()
+            || self.binding.canonical_ref() == ancestor.canonical_ref()
+        {
+            return Err(INVALID);
+        }
+        self.children
+            .iter()
+            .try_for_each(|child| child.check_path(ancestor, depth + 1))
     }
     fn check(&self, agent: &Agent) -> Result<()> {
         let actual = agent.session_executor().ok_or(INVALID)?;
@@ -26,36 +55,118 @@ impl Placement {
                 .parent
                 .upgrade()
                 .is_some_and(|p| Arc::ptr_eq(&p, &actual))
-            || agent.journal.is_some()
-            || agent.execution_scope.is_some()
-            || agent.frozen_harness.is_some()
-            || agent.tool_execution_site() != "local"
-            || agent.lineage.is_some()
-            || agent.needs_reconciliation()
-            || agent.persistence_fault
-            || !agent.compaction.empty()
+            || agent.lineage.as_ref().is_some_and(|node| {
+                node.placement
+                    .as_ref()
+                    .is_none_or(|p| Some(&p.binding) != agent.execution_binding())
+            })
         {
             return Err(INVALID);
         }
+        agent.require_specialist_owner()?;
         actual.check_binding(agent.execution_binding())?;
         self.authorize()
     }
-    pub(super) fn bind(&self, parent: &Agent, child: &mut Agent) -> Result<()> {
+    pub(super) fn claim(&self, parent: &Agent, recipe: &Recipe) -> Result<Agent> {
         self.check(parent)?;
-        let executor = self
-            .worker
+        let slot = self
+            .reservation
             .lock()
             .map_err(|_| INVALID)?
             .take()
             .ok_or(INVALID)?;
-        executor.check_binding(Some(&self.binding))?;
-        child.bind_execution_owner(self.binding.clone())?;
-        child.set_session_executor(Some(executor));
+        let child = match slot {
+            Reservation::Lane(executor) => {
+                let mut child = recipe.fresh()?;
+                child.bind_execution_owner(self.binding.clone())?;
+                child.set_session_executor(Some(executor));
+                child
+            }
+            Reservation::Tree(child) => *child,
+        };
+        child
+            .session_executor()
+            .ok_or(INVALID)?
+            .check_binding(Some(&self.binding))?;
+        Ok(child)
+    }
+}
+
+impl Drop for Lineage {
+    fn drop(&mut self) {
+        if let Some(place) = &self.placement {
+            place.release_children();
+        }
+    }
+}
+
+impl Agent {
+    fn check_worker_definition(&self) -> Result<()> {
+        if !self.hooks.is_empty()
+            || self.release.is_some()
+            || self.round_policy.is_some()
+            || self.revision_policy.is_some()
+        {
+            return Err(INVALID);
+        }
         Ok(())
+    }
+
+    /// Consume an unused, independently granted worker Agent as a one-shot
+    /// specialist. Only other explicitly placed specialists may be installed.
+    /// The host must verify the group, parent and child grant before entry.
+    pub fn into_worker_tool(
+        mut self,
+        parent: &Agent,
+        name: &str,
+        description: &str,
+        check: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Result<Specialist> {
+        self.require_specialist_owner()?;
+        self.check_worker_definition()?;
+        if self.next_turn_id() != 1
+            || !self.turns().is_empty()
+            || !matches!(self.residence, resident::Slot::Idle)
+            || self.tools.specialists == 0
+        {
+            return Err(INVALID);
+        }
+        let recipe = self.specialist_recipe()?;
+        let mut children = Vec::new();
+        for registration in self.tools.tools.values() {
+            let member = downcast(registration.tool.as_ref()).ok_or(INVALID)?;
+            if !registration.source.is_trusted_host() || !member.placed() {
+                return Err(INVALID);
+            }
+            member.check(&recipe.selection)?;
+            member.check_parent(&self)?;
+            member.collect_placements(&mut children);
+        }
+        let binding = self.execution_binding().ok_or(INVALID)?.clone();
+        self.events = None;
+        self.delegation_events = None;
+        let offer = Specialist::task(name, description, Target::Fresh(Arc::new(recipe)))?;
+        offer.reserve(
+            parent,
+            binding,
+            Reservation::Tree(Box::new(self)),
+            children,
+            check,
+        )
     }
 }
 
 impl Specialist {
+    fn collect_placements(&self, children: &mut Vec<Arc<Placement>>) {
+        if let Target::Catalog(items) = &self.target {
+            for member in items.values() {
+                member.collect_placements(children);
+            }
+        } else {
+            children.extend(self.placements.iter().cloned());
+        }
+    }
+
     pub(super) fn placed(&self) -> bool {
         !self.placements.is_empty()
             || matches!(&self.target, Target::Catalog(items) if items.values().any(|member| !member.placements.is_empty()))
@@ -80,7 +191,7 @@ impl Specialist {
         }
         for place in &self.placements {
             place.check(agent)?;
-            if place.worker.lock().map_err(|_| INVALID)?.is_some()
+            if place.reservation.lock().map_err(|_| INVALID)?.is_some()
                 && reserve(place.binding.session_id())
             {
                 return Ok(Some(place.clone()));
@@ -93,7 +204,7 @@ impl Specialist {
     /// reservations in order, with no fallback on denial or worker failure.
     /// The trusted owner's check must be short and nonblocking.
     pub fn in_worker(
-        mut self,
+        self,
         parent: &Agent,
         binding: AgentExecutionBinding,
         executor: Arc<dyn SessionExecutor>,
@@ -102,6 +213,32 @@ impl Specialist {
         let Target::Fresh(recipe) = &self.target else {
             return Err(INVALID);
         };
+        let template = recipe.template.as_ref().ok_or(INVALID)?;
+        template.check_worker_definition()?;
+        if !template.tools.tools.is_empty() {
+            return Err(INVALID);
+        }
+        self.reserve(
+            parent,
+            binding,
+            Reservation::Lane(executor),
+            Vec::new(),
+            check,
+        )
+    }
+
+    fn reserve(
+        mut self,
+        parent: &Agent,
+        binding: AgentExecutionBinding,
+        slot: Reservation,
+        children: Vec<Arc<Placement>>,
+        check: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let executor = match &slot {
+            Reservation::Lane(executor) => executor.clone(),
+            Reservation::Tree(child) => child.session_executor().ok_or(INVALID)?,
+        };
         let original = parent.session_executor().ok_or(INVALID)?;
         let owner = parent.execution_binding().ok_or(INVALID)?;
         if self.placements.len() >= crate::tool::MAX_TOOL_CALLS_PER_ROUND
@@ -109,13 +246,6 @@ impl Specialist {
                 p.binding.session_id() == binding.session_id()
                     || p.binding.canonical_ref() == binding.canonical_ref()
             })
-            || !recipe.template.tools.tools.is_empty()
-            || !recipe.template.hooks.is_empty()
-            || recipe.template.release.is_some()
-            || recipe.template.round_policy.is_some()
-            || recipe.template.revision_policy.is_some()
-            || owner.session_id() == binding.session_id()
-            || owner.canonical_ref() == binding.canonical_ref()
             || Arc::ptr_eq(&original, &executor)
             || original.resource_domain() != executor.resource_domain()
         {
@@ -127,9 +257,11 @@ impl Specialist {
             parent: Arc::downgrade(&original),
             issuer: parent.binding_authority.downgrade(),
             binding,
-            worker: Mutex::new(Some(executor)),
+            reservation: Mutex::new(Some(slot)),
+            children,
             check: Box::new(check),
         });
+        place.check_path(owner, 1)?;
         place.check(parent)?;
         if !self.placements.is_empty() {
             self.check_parent(parent)?;

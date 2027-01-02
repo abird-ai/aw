@@ -220,15 +220,26 @@ impl Provider for Delegate {
             call.revalidate()?;
             let request = call.request();
             let last = request.messages().last().unwrap();
-            if request.tools().is_empty() {
-                assert!(matches!(
-                    last.content.as_str(),
-                    "exact diff" | "documentation query"
-                ));
+            if matches!(request.tools(), [only] if only.name == "check_source") {
+                if last.role != Role::Tool {
+                    assert_eq!(last.content, "documentation query");
+                    return ModelReply::calls(
+                        vec![aw_agent_core::ToolCall {
+                            id: "source".into(),
+                            name: "check_source".into(),
+                            arguments: serde_json::json!({"task":"one source"}),
+                        }],
+                        Default::default(),
+                    );
+                }
+                assert_eq!(last.content, "checked");
+                out.text("checked")?;
+            } else if request.tools().is_empty() {
+                assert!(matches!(last.content.as_str(), "exact diff" | "one source"));
                 assert!(request
                     .messages()
                     .iter()
-                    .all(|m| m.content != "private parent"));
+                    .all(|m| !matches!(m.content.as_str(), "private parent" | "private research")));
                 out.text("checked")?;
             } else if last.role == Role::Tool {
                 assert_eq!(last.content, "checked");
@@ -303,6 +314,10 @@ async fn placed_specialists(worker: Worker) -> Result<()> {
         .provider(selection.clone())
         .instructions("private reviewer")
         .build()?;
+    let mut researcher = Agent::builder()
+        .provider(selection.clone())
+        .instructions("private research")
+        .build()?;
     let mut agent = Agent::builder()
         .provider(selection)
         .instructions("private parent")
@@ -319,9 +334,44 @@ async fn placed_specialists(worker: Worker) -> Result<()> {
         .place(&agent, &right, &own_group, offer("stale")?, || Ok(8))
         .is_err());
     let generation = Arc::new(AtomicU64::new(7));
+    // The checker's WithParent means the private research group, not root.
+    own_group.bind(&right, &mut researcher)?;
+    let checker = session("checker")?;
+    let grant = right.child_offers().next().unwrap().grant(None, 9)?;
+    let nested = right
+        .resolve_child(None, None, 9, &[grant])?
+        .prepare(&[], &checker)?;
+    assert!(own_group
+        .place(&researcher, &nested, &workers, offer("bad")?, || Ok(9))
+        .is_err());
+    let check = own_group.place(
+        &researcher,
+        &nested,
+        &own_group,
+        offer("check_source")?,
+        || Ok(9),
+    )?;
+    let spare = session("unused-checker")?;
+    let unused = right
+        .resolve_child(None, None, 9, &[grant])?
+        .prepare(&[], &spare)?;
+    let check = own_group.place(&researcher, &unused, &own_group, check, || Ok(9))?;
+    researcher.register_host_tool(Arc::new(check))?;
+    assert!(researcher.fresh_execution_identity().is_err());
+    let live = generation.clone();
+    let research = workers.place_nested(
+        &agent,
+        &right,
+        &own_group,
+        researcher,
+        ("research", "Check documentation"),
+        move || Ok(live.load(Ordering::Acquire)),
+    )?;
+    agent.register_host_tool(Arc::new(
+        aw_agent_core::Agents::new().insert(research)?.as_tool()?,
+    ))?;
     for (name, prepared, target) in [
         ("review", &left, &workers),
-        ("research", &right, &own_group),
         ("verify", &shared, &shared_group),
     ] {
         let live = generation.clone();
@@ -335,8 +385,6 @@ async fn placed_specialists(worker: Worker) -> Result<()> {
             workers.place(&agent, &next, target, placed, move || {
                 Ok(live.load(Ordering::Acquire))
             })?
-        } else if name == "research" {
-            aw_agent_core::Agents::new().insert(placed)?.as_tool()?
         } else {
             placed
         };
@@ -354,15 +402,25 @@ async fn placed_specialists(worker: Worker) -> Result<()> {
         "{:?}",
         turn.record().error
     );
-    assert_eq!(turn.delegations().len(), 4);
-    assert!(turn
-        .delegations()
+    let receipts = turn.delegations();
+    assert_eq!(receipts.len(), 5);
+    let nested = receipts
         .iter()
-        .any(|d| d.call_id == "delegate" && d.specialist == "research"));
-    assert!(turn
-        .delegations()
+        .find(|d| d.specialist == "check_source")
+        .unwrap();
+    let research = &receipts[nested.parent.unwrap()];
+    assert_eq!(research.call_id, "delegate");
+    assert_eq!(research.specialist, "research");
+    assert_eq!(research.invocations.len(), 2);
+    assert!(receipts
         .iter()
-        .all(|d| d.outcome == Some(Outcome::Completed) && d.invocations.len() == 1));
+        .all(|d| d.outcome == Some(Outcome::Completed)));
+    assert_eq!(
+        receipts.iter().map(|d| d.invocations.len()).sum::<usize>(),
+        6
+    );
+    // Keeping the parent and its evidence must not keep an unused lane busy.
+    own_group.bind(&unused, &mut reviewer.fresh_execution_identity()?)?;
     agent.retire_session_worker().await?;
     Ok(())
 }
