@@ -1328,9 +1328,11 @@ async fn attached_inputs_follow_content_not_position_and_detach_without_dispatch
     let client = session.inputs();
     let run = session.turn(&selection).run_next();
     let draft = client.stage(Input::follow_up("first"), "stage").await?;
-    let revised = client
-        .edit(&draft, Input::follow_up("revised"), "edit")
-        .await?;
+    let mut working = client.read(&draft).await?;
+    working.replace_text(0, 0..5, "revisé")?;
+    assert!(working.replace_text(0, 6..7, "d").is_err());
+    working.replace_text(0, 5..7, "ed")?;
+    let revised = client.edit(&draft, working, "edit").await?;
     assert!(client.enqueue_draft(&draft, "stale").await.is_err());
     let a = client.enqueue_draft(&revised, "first").await?;
     let b = client.enqueue(Input::follow_up("second"), "second").await?;
@@ -1350,16 +1352,16 @@ async fn attached_inputs_follow_content_not_position_and_detach_without_dispatch
     let queue = client.list().await?;
     assert_eq!(queue.pending().len(), 2);
     assert!(matches!(queue.next(),Next::Ready(next) if next.id()==b.id()));
-    assert_eq!(client.status(&b).await?, Status::Pending);
+    assert_eq!(client.status_keyed("second").await?, Status::Pending);
     let cancel = CancellationToken::new();
     cancel.cancel();
     assert!(matches!(
-        client.wait(&b).cancel_on(&cancel).await,
+        client.wait_keyed("second").cancel_on(&cancel).await,
         Err(Error::Cancelled)
     ));
     let (status, replacement) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::try_join!(
-            client.wait(&b).into_future(),
+            client.wait_keyed("second").into_future(),
             client.replace(&moved, Input::follow_up("second"))
         )
     })
@@ -1398,7 +1400,7 @@ async fn attached_inputs_follow_content_not_position_and_detach_without_dispatch
     let reader = handle.inputs(epoch)?;
     assert!(reader.remove(&a).await.is_err());
     let recovered = reader.receipt("first").await?;
-    assert_eq!(reader.status(&recovered).await?, Status::Pending);
+    assert_eq!(reader.status_keyed("first").await?, Status::Pending);
     let later = reader.enqueue(Input::follow_up("later"), "later").await?;
     let changed = reader
         .edit_queue(vec![
@@ -1429,7 +1431,26 @@ async fn review_original_local_ask_without_borrowing_or_replaying_the_agent() ->
     let store = SessionStore::open(&temp.0)?;
     let agent = crate::input_history::tests::new_agent()?;
     let owner = agent.actor().clone();
-    let (session, branch, _) = create(&store, &owner, &temp.0);
+    let (parent, main, origin) = create(&store, &owner, &temp.0);
+    let context = crate::AgentCreateContext {
+        current_project_ref: store.agent_get(&owner, &origin)?.project_ref,
+        current_agent_ref: Some(origin.clone()),
+        binding: parent.binding,
+        auto_sandbox_ref: None,
+        request_id: None,
+        execution_site: "local".into(),
+    };
+    let child =
+        store.host_agent_create(&owner, &origin, "reviewer", &context, Default::default())?;
+    let binding = store.agent_execution_binding(&owner, &child.canonical_ref)?;
+    let (session, branch) = {
+        let c = store.connection()?;
+        (
+            crate::session_in(&c, binding.session_id())?,
+            crate::branch_in(&c, binding.session_id(), binding.branch_id())?,
+        )
+    };
+    let (_, root) = store.activate(&owner, &parent.id, &main.id)?;
     let (view, handle) = store.activate(&owner, &session.id, &branch.id)?;
     let (subject, writer_epoch) =
         store.policy_admission_context(&owner, &session.id, &branch.id)?;
@@ -1444,7 +1465,10 @@ async fn review_original_local_ask_without_borrowing_or_replaying_the_agent() ->
         )?
         .with_approvals(reviews.clone())?
         .with_inputs(handle.clone())?;
-    let approvals = bound.approvals();
+    let parent = root.reviews(writer_epoch)?.approvals();
+    let approvals = parent
+        .clone()
+        .with_child("reviewer".parse().unwrap(), bound.approvals())?;
     let run = bound.turn(&selection).run_next();
     let start = turn_start(&owner);
     handle.begin(start.clone().into()).await?;
@@ -1518,6 +1542,8 @@ async fn review_original_local_ask_without_borrowing_or_replaying_the_agent() ->
     let [a, b, c] = page.items() else {
         panic!("three original Asks")
     };
+    assert_eq!(a.path()[0].as_str(), "reviewer");
+    assert!(parent.receipt(a).await.is_err());
     assert_eq!(a.call().arguments["path"], "report");
     assert!(approvals
         .decide(a, ApproveOnce, b.decision_key())

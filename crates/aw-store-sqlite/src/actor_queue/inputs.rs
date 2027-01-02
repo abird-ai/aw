@@ -280,19 +280,26 @@ impl Owner {
             )?;
             store.host_inputs_commit_send(actor, &send, None)?;
         }
-        self.receipt(name, key)
+        self.receipt(key)
     }
 
-    fn receipt(&self, name: &str, key: &str) -> Result<Submission> {
-        let send = self
-            .store()
-            .published_followup(self.actor(), name, key)?
-            .filter(|s| s.agent_ref() == name && s.after().is_none())
-            .ok_or(Error::Conflict("no matching published Followup"))?;
-        let item = self.submission(send.queue().request_id.clone(), 1);
-        // Reject a matching name without native self-authorship.
-        self.status(&item)?;
-        Ok(item)
+    fn keyed_in(&self, tx: &rusqlite::Connection, key: &str) -> Result<Submission> {
+        let id = crate::host_operation::HostInputOperation::self_followup_id_in(
+            tx,
+            self.actor(),
+            self.agent(),
+            key,
+        )?;
+        Ok(self.submission(id, 1))
+    }
+
+    fn receipt(&self, key: &str) -> Result<Submission> {
+        self.read(|tx, _| {
+            let item = self.keyed_in(tx, key)?;
+            // A superseded publication still identifies the original revision.
+            self.matching_in(tx, &item)?;
+            Ok(item)
+        })
     }
 
     fn matching_in(
@@ -334,9 +341,17 @@ impl Owner {
         }
         Ok(Some(custody.current))
     }
-    fn status(&self, item: &Submission) -> Result<Status> {
+    fn status(&self, target: &Target<'_>) -> Result<Status> {
         self.read(|tx, process| {
             let agent = self.agent();
+            let keyed;
+            let item = match target {
+                Target::Submission(item) => *item,
+                Target::Key(key) => {
+                    keyed = self.keyed_in(tx, key)?;
+                    &keyed
+                }
+            };
             let Some(fact) = self.matching_in(tx, item)? else {
                 return Ok(Status::Superseded);
             };
@@ -569,7 +584,7 @@ impl Inputs {
                 if sent.input_ids[0] != draft.id {
                     return Err(Error::Conflict("original Send differs from Add"));
                 }
-                return o.receipt(&name, &key);
+                return o.receipt(&key);
             }
             draft.plan = o.store().host_inputs_pristine_revision(
                 o.actor(),
@@ -585,16 +600,30 @@ impl Inputs {
     }
     pub async fn receipt(&self, key: &str) -> Result<Submission> {
         let key = checked_key(key)?;
-        self.io(move |o| o.receipt(&o.canonical()?, &key)).await
+        self.io(move |o| o.receipt(&key)).await
     }
     pub async fn status(&self, item: &Submission) -> Result<Status> {
         let item = item.clone();
-        self.io(move |o| o.status(&item)).await
+        self.io(move |o| o.status(&Target::Submission(&item))).await
+    }
+    /// Resolve the original Send and its current disposition in one snapshot.
+    /// Missing evidence is not proof that delivery never started.
+    pub async fn status_keyed(&self, key: &str) -> Result<Status> {
+        let key = checked_key(key)?;
+        self.io(move |o| o.status(&Target::Key(&key))).await
     }
     pub fn wait<'a>(&'a self, item: &'a Submission) -> Wait<'a> {
         Wait {
             inputs: self,
-            item,
+            target: Target::Submission(item),
+            stop: None,
+        }
+    }
+    /// Recheck the original key on every wake, without driving delivery.
+    pub fn wait_keyed<'a>(&'a self, key: &'a str) -> Wait<'a> {
+        Wait {
+            inputs: self,
+            target: Target::Key(key),
             stop: None,
         }
     }
@@ -605,10 +634,15 @@ fn checked_key(key: &str) -> Result<String> {
     Ok(key.to_owned())
 }
 
+enum Target<'a> {
+    Submission(&'a Submission),
+    Key(&'a str),
+}
+
 #[must_use = "await to observe the original submission; no execution is started"]
 pub struct Wait<'a> {
     inputs: &'a Inputs,
-    item: &'a Submission,
+    target: Target<'a>,
     stop: Option<&'a CancellationToken>,
 }
 impl<'a> Wait<'a> {
@@ -621,7 +655,10 @@ impl<'a> Wait<'a> {
         // and writer revocation need a bounded refresh even without a pulse.
         let mut wake = self.inputs.0.store().event_wake_receiver();
         loop {
-            let status = self.inputs.status(self.item).await?;
+            let status = match self.target {
+                Target::Submission(item) => self.inputs.status(item).await?,
+                Target::Key(key) => self.inputs.status_keyed(key).await?,
+            };
             if !status.is_pending() {
                 return Ok(status);
             }

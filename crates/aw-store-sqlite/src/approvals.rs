@@ -4,6 +4,7 @@ use super::*;
 use crate::SessionHandle;
 pub use aw_agent_core::ApprovalDecision;
 use aw_agent_core::{CancellationToken, SessionAccess, SessionApprovals, ToolCall, TurnJournal};
+use aw_control::OperationKey;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::Notify;
 
@@ -49,6 +50,7 @@ pub struct Reviews(Arc<Owner>);
 pub struct Approvals {
     owner: Arc<Owner>,
     access: Option<SessionAccess>,
+    children: Arc<Vec<(OperationKey, Approvals)>>,
 }
 
 struct Slot {
@@ -68,8 +70,13 @@ impl Slot {
 }
 /// One unmodifiable displayed action, bound to its original owner.
 #[derive(Clone)]
-pub struct Request(Arc<Slot>);
+pub struct Request(Arc<Slot>, Vec<OperationKey>);
 impl Request {
+    /// Original private child creation keys, starting at this review client.
+    pub fn path(&self) -> &[OperationKey] {
+        &self.1
+    }
+
     pub fn call(&self) -> &ToolCall {
         &self.0.action.call
     }
@@ -166,6 +173,7 @@ impl SessionApprovals for Reviews {
         Ok(Approvals {
             owner: self.0,
             access: Some(access),
+            children: Default::default(),
         })
     }
 }
@@ -228,6 +236,7 @@ impl Reviews {
         Approvals {
             owner: self.0.clone(),
             access: None,
+            children: Default::default(),
         }
     }
     /// Only after the original Ask commits. The check must be a short,
@@ -261,7 +270,7 @@ impl Reviews {
             check: Box::new(check),
             wake: Notify::new(),
         });
-        let request = Request(slot.clone());
+        let request = Request(slot.clone(), Vec::new());
         let client = self.approvals();
         if client.receipt(&request).await? != Receipt::Pending {
             return Err(Error::Conflict("original approval is not pending"));
@@ -291,25 +300,136 @@ impl Approvals {
         }
         Ok(())
     }
+    /// Explicitly compose already-authorized clients. No discovery or transfer
+    /// of approval rights. Recheck the published path on display and vote.
+    pub fn with_child(mut self, creation: OperationKey, child: Self) -> Result<Self> {
+        let parent = &self.owner.handle;
+        let nested = &child.owner.handle;
+        if parent.actor() != nested.actor()
+            || !parent.store().shares_owner(&nested.store())
+            || parent.session_id() == nested.session_id()
+            || self.children.iter().any(|(key, c)| {
+                *key == creation || c.owner.handle.session_id() == nested.session_id()
+            })
+            || self.count() + child.count() > 32
+        {
+            return Err(Error::Denied("incompatible private review clients"));
+        }
+        Arc::make_mut(&mut self.children).push((creation, child));
+        Ok(self)
+    }
+    fn count(&self) -> usize {
+        1 + self
+            .children
+            .iter()
+            .map(|(_, child)| child.count())
+            .sum::<usize>()
+    }
+    fn child(&self, key: &OperationKey) -> Result<&Self> {
+        self.children
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, c)| c)
+            .ok_or(Error::Denied("unknown private review path"))
+    }
+    fn verify_edge(
+        &self,
+        tx: &rusqlite::Connection,
+        key: &OperationKey,
+        child: &Self,
+    ) -> Result<()> {
+        let reference = |owner: &Owner| {
+            let session = owner.handle.session_id();
+            let actor = owner.handle.actor();
+            if owner.handle.branch()?.id != owner.branch
+                || !crate::principal_is_session_owner(tx, session, actor)?
+                || crate::workspace_writer::verify_writer_epoch_for_session(
+                    tx,
+                    session,
+                    owner.writer,
+                )?
+                .state
+                    != "active"
+            {
+                return Err(Error::Conflict("review branch or writer changed"));
+            }
+            let user = crate::session_owner_user(tx, session)?;
+            crate::history_owner::source::require_private_audience(tx, session, &user)?;
+            crate::agent_owner::canonical_ref(
+                tx,
+                crate::agent_owner::AgentKey::new(session, &owner.branch),
+            )
+        };
+        let published = crate::host_operation::created_child_in(
+            tx,
+            self.owner.handle.actor(),
+            &reference(&self.owner)?,
+            key,
+        )?;
+        if published.as_str() != reference(&child.owner)? {
+            return Err(Error::Denied("wrong private review child"));
+        }
+        Ok(())
+    }
+    fn collect(&self, path: &mut Vec<OperationKey>, items: &mut Vec<Request>) -> Result<()> {
+        self.check()?;
+        for slot in self.owner.slots()? {
+            if items.len() >= MAX_ADMISSIONS_PER_TURN {
+                return Err(Error::Limit("private review page full"));
+            }
+            (slot.check)()?;
+            items.push(Request(slot, path.clone()));
+        }
+        for (key, child) in self.children.iter() {
+            path.push(key.clone());
+            child.collect(path, items)?;
+            path.pop();
+        }
+        Ok(())
+    }
+    fn checked_owner(
+        &self,
+        request: &Request,
+        tx: Option<&rusqlite::Connection>,
+    ) -> Result<&Owner> {
+        let mut client = self;
+        if tx.is_none() {
+            client.check()?;
+        }
+        for key in request.path() {
+            let child = client.child(key)?;
+            if let Some(tx) = tx {
+                client.verify_edge(tx, key, child)?;
+            } else {
+                child.check()?;
+            }
+            client = child;
+        }
+        if !request.0.owner.ptr_eq(&Arc::downgrade(&client.owner)) {
+            return Err(Error::Denied("wrong review binding"));
+        }
+        Ok(&client.owner)
+    }
     pub async fn pending(&self) -> Result<Page> {
         let client = self.clone();
         aw_store_api::blocking(move || {
-            client.check()?;
-            let slots = client.owner.slots()?;
-            for slot in &slots {
-                (slot.check)()?;
-            }
+            let mut requests = Vec::new();
+            client.collect(&mut Vec::new(), &mut requests)?;
             let mut c = client.owner.handle.execution_connection()?;
             let tx = db(c.transaction())?;
             let mut page = Vec::new();
-            for slot in slots {
-                if Receipt::of(&client.owner.check(&tx, &slot)?)? == Receipt::Pending {
-                    page.push(Request(slot))
+            for request in requests {
+                let owner = client.checked_owner(&request, Some(&tx))?;
+                if Receipt::of(&owner.check(&tx, &request.0)?)? == Receipt::Pending {
+                    page.push(request)
                 }
             }
             db(tx.commit())?;
             drop(c);
             client.check()?;
+            for request in &page {
+                client.checked_owner(request, None)?;
+            }
             Ok(Page(page))
         })
         .await
@@ -329,22 +449,21 @@ impl Approvals {
         self.vote(request, Some(decision)).await
     }
     async fn vote(&self, request: &Request, decision: Option<ApprovalDecision>) -> Result<Receipt> {
-        if !request.0.owner.ptr_eq(&Arc::downgrade(&self.owner)) {
-            return Err(Error::Denied("wrong review binding"));
-        }
         let client = self.clone();
-        let slot = request.0.clone();
+        let request = request.clone();
         aw_store_api::blocking(move || {
-            client.check()?;
+            let handle = &client.checked_owner(&request, None)?.handle;
+            let slot = &request.0;
             (slot.check)()?;
-            let handle = &client.owner.handle;
             let mut c = handle.execution_connection()?;
             let tx = db(c.transaction_with_behavior(if decision.is_some() {
                 TransactionBehavior::Immediate
             } else {
                 TransactionBehavior::Deferred
             }))?;
-            let current = client.owner.check(&tx, &slot)?;
+            let current = client
+                .checked_owner(&request, Some(&tx))?
+                .check(&tx, slot)?;
             let fact = if let Some(decision) = decision {
                 let approve = decision == ApprovalDecision::ApproveOnce;
                 let fact = SessionStore::decide_in(
@@ -362,7 +481,7 @@ impl Approvals {
                 current
             };
             drop(c);
-            client.check()?;
+            client.checked_owner(&request, None)?;
             Receipt::of(&fact)
         })
         .await

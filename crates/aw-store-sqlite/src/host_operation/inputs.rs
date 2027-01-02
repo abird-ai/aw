@@ -51,6 +51,75 @@ pub(super) fn receipt_and_result_in(
 pub(crate) struct HostInputOperation(HostOperation);
 
 impl HostInputOperation {
+    fn self_operation_in(
+        c: &Connection,
+        actor: &PrincipalId,
+        agent: agent_owner::AgentKey<'_>,
+        reference: &str,
+        key: &str,
+        kind: HostOperationKind,
+    ) -> Result<Locator> {
+        let denied = || Error::Denied("expected the owner's original self-sent Input");
+        let (_, locator) = super::origin_locator_in(c, actor, reference, key)?
+            .filter(|(session, l)| {
+                session == agent.session
+                    && l.origin_branch == agent.branch
+                    && l.target_session == agent.session
+                    && l.target_branch == agent.branch
+                    && l.kind == kind
+            })
+            .ok_or_else(denied)?;
+        let original: String = crate::db(c.query_row(
+            "SELECT actor FROM audit WHERE session_id=?1 AND action=?2
+                 AND json_extract(data_json,'$.request_id')=?3",
+            rusqlite::params![agent.session, super::ACTION, locator.request_id],
+            |row| row.get(0),
+        ))?;
+        if original != actor.as_str() {
+            return Err(denied());
+        }
+        Ok(locator)
+    }
+
+    /// Resolve only the original self-Send. Observation must not construct a
+    /// PublishedFollowup or refresh the revision authorized for execution.
+    pub(crate) fn self_followup_id_in(
+        c: &Connection,
+        actor: &PrincipalId,
+        agent: agent_owner::AgentKey<'_>,
+        key: &str,
+    ) -> Result<String> {
+        let reference = agent_owner::canonical_ref(c, agent)?;
+        let missing = || Error::Conflict("no retained native Followup; inspect original operation");
+        let locator = Self::self_operation_in(
+            c,
+            actor,
+            agent,
+            &reference,
+            key,
+            HostOperationKind::InputsSend,
+        )?;
+        let (receipt, result) = receipt_and_result_in(c, &reference, &locator)?;
+        let [id] = receipt.input_ids.as_slice() else {
+            return Err(missing());
+        };
+        let item = &result["sent"][0];
+        if receipt.state != crate::AgentInputMutationState::Applied
+            || item["creator"] != locator.caller_user
+            || item["last_editor"] != locator.caller_user
+            || item["intent"]
+                != serde_json::json!(crate::AgentInputIntent::Followup { after: None })
+        {
+            return Err(missing());
+        }
+        Ok(agent_input_plan::runtime_request_id(
+            &locator.request_id,
+            &reference,
+            id,
+            "followup",
+        ))
+    }
+
     /// The owner must have added, last edited and published this single
     /// control from this Agent to itself. Never trust a caller-built receipt.
     pub(crate) fn self_control_in(
@@ -63,25 +132,8 @@ impl HostInputOperation {
     ) -> Result<(u64, String)> {
         let reference = agent_owner::canonical_ref(c, agent)?;
         let denied = || Error::Denied("expected the owner's original self-sent control");
-        let lookup = |key: &str, kind| {
-            let (_, locator) = super::origin_locator_in(c, actor, &reference, key)?
-                .filter(|(session, l)| {
-                    session == agent.session
-                        && l.origin_branch == agent.branch
-                        && l.target_session == agent.session
-                        && l.target_branch == agent.branch
-                        && l.kind == kind
-                })
-                .ok_or_else(denied)?;
-            let original: String = crate::db(c.query_row(
-                "SELECT actor FROM audit WHERE session_id=?1 AND action=?2
-                 AND json_extract(data_json,'$.request_id')=?3",
-                rusqlite::params![agent.session, super::ACTION, locator.request_id],
-                |row| row.get(0),
-            ))?;
-            if original != actor.as_str() {
-                return Err(denied());
-            }
+        let lookup = |key: &str, kind| -> Result<_> {
+            let locator = Self::self_operation_in(c, actor, agent, &reference, key, kind)?;
             let (receipt, result) = receipt_and_result_in(c, &reference, &locator)?;
             Ok((receipt, result, locator.caller_user))
         };

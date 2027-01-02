@@ -618,12 +618,13 @@ wait again if needed. No polling the latest Turn and hoping it belongs
 to your request.
 
 After losing the reply, recover the **original** publication under current
-access. For a single enqueue:
+access. The private SQLite client can inspect a single native self-Send
+by key without reconstructing an edit token. `receipt` returns the original
+`Submission` directly if a local handle is needed.
 
 ```rust
-let receipt = inputs.receipt(&original_key).await?;
-let pending = receipt.submission()?;
-let current = inputs.status(&pending).await?;
+let current = inputs.status_keyed(&original_key).await?;
+let outcome = inputs.wait_keyed(&original_key).cancel_on(&leave_view).await?;
 ```
 
 - **Identity.** Bind the original target and publication to the submitted
