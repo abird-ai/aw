@@ -22,18 +22,37 @@ impl Agents {
         self.0.insert(member.spec.name.clone(), member);
         Ok(self)
     }
-    pub fn select(&self, names: &[&str]) -> Result<Self> {
+    fn selected(&self, names: &[&str]) -> Result<Vec<&Specialist>> {
         if names.is_empty() || names.len() > CATALOG {
             return Err(Error::Limit("expected 1..256 specialists"));
         }
-        names.iter().try_fold(Self::new(), |set, name| {
-            set.insert(
+        let mut members = names
+            .iter()
+            .map(|name| {
                 self.0
                     .get(*name)
-                    .ok_or(Error::Denied("specialist not selected"))?
-                    .clone(),
-            )
-        })
+                    .ok_or(Error::Denied("specialist not selected"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        members.sort_unstable_by(|a, b| a.spec.name.cmp(&b.spec.name));
+        if members
+            .windows(2)
+            .any(|pair| pair[0].spec.name == pair[1].spec.name)
+        {
+            return Err(Error::Conflict("invalid or duplicate specialist"));
+        }
+        Ok(members)
+    }
+    fn snapshot(members: Vec<&Specialist>) -> Self {
+        Self(
+            members
+                .into_iter()
+                .map(|m| (m.spec.name.clone(), m.clone()))
+                .collect(),
+        )
+    }
+    pub fn select(&self, names: &[&str]) -> Result<Self> {
+        Ok(Self::snapshot(self.selected(names)?))
     }
     /// Rank only the exact authorized set. Higher scores win; ties use the
     /// original name. Omit the Tool on no matches. The scorer is local and
@@ -44,23 +63,24 @@ impl Agents {
         limit: usize,
         mut score: impl FnMut(&str, &str) -> Option<u32>,
     ) -> Result<Self> {
-        let selected = self.select(allowed)?;
-        let ranked = selected.top(limit, |spec| score(&spec.name, &spec.description))?;
-        ranked
-            .into_iter()
-            .try_fold(Self::new(), |set, member| set.insert(member.clone()))
+        // Validate the complete set before scoring. Clone schemas and pins
+        // only for winners, not for every candidate in a large catalog.
+        let ranked = Self::top(self.selected(allowed)?, limit, |spec| {
+            score(&spec.name, &spec.description)
+        })?;
+        Ok(Self::snapshot(ranked))
     }
 
-    fn top(
-        &self,
+    fn top<'a>(
+        members: impl IntoIterator<Item = &'a Specialist>,
         limit: usize,
         mut score: impl FnMut(&ToolSpec) -> Option<u32>,
-    ) -> Result<Vec<&Specialist>> {
+    ) -> Result<Vec<&'a Specialist>> {
         if !(1..=OFFER).contains(&limit) {
             return Err(Error::Limit("expected 1..32 ranked specialists"));
         }
         let mut ranked = Vec::with_capacity(limit);
-        for member in self.0.values() {
+        for member in members {
             if let Some(value) = score(&member.spec) {
                 let pos = ranked.partition_point(|&(other, _)| other >= value);
                 if pos < limit {
@@ -164,7 +184,7 @@ impl Tool for Search {
             ctx.check_cancellation()?;
             self.validate(args)?;
             let query = args["query"].as_str().ok_or(ARGUMENTS)?.trim();
-            let ranked = self.members.top(self.limit, |s| {
+            let ranked = Agents::top(self.members.0.values(), self.limit, |s| {
                 if s.name == query {
                     Some(3)
                 } else if s.name.contains(query) {
