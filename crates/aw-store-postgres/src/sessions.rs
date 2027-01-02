@@ -66,6 +66,20 @@ pub struct Sessions {
     writer: Writer,
 }
 
+/// Evidence on a blocked head, not an attached Turn or permission to resume.
+/// Absence of a detached settlement is not proof of non-dispatch.
+pub struct RetainedTurn {
+    pub opening: TurnStart,
+    pub receipts: aw_agent_core::journal::OriginalRunReceipts,
+    pub detached: Option<TurnRecord>,
+}
+
+enum Facts {
+    History,
+    Entries(i64),
+    Retained(i64),
+}
+
 impl Postgres {
     /// Explicit enrollment. The writer is checked in every transaction.
     pub fn sessions(&self, writer: &Writer) -> Result<Sessions> {
@@ -84,6 +98,22 @@ impl super::Invocations<'_, '_> {
     /// and delivery remain separate owner checks.
     pub async fn check_writer(&mut self, writer: &Writer) -> Result<()> {
         bounded(self.store.sessions(writer)?.check(self.tx)).await
+    }
+
+    /// Create a Session and link its provisional coordinates to application
+    /// records inside this transaction. No journal escapes before commit.
+    pub async fn create(
+        &mut self,
+        writer: &Writer,
+        title: &str,
+        binding: SessionBinding,
+    ) -> Result<InvocationScope> {
+        let sessions = self.store.sessions(writer)?;
+        let view = bounded(sessions.create_in(self.tx, title, binding)).await?;
+        Ok(InvocationScope {
+            session_id: view.session.id,
+            branch_id: view.branch.id,
+        })
     }
 
     /// Provisional workflow link only. Roll back on error or abandonment;
@@ -146,15 +176,10 @@ impl Sessions {
     }
 
     pub async fn create(&self, title: &str, binding: SessionBinding) -> Result<OpenedBranch> {
-        transition::validate_title(title)?;
-        transition::validate_binding(&binding)?;
         bounded(async {
             let mut client = self.client().await?;
             let tx = client.transaction().await.map_err(database)?;
-            self.check(&tx).await?;
-            let view = self
-                .insert(&tx, id()?, title, binding, HistoryState::default(), None)
-                .await?;
+            let view = self.create_in(&tx, title, binding).await?;
             let opened = self.opened(view)?;
             tx.commit().await.map_err(database)?;
             Ok(opened)
@@ -172,6 +197,19 @@ impl Sessions {
             Ok(opened)
         })
         .await
+    }
+
+    async fn create_in(
+        &self,
+        tx: &Transaction<'_>,
+        title: &str,
+        binding: SessionBinding,
+    ) -> Result<SessionView> {
+        transition::validate_title(title)?;
+        transition::validate_binding(&binding)?;
+        self.check(tx).await?;
+        self.insert(tx, id()?, title, binding, HistoryState::default(), None)
+            .await
     }
 
     async fn fork_in(&self, tx: &Transaction<'_>, request: &Fork) -> Result<SessionView> {
@@ -319,7 +357,12 @@ impl Sessions {
         .await
     }
 
-    async fn load(&self, tx: &Transaction<'_>, session: &str, branch: &str) -> Result<SessionView> {
+    async fn locked_head(
+        &self,
+        tx: &Transaction<'_>,
+        session: &str,
+        branch: &str,
+    ) -> Result<(SessionInfo, bool, bool)> {
         if branch != MAIN || session.len() != 32 || !session.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err(Error::Denied("invalid Session or branch"));
@@ -330,7 +373,7 @@ impl Sessions {
             .query_opt(
                 &format!(
                     "SELECT session_id,created_at,updated_at,next_turn,info,
-                (active IS NOT NULL OR active_generation IS NOT NULL) AS busy,review
+                active IS NOT NULL AS busy,active_generation,review
                 FROM {schema}.aw_sessions
                 WHERE store_id=$1 AND tenant=$2 AND principal=$3 AND session_id=$4 FOR SHARE"
                 ),
@@ -342,11 +385,82 @@ impl Sessions {
         let info = self.info(&row)?;
         let busy: bool = row.try_get("busy").map_err(database)?;
         let review: bool = row.try_get("review").map_err(database)?;
+        let epoch: Option<i64> = row.try_get("active_generation").map_err(database)?;
+        if busy != epoch.is_some() || epoch.is_some_and(|v| v <= 0) {
+            return Err(Error::Storage("invalid PostgreSQL active writer"));
+        }
+        Ok((info, busy, review))
+    }
+
+    /// Inspect only the exact unadvanced head, including a result deposited
+    /// by a retired writer. Never adopt a claim, attach or acknowledge it.
+    pub async fn inspect_active(
+        &self,
+        session: &str,
+        branch: &str,
+        turn: u64,
+    ) -> Result<RetainedTurn> {
+        bounded(async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.map_err(database)?;
+            let (info, busy, _) = self.locked_head(&tx, session, branch).await?;
+            if !busy || info.next_turn != turn {
+                return Err(Error::Conflict("not the original blocked Turn"));
+            }
+            let mut rows = self
+                .read_facts(&tx, session, Facts::Retained(turn as i64))
+                .await?
+                .into_iter();
+            let first = rows
+                .next()
+                .ok_or(Error::Storage("missing PostgreSQL opening"))?;
+            let opening: TurnStart = decode(&first, "fact")?;
+            if first.try_get::<_, &str>("kind").map_err(database)? != "begin"
+                || first.try_get::<_, i32>("step").map_err(database)? != 0
+                || opening.turn_id != turn
+                || opening.identity.actor != info.owner
+            {
+                return Err(Error::Storage("invalid PostgreSQL opening"));
+            }
+            let mut entries = Vec::with_capacity(rows.len());
+            let mut detached = None;
+            for row in rows {
+                if detached.is_some()
+                    || row.try_get::<_, i32>("step").map_err(database)? != entries.len() as i32 + 1
+                {
+                    return Err(Error::Storage("incomplete PostgreSQL journal"));
+                }
+                match row.try_get::<_, &str>("kind").map_err(database)? {
+                    "entry" => {
+                        let entry = decode(&row, "fact")?;
+                        transition::validate_entry(&info.owner, &entries, &entry)?;
+                        entries.push(entry);
+                    }
+                    "detached" => detached = Some(decode(&row, "fact")?),
+                    _ => return Err(Error::Storage("invalid blocked Turn fact")),
+                }
+            }
+            let receipts = match &detached {
+                Some(result) => transition::settlement_receipts(&opening, entries, result)?,
+                None => aw_agent_core::journal::project_run_receipts(entries.into_iter().map(Ok))?,
+            };
+            tx.commit().await.map_err(database)?;
+            Ok(RetainedTurn {
+                opening,
+                receipts,
+                detached,
+            })
+        })
+        .await
+    }
+
+    async fn load(&self, tx: &Transaction<'_>, session: &str, branch: &str) -> Result<SessionView> {
+        let (info, busy, review) = self.locked_head(tx, session, branch).await?;
         let mut history = HistoryState {
             needs_reconciliation: busy || review,
             ..Default::default()
         };
-        let rows = self.read_facts(tx, session, None).await?;
+        let rows = self.read_facts(tx, session, Facts::History).await?;
         for row in rows {
             let turn: TurnRecord = decode(&row, "fact")?;
             if row.try_get::<_, i64>("turn_id").map_err(database)? != turn.id as i64
@@ -402,17 +516,19 @@ impl Sessions {
         &self,
         tx: &Transaction<'_>,
         session: &str,
-        turn: Option<i64>,
+        projection: Facts,
     ) -> Result<Vec<Row>> {
         let schema = self.schema();
-        let (kind, limit) = if turn.is_some() {
-            ("entry", 512)
-        } else {
-            ("finish", MAX_TURNS)
+        let (predicate, turn, limit, budget) = match projection {
+            Facts::History => ("kind='finish'", None, MAX_TURNS, MAX_LOAD),
+            Facts::Entries(turn) => ("kind='entry'", Some(turn), 512, MAX_LOAD),
+            // Exclude a prior inspection note at step -1. The opening and
+            // detached settlement each have their own single-fact bound.
+            Facts::Retained(turn) => ("step>=0", Some(turn), 514, MAX_LOAD + 2 * MAX_FACT),
         };
         let filter = format!(
             "FROM {schema}.aw_facts WHERE store_id=$1 AND tenant=$2 AND session_id=$3
-            AND kind='{kind}' AND ($4::bigint IS NULL OR turn_id=$4)"
+            AND {predicate} AND ($4::bigint IS NULL OR turn_id=$4)"
         );
         let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
             &[&self.store_id(), &self.tenant(), &session, &turn];
@@ -424,12 +540,12 @@ impl Sessions {
             .await
             .map_err(database)?;
         if totals.try_get::<_, i64>(0).map_err(database)? > limit
-            || totals.try_get::<_, i64>(1).map_err(database)? > MAX_LOAD as i64
+            || totals.try_get::<_, i64>(1).map_err(database)? > budget as i64
         {
             return Err(Error::Limit("Session history needs a bounded projection"));
         }
         tx.query(
-            &format!("SELECT fact,turn_id,step {filter} ORDER BY turn_id,step"),
+            &format!("SELECT fact,turn_id,step,kind {filter} ORDER BY turn_id,step"),
             args,
         )
         .await
@@ -551,7 +667,9 @@ impl Cursor {
                 if active != Some(&self.nonce) || epoch != Some(s.writer.generation()) {
                     return Err(Error::Conflict("not the original PostgreSQL Turn owner"));
                 }
-                let rows = s.read_facts(&tx, &self.session, Some(turn)).await?;
+                let rows = s
+                    .read_facts(&tx, &self.session, Facts::Entries(turn))
+                    .await?;
                 let mut prior = Vec::with_capacity(rows.len());
                 for row in &rows {
                     if row.try_get::<_, i32>("step").map_err(database)? != prior.len() as i32 + 1 {

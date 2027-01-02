@@ -402,6 +402,17 @@ pub fn validate_settlement(
     entries: Vec<JournalEntry>,
     turn: &Turn,
 ) -> Result<bool> {
+    let receipts = settlement_receipts(start, entries, turn)?;
+    Ok(turn.needs_reconciliation || receipts.has_unfinished_effect)
+}
+
+/// Project committed receipts for inspection under the same checks used
+/// before settlement. Source custody and disclosure remain with the owner.
+pub fn settlement_receipts(
+    start: &TurnStart,
+    entries: Vec<JournalEntry>,
+    turn: &Turn,
+) -> Result<aw_agent_core::journal::OriginalRunReceipts> {
     validate_finished(start, turn)?;
     validate_tool_declarations(&entries, turn)?;
     turn.validate_authored_tools()?;
@@ -412,5 +423,5 @@ pub fn validate_settlement(
     {
         return Err(Error::Denied("Turn differs from original receipts"));
     }
-    Ok(turn.needs_reconciliation || receipts.has_unfinished_effect)
+    Ok(receipts)
 }

@@ -7,7 +7,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 pub use tokio_postgres::{Config, Transaction};
 
 mod sessions;
-pub use sessions::Sessions;
+pub use sessions::{RetainedTurn, Sessions};
 
 const WAIT: Duration = Duration::from_secs(5);
 

@@ -235,11 +235,16 @@ async fn postgres_borrows_and_reconciles_across_two_instances() {
     let writer = Writer::new(op.writer().namespace().clone(), local, 5).unwrap();
     let sessions = store.sessions(&writer).unwrap();
     let remote = peer.sessions(&writer).unwrap();
-    let branch = sessions
-        .create("Fixture", support::binding(&socket))
+    let mut tx = client.transaction().await.unwrap();
+    let scope = store
+        .in_transaction(&mut tx)
+        .create(&writer, "Fixture", support::binding(&socket))
         .await
         .unwrap();
-    let id = branch.view().session.id.clone();
+    let id = scope.session_id;
+    assert!(remote.open(&id, "main").await.is_err());
+    tx.commit().await.unwrap();
+    let branch = sessions.open(&id, "main").await.unwrap();
     let stale = remote.open(&id, "main").await.unwrap();
     let past = aw_store::Fork::new(stale.view(), "past", 1).unwrap();
     support::drive(branch).await;
@@ -357,6 +362,8 @@ async fn postgres_borrows_and_reconciles_across_two_instances() {
         .unwrap()
         .require_commit()
         .unwrap();
+    let running = remote.inspect_active(&id, "main", 2).await.unwrap();
+    assert!(running.detached.is_none() && running.receipts.has_unfinished_effect);
     client
         .batch_execute("SET search_path=aw,pg_catalog")
         .await
@@ -423,15 +430,14 @@ async fn postgres_borrows_and_reconciles_across_two_instances() {
         .await
         .unwrap();
     assert!(winner.finish(detached.into()).await.is_err());
-    assert_eq!(client.query_one("SELECT count(*) FROM aw.aw_facts WHERE session_id=$1 AND kind='detached' AND turn_id=2",&[&id])
-        .await.unwrap().get::<_,i64>(0),1);
+    assert!(remote.inspect_active(&id, "main", 2).await.is_err());
     let successor = Writer::new(writer.namespace().clone(), writer.principal().clone(), 6).unwrap();
-    let blocked = peer
-        .sessions(&successor)
-        .unwrap()
-        .open(&id, "main")
-        .await
-        .unwrap();
+    let current = peer.sessions(&successor).unwrap();
+    let retained = current.inspect_active(&id, "main", 2).await.unwrap();
+    assert_eq!(retained.detached.unwrap().answer, "kept");
+    assert!(!retained.receipts.has_unfinished_effect);
+    assert!(current.inspect_active(&id, "main", 1).await.is_err());
+    let blocked = current.open(&id, "main").await.unwrap();
     assert_eq!(blocked.view().history.turns.len(), 1);
     assert!(blocked.view().history.needs_reconciliation);
     assert!(winner
