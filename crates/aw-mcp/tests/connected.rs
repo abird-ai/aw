@@ -1,5 +1,5 @@
 use aw_agent_core::{
-    Agent, AgentOptions, ModelCall, ModelFuture, ModelOutput, Provider, Result, ToolEffect,
+    Agent, AgentOptions, Input, ModelCall, ModelFuture, ModelOutput, Provider, Result, ToolEffect,
 };
 use aw_mcp::{Mcp, Options};
 use std::sync::Arc;
@@ -55,16 +55,28 @@ async fn named_peer_separates_tools_prompts_and_exact_resource_reads() -> Result
         docs.resources().read(URI).await?[0].text.as_deref(),
         Some("unresolved")
     );
-    let prompt = docs
+    let reviewed = docs
         .prompts()
         .get("review")?
         .arg("path", "src/lib.rs")?
-        .resolve()
+        .resolve_pinned()
         .await?;
+    let prompt = reviewed.rows()?;
+    assert_eq!(reviewed.source(), docs.source());
     assert_eq!(prompt.len(), 2);
     assert_eq!(prompt[0].role.as_deref(), Some("user"));
     assert_eq!(prompt[1].role.as_deref(), Some("assistant"));
     assert_eq!(prompt[1].server, "docs");
+    // Only the reviewed user field enters a working copy. No synthetic
+    // assistant message, remote instructions, new grant or model request.
+    let input = reviewed.project(|source, rows| {
+        assert_eq!(source, docs.source());
+        assert_eq!(rows[0].role.as_deref(), Some("user"));
+        let path = rows[0].text.as_deref().unwrap();
+        assert_eq!(path, "src/lib.rs");
+        Ok(Input::follow_up(format!("Review {path}")))
+    })?;
+    assert_eq!(input.into_text()?.1, "Review src/lib.rs");
     let stale = docs
         .prompts()
         .get("review")?
@@ -81,6 +93,7 @@ async fn named_peer_separates_tools_prompts_and_exact_resource_reads() -> Result
     .await
     .expect("Tool notification must invalidate the original offer");
     assert!(stale.resolve().await.is_err());
+    assert!(reviewed.project::<()>(|_, _| panic!("expired")).is_err());
     assert!(docs.prompts().get("review").is_err());
     assert_eq!(
         docs.resources().read(URI).await?[0].text.as_deref(),
@@ -92,7 +105,15 @@ async fn named_peer_separates_tools_prompts_and_exact_resource_reads() -> Result
     assert!(tools.install(&mut second).is_err());
     assert!(second.registered_tool_names().is_empty());
     let pending = document("result")?;
-    docs.revoke();
+    let guide = docs.resources().read_pinned(URI).await?;
+    assert!(guide
+        .project(|_, rows| {
+            assert_eq!(rows[0].uri.as_deref(), Some(URI));
+            docs.revoke();
+            Ok(())
+        })
+        .is_err());
+    assert!(guide.rows().is_err());
     assert!(pending.resolve().await.is_err());
     assert!(docs.resources().read(URI).await.is_err());
     assert!(agent.turns().is_empty());

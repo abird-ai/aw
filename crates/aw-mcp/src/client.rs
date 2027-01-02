@@ -1,6 +1,7 @@
 //! One explicitly selected peer. A permission to resolve data is not a
 //! model grant, and retrieved content never becomes a system instruction.
 use super::*;
+use std::sync::atomic::AtomicU64;
 
 pub struct Mcp {
     server: String,
@@ -182,14 +183,62 @@ impl Connected {
     pub fn revoke(&self) {
         self.conn.revisions.invalidate_all();
     }
-    async fn data(&self, action: DataAction, revision: u64) -> Result<Vec<DataRow>> {
-        resources::inspect_connected(
+    async fn data(&self, action: DataAction) -> Result<PinnedData<'_>> {
+        let (current, revision) = match action {
+            DataAction::Prompts | DataAction::Prompt { .. } => {
+                (&self.conn.revisions.prompts, self.prompt_revision)
+            }
+            DataAction::Watch { .. } => return Err(Error::Denied("not an MCP data read")),
+            _ => (&self.conn.revisions.resources, self.resource_revision),
+        };
+        let rows = resources::inspect_connected(
             &self.conn,
             &self.source.id,
             &action,
             Some((revision, &self.resources)),
         )
-        .await
+        .await?;
+        Ok(PinnedData {
+            source: &self.source,
+            current,
+            revision,
+            rows,
+        })
+    }
+}
+
+/// One bounded response for delayed host review, not a grant for model
+/// disclosure. The revision identifies a selection, not a version of the
+/// remote bytes. Never refetch to repair an expired selection.
+pub struct PinnedData<'a> {
+    source: &'a ToolSource,
+    current: &'a AtomicU64,
+    revision: u64,
+    rows: Vec<DataRow>,
+}
+impl PinnedData<'_> {
+    pub fn source(&self) -> &ToolSource {
+        self.source
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn check(&self) -> Result<()> {
+        if self.current.load(Ordering::Acquire) != self.revision {
+            return Err(Error::Denied("MCP data selection expired"));
+        }
+        Ok(())
+    }
+    pub fn rows(&self) -> Result<&[DataRow]> {
+        self.check()?;
+        Ok(&self.rows)
+    }
+    /// Recheck before and after a local, effect-free projection. Retain
+    /// ordering, roles and source for review; never synthesize history.
+    pub fn project<T>(&self, map: impl FnOnce(&ToolSource, &[DataRow]) -> Result<T>) -> Result<T> {
+        let value = map(self.source, self.rows()?)?;
+        self.check()?;
+        Ok(value)
     }
 }
 pub struct Prompts<'a>(&'a Connected);
@@ -198,10 +247,7 @@ impl<'a> Prompts<'a> {
         if self.0.prompts.is_empty() {
             return Err(Error::Denied("no MCP prompts selected"));
         }
-        let mut rows = self
-            .0
-            .data(DataAction::Prompts, self.0.prompt_revision)
-            .await?;
+        let mut rows = self.0.data(DataAction::Prompts).await?.rows;
         rows.retain(|row| self.0.prompts.contains(&row.name));
         Ok(rows)
     }
@@ -233,7 +279,7 @@ pub struct DataRequest<'a> {
     name: &'a str,
     args: Vec<String>,
 }
-impl DataRequest<'_> {
+impl<'a> DataRequest<'a> {
     pub fn arg(mut self, key: &str, value: &str) -> Result<Self> {
         if self.args.len() >= 16
             || !label(key, 64)
@@ -246,20 +292,17 @@ impl DataRequest<'_> {
         Ok(self)
     }
     pub async fn resolve(self) -> Result<Vec<DataRow>> {
+        Ok(self.resolve_pinned().await?.rows)
+    }
+    pub async fn resolve_pinned(self) -> Result<PinnedData<'a>> {
         let server = self.client.source.id.clone();
         let name = self.name.to_owned();
         let args = self.args;
-        let (action, revision) = match self.kind {
-            RequestKind::Prompt => (
-                DataAction::Prompt { server, name, args },
-                self.client.prompt_revision,
-            ),
-            RequestKind::Template => (
-                DataAction::ReadTemplate { server, name, args },
-                self.client.resource_revision,
-            ),
+        let action = match self.kind {
+            RequestKind::Prompt => DataAction::Prompt { server, name, args },
+            RequestKind::Template => DataAction::ReadTemplate { server, name, args },
         };
-        self.client.data(action, revision).await
+        self.client.data(action).await
     }
 }
 pub struct Resources<'a>(&'a Connected);
@@ -268,10 +311,7 @@ impl<'a> Resources<'a> {
         if self.0.templates.is_empty() {
             return Err(Error::Denied("no MCP templates selected"));
         }
-        let mut rows = self
-            .0
-            .data(DataAction::Templates, self.0.resource_revision)
-            .await?;
+        let mut rows = self.0.data(DataAction::Templates).await?.rows;
         rows.retain(|row| self.0.templates.contains(&row.name));
         Ok(rows)
     }
@@ -295,10 +335,7 @@ impl<'a> Resources<'a> {
         if self.0.resources.is_empty() {
             return Err(Error::Denied("no MCP resources selected"));
         }
-        let mut rows = self
-            .0
-            .data(DataAction::Resources, self.0.resource_revision)
-            .await?;
+        let mut rows = self.0.data(DataAction::Resources).await?.rows;
         rows.retain(|row| {
             row.uri
                 .as_ref()
@@ -307,17 +344,17 @@ impl<'a> Resources<'a> {
         Ok(rows)
     }
     pub async fn read(&self, uri: &str) -> Result<Vec<DataRow>> {
+        Ok(self.read_pinned(uri).await?.rows)
+    }
+    pub async fn read_pinned(&self, uri: &str) -> Result<PinnedData<'a>> {
         if !self.0.resources.contains(uri) {
             return Err(Error::Denied("MCP resource not selected"));
         }
         self.0
-            .data(
-                DataAction::Read {
-                    server: self.0.source.id.clone(),
-                    uri: uri.into(),
-                },
-                self.0.resource_revision,
-            )
+            .data(DataAction::Read {
+                server: self.0.source.id.clone(),
+                uri: uri.into(),
+            })
             .await
     }
 }

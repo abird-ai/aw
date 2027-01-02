@@ -3,7 +3,7 @@
 //! No background server is started merely by constructing these options.
 #![forbid(unsafe_code)]
 mod client;
-pub use client::{Connected, DataRequest, Mcp, PromptRequest, Prompts, Resources};
+pub use client::{Connected, DataRequest, Mcp, PinnedData, PromptRequest, Prompts, Resources};
 mod legacy_sse;
 mod resources;
 #[cfg(feature = "server")]
