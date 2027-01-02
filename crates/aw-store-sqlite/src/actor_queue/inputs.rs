@@ -130,9 +130,31 @@ impl SessionHandle {
     pub fn inputs(&self, writer_epoch: u64) -> Result<Inputs> {
         Inputs::open(self.clone(), writer_epoch, None)
     }
+
+    /// Inspect a private self-Add and Send together with their delivery.
+    /// A move preserves the submission, not the right to execute a new revision.
+    pub fn followup_delivery(&self, add: &str, send: &str, writer_epoch: u64) -> Result<Status> {
+        let owner = Owner::new(self.clone(), writer_epoch, None)?;
+        let status = owner.status_keyed(Some(add), send)?;
+        owner.check()?;
+        Ok(status)
+    }
 }
 
 impl Owner {
+    fn new(handle: SessionHandle, epoch: u64, access: Option<SessionAccess>) -> Result<Self> {
+        handle.auxiliary_owner()?;
+        if epoch == 0 || handle.owner_incarnation().is_none() {
+            return Err(Error::Denied("Inputs require an active durable writer"));
+        }
+        Ok(Self {
+            branch: handle.branch()?.id,
+            handle,
+            epoch,
+            access,
+            binding: Arc::new(()),
+        })
+    }
     fn agent(&self) -> AgentKey<'_> {
         AgentKey::new(self.handle.session_id(), &self.branch)
     }
@@ -307,19 +329,25 @@ impl Owner {
         self.receipt(key)
     }
 
-    fn keyed_in(&self, tx: &rusqlite::Connection, key: &str) -> Result<Submission> {
+    fn keyed_in(
+        &self,
+        tx: &rusqlite::Connection,
+        add: Option<&str>,
+        send: &str,
+    ) -> Result<Submission> {
         let id = crate::host_operation::HostInputOperation::self_followup_id_in(
             tx,
             self.actor(),
             self.agent(),
-            key,
+            add,
+            send,
         )?;
         Ok(self.submission(id, 1))
     }
 
     fn receipt(&self, key: &str) -> Result<Submission> {
         self.read(|tx, _| {
-            let item = self.keyed_in(tx, key)?;
+            let item = self.keyed_in(tx, None, key)?;
             // A superseded publication still identifies the original revision.
             self.matching_in(tx, &item)?;
             Ok(item)
@@ -333,9 +361,8 @@ impl Owner {
     ) -> Result<Option<ActorQueueFact>> {
         self.require(&item.binding)?;
         let agent = self.agent();
-        let custody = custody_in(tx, agent.session, agent.branch, &item.id)?;
+        let (custody, _) = self_followup_custody_in(tx, agent, &item.id, None)?;
         let fact = &custody.current;
-        self_followup_in(tx, agent, &item.id, fact.revision, None)?;
         // Moves retain the ciphertext reference; even an equal-text edit
         // mints a new one. Never grant execution access from an old key.
         let selected = if item.revision == 1 {
@@ -365,50 +392,49 @@ impl Owner {
         }
         Ok(Some(custody.current))
     }
-    fn status(&self, target: &Target<'_>) -> Result<Status> {
+    fn status_keyed(&self, add: Option<&str>, send: &str) -> Result<Status> {
         self.read(|tx, process| {
-            let agent = self.agent();
-            let keyed;
-            let item = match target {
-                Target::Submission(item) => *item,
-                Target::Key(key) => {
-                    keyed = self.keyed_in(tx, key)?;
-                    &keyed
-                }
-            };
-            let Some(fact) = self.matching_in(tx, item)? else {
-                return Ok(Status::Superseded);
-            };
-            let execution = match fact.witnessed_turn_in(tx)? {
-                Some(turn) => observe_input_in(tx, self.actor(), agent, turn)?,
-                None => None,
-            };
-            let retired = fact.claim.as_ref().is_some_and(|c| {
-                c.owner_process_id.as_ref() != Some(&process.process_id)
-                    || c.owner_store_generation != Some(process.store_generation)
-            });
-            Ok(match fact.state {
-                QueueState::Deleted => Status::Withdrawn,
-                QueueState::Settled => execution
-                    .map(Status::Settled)
-                    .unwrap_or(Status::Inspection(None)),
-                QueueState::Inspected => Status::Inspection(execution),
-                _ if retired
-                    || fact.request.writer_epoch != self.epoch
-                    || crate::context::delivery_needs_inspection_in(
-                        tx,
-                        &session_in(tx, agent.session)?,
-                    )? =>
-                {
-                    Status::Inspection(execution)
-                }
-                QueueState::Pending if agent_owner::lifecycle(tx, agent)?.1 == "held" => {
-                    Status::Held
-                }
-                QueueState::Pending => Status::Pending,
-                QueueState::Claimed => Status::Claimed,
-                QueueState::Accepted => Status::Accepted(execution),
-            })
+            let item = self.keyed_in(tx, add, send)?;
+            self.status_in(tx, process, &item)
+        })
+    }
+    fn status_in(
+        &self,
+        tx: &rusqlite::Connection,
+        process: &crate::coordination::ProcessIdentity,
+        item: &Submission,
+    ) -> Result<Status> {
+        let agent = self.agent();
+        let Some(fact) = self.matching_in(tx, item)? else {
+            return Ok(Status::Superseded);
+        };
+        let execution = match fact.witnessed_turn_in(tx)? {
+            Some(turn) => observe_input_in(tx, self.actor(), agent, turn)?,
+            None => None,
+        };
+        let retired = fact.claim.as_ref().is_some_and(|c| {
+            c.owner_process_id.as_ref() != Some(&process.process_id)
+                || c.owner_store_generation != Some(process.store_generation)
+        });
+        Ok(match fact.state {
+            QueueState::Deleted => Status::Withdrawn,
+            QueueState::Settled => execution
+                .map(Status::Settled)
+                .unwrap_or(Status::Inspection(None)),
+            QueueState::Inspected => Status::Inspection(execution),
+            _ if retired
+                || fact.request.writer_epoch != self.epoch
+                || crate::context::delivery_needs_inspection_in(
+                    tx,
+                    &session_in(tx, agent.session)?,
+                )? =>
+            {
+                Status::Inspection(execution)
+            }
+            QueueState::Pending if agent_owner::lifecycle(tx, agent)?.1 == "held" => Status::Held,
+            QueueState::Pending => Status::Pending,
+            QueueState::Claimed => Status::Claimed,
+            QueueState::Accepted => Status::Accepted(execution),
         })
     }
 }
@@ -425,18 +451,7 @@ fn addition(input: Input) -> Result<AgentInputAdd> {
 
 impl Inputs {
     fn open(handle: SessionHandle, epoch: u64, access: Option<SessionAccess>) -> Result<Self> {
-        handle.auxiliary_owner()?;
-        if epoch == 0 || handle.owner_incarnation().is_none() {
-            return Err(Error::Denied("Inputs require an active durable writer"));
-        }
-        let branch = handle.branch()?.id;
-        let owner = Owner {
-            handle,
-            branch,
-            epoch,
-            access,
-            binding: Arc::new(()),
-        };
+        let owner = Owner::new(handle, epoch, access)?;
         owner.check()?;
         owner.read(|_, _| Ok(()))?;
         Ok(Self(Arc::new(owner)))
@@ -671,13 +686,14 @@ impl Inputs {
     }
     pub async fn status(&self, item: &Submission) -> Result<Status> {
         let item = item.clone();
-        self.io(move |o| o.status(&Target::Submission(&item))).await
+        self.io(move |o| o.read(|tx, process| o.status_in(tx, process, &item)))
+            .await
     }
     /// Resolve the original Send and its current disposition in one snapshot.
     /// Missing evidence is not proof that delivery never started.
     pub async fn status_keyed(&self, key: &str) -> Result<Status> {
         let key = checked_key(key)?;
-        self.io(move |o| o.status(&Target::Key(&key))).await
+        self.io(move |o| o.status_keyed(None, &key)).await
     }
     pub async fn control_delivery(
         &self,
@@ -852,6 +868,16 @@ fn next_in(
 }
 
 impl Owner {
+    fn editable_in(&self, tx: &rusqlite::Connection, item: &Submission) -> Result<ActorQueueFact> {
+        self.require(&item.binding)?;
+        let (old, _) = pending_followup_in(tx, self.agent(), &item.id, item.revision, None)?;
+        if old.request.writer_epoch != self.epoch {
+            return Err(Error::Conflict("pending Input writer changed"));
+        }
+        old.request.require_open_for_payload(tx)?;
+        Ok(old)
+    }
+
     fn pull(&self, item: &Submission, head: bool, key: Option<&str>) -> Result<Draft> {
         self.require(&item.binding)?;
         let store = self.store();
@@ -887,10 +913,7 @@ impl Owner {
             let (id, rev) = store.pulled_id_in(&tx, self.actor(), &current, item.revision)?;
             return Ok(self.draft(id, rev, Intent::Followup { after: None }));
         }
-        let (old, _) = pending_followup_in(&tx, agent, &item.id, item.revision, None)?;
-        if old.request.writer_epoch != self.epoch {
-            return Err(Error::Conflict("pending Input writer changed"));
-        }
+        let old = self.editable_in(&tx, item)?;
         if head {
             let (order, _) = MailboxOrder::for_receiver(&tx, agent, "local", None)?;
             if next_in(&tx, agent, order)?.as_ref() != Some(&old) {
@@ -948,6 +971,23 @@ impl Inputs {
                     admission,
                     revision: agent_owner::revision(tx, agent)?,
                 })
+            })
+        })
+        .await
+    }
+    /// Open a working copy of this exact editable self-Followup. It stays
+    /// runnable: `replace` or `edit_queue` must still win the revision race.
+    /// Use `pull` instead to take it out of delivery before editing.
+    pub async fn read_pending(&self, item: &Submission) -> Result<Input> {
+        let item = item.clone();
+        self.io(move |o| {
+            o.read(|tx, _| {
+                let old = o.editable_in(tx, &item)?;
+                let bytes = o
+                    .store()
+                    .existing_local_secret_store()?
+                    .get(&old.payload_ref)?;
+                Ok(Input::follow_up(editor_text(&bytes, &old)?))
             })
         })
         .await
@@ -1144,15 +1184,10 @@ impl Owner {
         let mut reserve = future_facts(&all);
         for edit in edits {
             let item = edit.subject();
-            self.require(&item.binding)?;
             if !seen.insert(&item.id) {
                 return Err(Error::Conflict("duplicate pending Input change"));
             }
-            let (mut old, _) = pending_followup_in(&tx, agent, &item.id, item.revision, None)?;
-            if old.request.writer_epoch != self.epoch {
-                return Err(Error::Conflict("pending Input writer changed"));
-            }
-            old.request.require_open_for_payload(&tx)?;
+            let mut old = self.editable_in(&tx, item)?;
             match edit {
                 Edit::Replace(_, input) => {
                     let (Intent::Followup { after: None }, [aw_agent_core::InputPart::Text(text)]) =

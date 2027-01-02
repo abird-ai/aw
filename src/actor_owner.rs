@@ -7313,6 +7313,10 @@ mod tests {
             .owner
             .admit_followup(&f.agent, &selection, &third)
             .is_err());
+        // The observation key follows content, never an execution permit.
+        let observer = handle.inputs(epoch).unwrap();
+        let original = observer.receipt("send-third").await.unwrap();
+        assert!(observer.read_pending(&original).await.is_err());
         let moved = handle.pending_followup_revision(moved_id, 2).unwrap();
         let QueueAdmission::Claimed(permit) = f
             .owner
@@ -7321,11 +7325,20 @@ mod tests {
         else {
             panic!("moved revision is the new head");
         };
-        let turn = permit
-            .run(f.owner.run_once(&mut f.agent, |_| Ok(())))
-            .await
-            .unwrap()
-            .unwrap();
+        // Detaching the observer at admission must not cancel the original
+        // driver. Reconnect below by key, after this exact Turn settles.
+        let leave = aw_agent_core::CancellationToken::new();
+        let (detached, run) = tokio::join!(biased;
+            async { observer.wait_keyed("send-third").cancel_on(&leave).await },
+            permit.run(f.owner.run_once(&mut f.agent, |event| {
+                if matches!(event, aw_agent_core::AgentEvent::Started { .. }) {
+                    leave.cancel();
+                }
+                Ok(())
+            })),
+        );
+        assert!(matches!(detached, Err(Error::Cancelled)));
+        let turn = run.unwrap().unwrap();
         assert_eq!(turn.prompt, "original third");
         assert_eq!(
             f.agent
@@ -7343,6 +7356,19 @@ mod tests {
             "a move kept the bytes, not the original revision"
         );
 
+        use aw_store::inputs::Status;
+        let observed = observer.status(&original).await.unwrap();
+        assert!(matches!(observed, Status::Settled(run) if run.turn == turn.id));
+        assert_eq!(observer.wait_keyed("send-third").await.unwrap(), observed);
+        assert_eq!(
+            handle
+                .followup_delivery("add-third", "send-third", epoch)
+                .unwrap(),
+            observed
+        );
+        assert!(handle
+            .followup_delivery("add-second", "send-third", epoch)
+            .is_err());
         let handle = activate();
         let stale = handle.pending_followup_revision(id, 1).unwrap();
         // An independent edit must not inherit the publication label.
@@ -7383,6 +7409,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(
+            observer.status_keyed("send-second").await.unwrap(),
+            Status::Superseded
+        );
         assert_eq!(turn.prompt, "edited second");
         assert_eq!(
             f.agent

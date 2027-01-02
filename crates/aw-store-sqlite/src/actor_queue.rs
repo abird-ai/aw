@@ -1449,6 +1449,21 @@ fn self_followup_in(
     revision: u64,
     after: Option<u64>,
 ) -> Result<(ActorQueueFact, String)> {
+    let (custody, send) = self_followup_custody_in(c, agent, id, after)?;
+    if custody.current.revision != revision {
+        return Err(Error::Conflict(
+            "expected exact Input revision on this branch",
+        ));
+    }
+    Ok((custody.current, send))
+}
+
+fn self_followup_custody_in(
+    c: &rusqlite::Connection,
+    agent: crate::agent_owner::AgentKey<'_>,
+    id: &str,
+    after: Option<u64>,
+) -> Result<(QueueCustody, String)> {
     let user = crate::session_owner_user(c, agent.session)?;
     // Turn-bound Sends also record private attribution and publish Auto.
     // Only an explicit null in the original Send proves no Turn target.
@@ -1469,32 +1484,27 @@ fn self_followup_in(
     .ok_or(Error::Denied(
         "expected a single untargeted self-sent Followup",
     ))?;
-    let QueueCustody {
-        original,
-        current: fact,
-        ..
-    } = local_input_in(c, agent, id, revision)?;
-    let request = &fact.request;
+    let custody = local_input_in(c, agent, id)?;
+    let request = &custody.current.request;
     if !crate::is_sha256_id(id, "hi_")
         || request.target != QueueTarget::Auto
         || request.priority != 0
         || request.sender != crate::agent_input_plan::sender_token(&user)
-        || original.request != *request
+        || custody.original.request != *request
     {
         return Err(Error::Denied("expected the owner's own published Followup"));
     }
-    Ok((fact, send))
+    Ok((custody, send))
 }
 
 fn local_input_in(
     c: &rusqlite::Connection,
     agent: crate::agent_owner::AgentKey<'_>,
     id: &str,
-    revision: u64,
 ) -> Result<QueueCustody> {
     let custody = custody_in(c, agent.session, agent.branch, id)?;
     let fact = &custody.current;
-    if fact.revision != revision || fact.request.recipient() != agent {
+    if fact.request.recipient() != agent {
         return Err(Error::Conflict(
             "expected exact Input revision on this branch",
         ));
@@ -1557,14 +1567,15 @@ fn discardable_input_in(
         original,
         current: fact,
         ..
-    } = local_input_in(c, agent, id, revision)?;
+    } = local_input_in(c, agent, id)?;
     // An ordinary Actor edit can change priority, never the target or sender.
     let expected = ActorQueueRequest {
         priority: fact.request.priority,
         ..original.request
     };
     let next = idle_turn(c, agent.session, agent.branch)?;
-    if fact.request != expected
+    if fact.revision != revision
+        || fact.request != expected
         || fact.state != QueueState::Pending
         || fact.claim.is_some()
         || !fact.request.target.is_stale(next)

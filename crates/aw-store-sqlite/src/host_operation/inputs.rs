@@ -81,41 +81,66 @@ impl HostInputOperation {
         Ok(locator)
     }
 
+    // Native commands name both operations. A standalone SDK Send may
+    // publish one item from a larger Add, with no corresponding Add key.
+    fn self_send_in(
+        c: &Connection,
+        actor: &PrincipalId,
+        agent: agent_owner::AgentKey<'_>,
+        add_key: Option<&str>,
+        send_key: &str,
+        intent: &crate::AgentInputIntent,
+    ) -> Result<AgentInputMutationReceipt> {
+        let reference = agent_owner::canonical_ref(c, agent)?;
+        let locate =
+            |key: &str, kind| Self::self_operation_in(c, actor, agent, &reference, key, kind);
+        let send = locate(send_key, HostOperationKind::InputsSend)?;
+        let (sent, result) = receipt_and_result_in(c, &reference, &send)?;
+        let item = &result["sent"][0];
+        if sent.state != crate::AgentInputMutationState::Applied || sent.input_ids.len() != 1 {
+            return Err(Error::Conflict("expected one published Input"));
+        }
+        if item["creator"] != send.caller_user
+            || item["last_editor"] != send.caller_user
+            || item["intent"] != serde_json::json!(intent)
+        {
+            return Err(Error::Denied(
+                "expected the owner's original self-sent Input",
+            ));
+        }
+        if let Some(key) = add_key {
+            let add = locate(key, HostOperationKind::InputsAdd)?;
+            let added = receipt_in(c, &reference, &add)?;
+            if added.input_ids != sent.input_ids
+                || added.resulting_revision >= sent.resulting_revision
+            {
+                return Err(Error::Denied("Input Add and Send do not match"));
+            }
+        }
+        Ok(sent)
+    }
+
     /// Resolve only the original self-Send. Observation must not construct a
     /// PublishedFollowup or refresh the revision authorized for execution.
     pub(crate) fn self_followup_id_in(
         c: &Connection,
         actor: &PrincipalId,
         agent: agent_owner::AgentKey<'_>,
-        key: &str,
+        add_key: Option<&str>,
+        send_key: &str,
     ) -> Result<String> {
-        let reference = agent_owner::canonical_ref(c, agent)?;
-        let missing = || Error::Conflict("no retained native Followup; inspect original operation");
-        let locator = Self::self_operation_in(
+        let sent = Self::self_send_in(
             c,
             actor,
             agent,
-            &reference,
-            key,
-            HostOperationKind::InputsSend,
+            add_key,
+            send_key,
+            &crate::AgentInputIntent::Followup { after: None },
         )?;
-        let (receipt, result) = receipt_and_result_in(c, &reference, &locator)?;
-        let [id] = receipt.input_ids.as_slice() else {
-            return Err(missing());
-        };
-        let item = &result["sent"][0];
-        if receipt.state != crate::AgentInputMutationState::Applied
-            || item["creator"] != locator.caller_user
-            || item["last_editor"] != locator.caller_user
-            || item["intent"]
-                != serde_json::json!(crate::AgentInputIntent::Followup { after: None })
-        {
-            return Err(missing());
-        }
         Ok(agent_input_plan::runtime_request_id(
-            &locator.request_id,
-            &reference,
-            id,
+            &sent.request_id,
+            &sent.agent_ref,
+            &sent.input_ids[0],
             "followup",
         ))
     }
@@ -130,26 +155,8 @@ impl HostInputOperation {
         send_key: &str,
         intent: &crate::AgentInputIntent,
     ) -> Result<(u64, String)> {
-        let reference = agent_owner::canonical_ref(c, agent)?;
-        let denied = || Error::Denied("expected the owner's original self-sent control");
-        let lookup = |key: &str, kind| -> Result<_> {
-            let locator = Self::self_operation_in(c, actor, agent, &reference, key, kind)?;
-            let (receipt, result) = receipt_and_result_in(c, &reference, &locator)?;
-            Ok((receipt, result, locator.caller_user))
-        };
-        let (added, _, _) = lookup(add_key, HostOperationKind::InputsAdd)?;
-        let (sent, result, user) = lookup(send_key, HostOperationKind::InputsSend)?;
-        let request = sent.control_request(intent)?;
-        let item = &result["sent"][0];
-        if added.input_ids != sent.input_ids
-            || added.resulting_revision >= sent.resulting_revision
-            || item["creator"] != user
-            || item["last_editor"] != user
-            || item["intent"] != serde_json::json!(intent)
-        {
-            return Err(denied());
-        }
-        Ok(request)
+        Self::self_send_in(c, actor, agent, Some(add_key), send_key, intent)?
+            .control_request(intent)
     }
 
     #[allow(clippy::too_many_arguments)]

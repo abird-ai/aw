@@ -1356,6 +1356,8 @@ async fn attached_inputs_follow_content_not_position_and_detach_without_dispatch
         .await
         .is_err());
     let moved = client.move_before(&b, &a).await?;
+    assert!(client.read_pending(&b).await.is_err());
+    assert_eq!(client.read_pending(&moved).await?.into_text()?.1, "second");
     assert!(client.pull_head(&a).await.is_err());
     let queue = client.list().await?;
     assert_eq!(queue.pending().len(), 2);
@@ -1401,12 +1403,14 @@ async fn attached_inputs_follow_content_not_position_and_detach_without_dispatch
     assert_eq!(client.read(&saved).await?.into_text()?.1, "second");
     assert_eq!(client.pull_head(&replacement).await?.id(), saved.id());
     assert_eq!(client.wait(&replacement).await?, Status::Withdrawn);
+    assert!(client.read_pending(&replacement).await.is_err());
     assert_eq!(client.list().await?.pending()[0].id(), a.id());
     assert!(run.await?.is_none()); // no hidden handoff into the live mailbox
     drop(session);
     assert!(client.status(&a).await.is_err());
     let reader = handle.inputs(epoch)?;
     assert!(reader.remove(&a).await.is_err());
+    assert!(reader.read_pending(&a).await.is_err());
     let recovered = reader.receipt("first").await?;
     assert_eq!(reader.status_keyed("first").await?, Status::Pending);
     let later = reader.enqueue(Input::follow_up("later"), "later").await?;
