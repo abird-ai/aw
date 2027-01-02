@@ -589,11 +589,19 @@ let outcome = inputs.wait(&queued).cancel_on(&leave_view).await?;
   after reconnecting. Or use `status_keyed(key).await?` and
   `wait_keyed(key).cancel_on(&stop).await?` without a live reference.
   Keys are scoped to the original self-Send, not an arbitrary child.
+  For a paired singleton Add and Send, the synchronous Store call
+  `handle.followup_delivery(add_key, send_key, writer_epoch)?` verifies
+  both operations and returns the same private `inputs::Status` in one
+  snapshot. This is the [terminal delivery check](CLI.md#manage-a-pending-follow-up),
+  not an execution selection.
 - Edit a working copy with `input.replace_text(part, byte_range, words)?`;
   commit with `inputs.edit(&observed_draft, input, key).await?`. Keep
   provisional transcription local. A stale revision never retargets an edit.
-  For immediate ordered content, `input.bind_immediate(&mut options)?`
-  returns the matching Actor payload. This does not enable queued media.
+  With ordered media, `input.replace_parts(range, parts)?` inserts,
+  replaces or removes occurrences after checking the proposed sequence.
+  `input.move_part(from, to)?` moves one to its final index without copying
+  bytes. `input.bind_immediate(&mut options)?` returns the matching Actor
+  payload. This does not enable queued media.
 - `let mut edit = inputs.dictate(&draft, range).await?` pins a UTF-8
   selection before recognition. `edit.transcript.partial(0, words)?`
   replaces a caption; `confirm(0, final_words)?` seals that span. Supply
@@ -630,6 +638,9 @@ let outcome = inputs.wait(&queued).cancel_on(&leave_view).await?;
   For a directly staged draft use its Add key instead of `pull_key`.
   A matching boundary or response alone does not prove an answer.
 - `list().await?.pending()` shows editable rows, not implicit selection.
+  `inputs.read_pending(&item).await?` opens a private working copy at that
+  revision. The original remains runnable: `replace(&item, edited)` must
+  still win against moves, edits and claims. To stop delivery, use `pull`.
   `move_before`, `move_after`, `replace` and `remove` require observed
   Queue revisions; refresh after a conflict. `edit_queue` applies an
   ordered batch atomically, one change per subject. `hold(&queue)` and
@@ -772,13 +783,19 @@ for child in turn.delegations() {
   For individual signatures use named Tools. Registration alone grants nothing.
 - `ranked(&allowed, limit, score)` scores only authorized metadata.
   `search_tool(&allowed, name, description, limit)` offers a separate
-  metadata Read. Neither grants dispatch. Use `agent.subscribe_delegations()`
+  metadata Read. It retains neither implementation nor worker slot. A
+  retired placement or revoked grant fails the matching result, without
+  substituting a lower-ranked entry. Neither grants dispatch.
+  Use `agent.subscribe_delegations()`
   for best-effort progress. Match the root Turn and slot to the returned
   delegation; an invocation event alone proves neither send nor settlement.
 - With `typed`, use `.input(|q: Query| Ok(Input::follow_up(q.change)))?`
   and `.schema(&contract).project(|r: &Review| ToolOutput::text(&r.summary))?`.
-  The mapper sees the effective arguments once. A failed projection never
-  justifies repeating the original work.
+  The parent checks local provider support for each granted specialist's
+  answer schema and fixed Tool offer before its first request and again
+  when binding the call. The child checks its actual history and filtered
+  Tools at execution. The mapper sees the effective arguments once. A
+  failed projection never justifies repeating the original work.
 - For per-Agent local state, `tool::read_factory(name, description, make, project)?`
   takes a synchronous, effect-free constructor for a typed Read function.
   The first authorized execution creates its handler. Fresh Agents keep
@@ -809,6 +826,23 @@ Install the Tool under the parent's explicit Process grant. Opt the worker image
 selected private group; `Shared` uses the authorized group. A wrong or
 full group fails before execution. No listener fallback. The owner controls
 requests, receipts and result projection.
+
+For repeated model-only calls in `WithParent` or `Shared`, keep the target
+in an `Arc<Group>` and install one offer:
+
+```rust
+let review = parent_group.place_each(&parent, &first, &target_group,
+    review, current_generation, next_private_session)?;
+```
+
+The first lane is reserved up front. During batch preflight the trusted
+`next_private_session` supplies a **new** memory Session in the same cohort
+for each additional call. Never block, launch, use persistent Sessions or
+reissue an identity, even after a rejected batch. Independent lanes require
+both different Session IDs and different canonical references. This applies
+across a batch and to all live or retiring slots in a group. Inspect
+`delegation.worker` on the root Turn for the exact in-memory binding, not
+an execution permit. `Own` and nested branches still require preparation.
 
 For a nested offer, build from the leaves up. Bind a fresh in-memory branch
 in its prepared group, install only independently placed specialists, then
@@ -888,7 +922,23 @@ let rows = docs.resources().template("document")?
     .arg("name", "result")?.resolve().await?;
 ```
 
-For stdio use `Mcp::from_options(options)?`. All three handles use one
+For delayed review use `resolve_pinned().await?` on a prompt or template,
+or `docs.resources().read_pinned(uri).await?`. Inspect `source()`,
+`revision()` and `rows()?`. The revision identifies the connection's
+selection, **not** a remote content version. `project` checks that selection
+before and after a synchronous, effect-free mapping:
+
+```rust
+let prompt = docs.prompts().get("review")?.arg("path", path)?
+    .resolve_pinned().await?;
+let input = prompt.project(|source, rows| reviewed_input(source, rows, &skill))?;
+```
+
+The application owns `reviewed_input`, including the local Skill selection
+and permission to reuse each field. Keep assistant messages out of factual
+history. Recheck disclosure at actual use; a local projection is not a grant.
+
+For stdio use `Mcp::from_options(options)?`. All handles use one
 selected connection. Host resource reads are not model grants. Read
 only the selected names and URIs. Treat messages as untrusted data with
 their original roles and source. No automatic prompt injection, storage
@@ -2597,7 +2647,10 @@ let next = session.turn(&selection).cancel_on(&stop).on_event(report).run_next()
   Input. Only the verified claim on the original journal, scope, owner
   incarnation and Tool issuer qualifies. A claim must fence older writers. Commit its consumption,
   `start.managed_admission()` if present, reservation and invocation start
-  atomically at ordinary or request-aware admission.
+  atomically at ordinary or request-aware admission. Dropping `resume`
+  during claim or before settlement fences the Agent for inspection. Only
+  return `Denied` or `Conflict` from `claim` for a confirmed refusal, never
+  for an uncertain commit.
 - **Enrolled hosts only.** Under quarantine, open
   `aw_store_api::erasure::Erasures::open(store, authority)` (feature
   `erasure`; Host supplies the scoped request adapter) with the

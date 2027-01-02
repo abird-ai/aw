@@ -64,6 +64,12 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   template selection and retained PostgreSQL result inspection.
   [Local checks](#a1-checkpoint-f9e9de2f). Signed and pushed on `main`.
 
+### `33e9a090` through `fa593453` — worker trees and finite guidance
+
+- [x] Rank before cloning. Place a prepared branch under its immediate
+  parent. Gate indexed-window highlights and final speech separately.
+  [Local checks](#a1-checkpoint-fa593453). Signed and pushed on `main`.
+
 ## Current work
 
 - [x] **[Admitted text](README.md#selection-on-admitted-text).** Share
@@ -114,7 +120,8 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 - [x] Extract backend-neutral erasure without Host or SQLite dependencies.
 - [~] **Read recovery.** Pin the verified claim to its journal, scope,
   incarnation and Tool issuer. Revalidate model Tool disclosure for enrolled
-  exchanges. No reconstruction after losing that live Runtime.
+  exchanges. A dropped recovery future fences the Agent from claim through
+  settlement. No reconstruction after losing that live Runtime.
 - [ ] **Storage — independent.** Implement and qualify the Store adapter and
   independent suppression authority under separate backend approval.
 - [ ] **Consumer adoption — separate owner.** Demonstrate a smaller
@@ -146,8 +153,10 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   No unobserved pop or durable empty outcome until its owner can record
   one without losing the original delivery. Keep autosave separate.
 - [~] **Ordered content.** Attached memory Sessions, browser attachments
-  and finite takes share `Input::bind_immediate`; `replace_text` edits a
-  UTF-8 range without rebuilding media. SQLite v81 pending items and drafts
+  and finite takes share `Input::bind_immediate`; `replace_text`,
+  `replace_parts` and `move_part` edit a working copy without copying media.
+  `read_pending` opens only the observed editable private revision; it
+  does not withdraw it. SQLite v81 pending items and drafts
   hold one text payload; immediate web parts do not identify queued revisions.
   No attaching by predecessor receipt or implicit format change. Reuse [model parts](../provider-contracts-2026-12-20/MULTIMODAL.md#small-rust-surface)
   and existing private media custody. Bind immutable attachments to each
@@ -158,8 +167,8 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   `status_keyed` and cancellable `wait_keyed` follow a self-Send across
   moves; even equal-text replacement supersedes it. Private child and
   control waits share the observation loop. Terminal control inspection
-  reads Add, Send and the exact journal boundary in one snapshot. Other
-  backends and remote observers remain open.
+  and `/pending delivery KEY` read Add, Send and the matching journal
+  evidence in one snapshot. Other backends and remote observers remain open.
 - [~] **Callers and backends.** SDK and terminal share control inspection.
   Port the remaining browser, terminal and remote adapters. Distinguish
   admission Hold, Stop, checkpoint resume and delivery reconciliation. Preserve existing
@@ -252,8 +261,10 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   reserves distinct Sessions in order. Batch preflight pins one lane per
   call; no fallback on denial. `place_nested` consumes a prepared branch,
   preserving its immediate parent, distinct lanes and root accounting.
-  Ranking clones only winning definitions. On-demand replenishment,
-  additional factories and workspace waits remain open. Negotiate additions
+  `place_each` reserves fresh model-only Sessions on demand in an authorized
+  parent or shared group. Reject aliases of the parent or any live or
+  retiring member. Discovery holds no worker slot. Private-process
+  and nested factories and workspace waits remain open. Negotiate additions
   to the existing `agent` schema separately.
 - [x] **[Handoff](COMPOSITION.md#who-answers-next).** The [application
   coordinator](../../../examples/sdk-client/README.md#recover-a-handoff-between-two-children)
@@ -261,9 +272,10 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   exact Turn and binding reconciliation. No Session or driver transfer.
 - [~] **MCP integration.** Pin connected selections to one source and
   original revisions; recheck on peer entry, pagination and release.
-  Template reads require both name and exact expanded URI. Explicit
-  revoke retires data and installed Tools. Compose
-  Tools, prompt resolution, resource reads and approved local skills.
+  Template reads require both name and exact expanded URI. `PinnedData`
+  rechecks the selection around an explicit host projection. Revocation
+  retires data and installed Tools. Compose with actual approved local
+  skills under the application’s disclosure checks.
   Separate consuming remote content from serving an existing Agent.
   Gate richer media and server prompt publication on explicit support.
 
@@ -409,7 +421,42 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 
 ## Tests and verification
 
-### A1 working tree after `f9e9de2f`
+### A1 working tree after `fa593453`
+
+Linux, Rust 1.95, locked/offline Cargo. Coverage overlaps. The workspace
+run preceded the final group-wide alias check, terminal delivery command
+and typed specialist preflight.
+
+- [x] `cargo test --workspace --locked --offline --no-fail-fast` with
+  [test-only Git isolation](../../docs/BUILD-STATUS.md#validate-the-current-candidate):
+  177 libtest suites including Rustdoc; 3,677 passed, 0 failed, 27 ignored.
+  Both harness-free process suites passed.
+- [x] Formatting, scoped diff and strict all-target Clippy (`--no-deps`) for
+  the workspace and all-feature Core, Host, SQLite and MCP passed.
+- [x] `cargo test -p aw-agent-core -p aw-store-sqlite --all-features`:
+  1,034 passed, 2 ignored. Core `--no-default-features` authoring, generation
+  and specialists: 14 passed. Reopened Actor delivery check passed.
+- [x] Host `--features worker --test component_workers`: native and sandboxed
+  batches reused one reviewer offer. Aliased bindings and a second-call
+  veto each denied both calls; the next batch acquired both slots. Six
+  completed children observed, none invented on denial. Revocation stopped
+  further allocation. Rechecked strict Host lint on this fixture.
+- [x] MCP `--test connected -- --ignored` (local Node): ordered prompt
+  review, expiry before projection and revocation during resource projection.
+  Release-output (8) and the six browser suites (206) passed.
+- [x] Final alias and delivery changes: reran both strict Clippy profiles,
+  native and sandboxed workers, Host placement (5), Core specialists (9),
+  SQLite Queue/control (14) and the reopened Actor. A mismatched Add and
+  Send was refused. Rebuilt `aw`: four native PTY tests passed, including
+  live and stale steer/interrupt. After restart, the original keys found
+  Turns 2 and 3 separately; an edit superseded the original submission
+  and a pull withdrew it.
+- [x] After typed preflight and waiter cancellation: all-feature Core
+  (394 passed, 0 failed, 1 ignored), reduced Core callers (14), reopened
+  Actor, native and sandboxed component workers, both strict Clippy
+  profiles, formatting and diff checks passed. [Caller cases](#caller-checks).
+
+### A1 checkpoint `fa593453`
 
 Linux, Rust 1.95, locked/offline Cargo. Overlapping local coverage.
 
@@ -532,28 +579,28 @@ locked and offline. No hardware capture, live provider or deployment.
 
 ### Caller checks
 
-- [~] **Public Rust examples.** The [SDK host](../../../examples/sdk-host/README.md)
+- [x] **Public Rust examples.** The [SDK host](../../../examples/sdk-host/README.md)
   shares cancellation, preview and final-result handling between text
   and optional ordered media. Core tests exercise direct, managed and
-  trusted submission, ordered lifecycle callbacks and one preview copy.
-  Carry the [connected review](AUTHORING.md#follow-one-review-through-the-library)
-  through cancellation and fallible callbacks across the same journey.
+  trusted submission, ordered callbacks and one preview copy. Cancelling
+  the parent after the review or rejecting its preview kept the settled
+  child attempts without a retry.
 - [ ] **Keep the common path cheap.** Compare the same in-memory
   provider and Tool workload before and after migration: allocations,
   first released delta and total drive time with observation off and on.
   Check one invocation, no hidden background task and no per-token
   allocations introduced by the facade. Record actual results before
   claiming a performance improvement.
-- [ ] **One typed review, several callers.** Use the same closed schema
-  and public projection directly and under a specialist. Check a refusal,
-  unsupported codec, mixed Tool round, invalid final and local decode
-  mismatch. Preserve actual charges, no automatic retry, and no leak of
-  the private field or system instructions. Exercise the optional-feature
-  boundary with the existing reduced builds. Show that registration
-  alone grants nothing and an MCP Tool cannot acquire host provenance.
-  Follow that same review through [submission wait](#durable-input-checks),
-  [nested approval](#hook-checks) and [guidance without control](#realtime-checks)
-  as each owner becomes available. Reuse these scenarios, not a second suite.
+- [x] **Direct and delegated review.** [One closed schema](../../../crates/aw-agent-core/tests/specialists.rs)
+  with a granted lookup. Only the summary reached the parent. Refusal,
+  incomplete and invalid answers retained the original finish and usage
+  without retry or private disclosure. A local type mismatch did not
+  rerun the review. Unsupported schema or fixed Tool combination: no
+  parent or child invocation. Registration alone granted nothing.
+- [ ] **Other callers.** Follow the [same review](AUTHORING.md#follow-one-review-through-the-library)
+  through [submission wait](#durable-input-checks), [nested approval](#hook-checks)
+  and [guidance without control](#realtime-checks) as each owner becomes
+  available. Check that an MCP Tool cannot acquire host provenance.
 
 ### Managed Session checks
 
@@ -563,7 +610,9 @@ locked and offline. No hardware capture, live provider or deployment.
 
 Reuse these fixtures for the remaining qualification:
 
-- [ ] **One interrupted two-Read Turn.** Extend the
+- [~] **One interrupted two-Read Turn.** Lost claim ACK leaves the
+  journal claimed, the caller fenced, two original Reads and one provider
+  invocation. Extend the
   [sealed Read](../../../crates/aw-agent-core/tests/parallel_read_waves.rs)
   and [controller](../../../crates/aw-agent-core/src/control.rs) cases.
   Cut between Reads, after the checkpoint and around admission. Race claims,
@@ -598,16 +647,19 @@ outcomes are not current qualification.
   revisions, provenance and part identities. Race a stale batch against a
   claim: one wins, no partial edits. Hidden or protected work is not a move
   anchor or a bypass. Stop still works when the queue is full.
-- [ ] **Wait for the right answer.** Interleave two clients. Move,
-  replace, then settle while a waiter disconnects. Resume by the original
-  operation key; distinguish superseded, blocked, applied and settled.
-  Cancelling a wait must not cancel execution or expose another answer.
+- [x] **Wait for the right answer — private SQLite.** On the reopened
+  [Actor](../../../src/actor_owner.rs), cancelling the waiter at admission
+  left the driver running. The original key found the moved submission's
+  settled Turn, not a sibling's. The old execution key stayed fenced.
+  An edit superseded the observation. Terminal lookup checked the original
+  Add/Send pair across restart. No remote waiter qualification.
 - [ ] **Lose the pull response.** Cut before commit, after commit and
   before the composer receives the draft. Reopen to exactly one pending
   item or one unsent saved draft with intact attachments. Repeat the same
   key: never pop the next item or overwrite a newer draft. No dispatch.
 - [~] **Live delivery.** Private tests cover both control kinds and a
-  pull-to-steer with lost acknowledgement. Race intent changes with Turn
+  pull-to-steer with lost acknowledgement. Distinguish blocked delivery,
+  an applied control and a settled Turn. Race intent changes with Turn
   completion and cancellation. Keep the exact boundary
   and original receipts; no retargeting, repeated work or double charge.
   Distinguish proven unstarted recovery from a witnessed Run and an
@@ -677,8 +729,9 @@ Keep live provider, device, privacy and latency claims separate.
   projection, withheld answer and broadcast, Stop after receipt, observer
   panic, three concurrent Asks, closed/foreign displays, conflicting vote
   and consume-once replay.
-- [ ] **Same decision, one owner.** Exercise direct and resident Turns
-  with initial admission, changed Tool arguments, approvals, a completed
+- [~] **Same decision, one owner.** The resident parent exercised a named
+  `child::start` veto and `child::finished` observation. Compare direct and
+  resident Turns with admission, changed arguments, approvals, a completed
   group, model retry and result filtering. Observe each actual boundary
   once; never reuse stale approval or rewrite the receipt. Compare the
   disabled path with existing behavior and allocations.
@@ -734,7 +787,8 @@ for the joint checks, not a new test matrix.
   state. Address an existing Session twice, lose a reply, interleave an
   unrelated Input and reconnect. Recover only the original correlated
   result, without re-creation, replay or answering from the latest Turn.
-- [ ] **Discovery and handoff.** Revoke or replace a ranked Tool between
+- [~] **Discovery and handoff.** A retained metadata Read let the original
+  group reuse its slot. Revoke or replace a ranked Tool between
   disclosure and entry. No hidden name or fallback by alias. Interrupt
   a recipient change at enqueue; reconcile one foreground owner or
   leave routing fenced, never two speakers.

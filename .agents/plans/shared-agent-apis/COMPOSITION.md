@@ -29,7 +29,8 @@ copy a transcript or translate a Tool call into a second execution loop.
   `Agents::insert` takes an already named specialist.
   Explicit typed projection, ranked selection, metadata-only search and
   [delegation progress](../../../crates/aw-agent-core/src/agent/specialist/progress.rs).
-  No private state or approval inheritance.
+  Search keeps public metadata and revocation checks, not worker lanes or
+  implementations. No private state or approval inheritance.
 - [Placement](../../../crates/aw-host/tests/component_workers.rs):
   `Group::place` on an authorized prepared Session, one reserved lane per
   model-only child. Repeated placement reserves an ordered set of distinct
@@ -37,7 +38,11 @@ copy a transcript or translate a Tool call into a second execution loop.
   consumes an unused branch with its own explicit placements. The parent
   group is immediate, not always the root. Named and catalog offers share
   the same attempt ledger, depth checks and retirement. Don't mix placed
-  and direct entries. No automatic replenishment or general plugin hosting.
+  and direct entries. `place_each` replenishes a model-only leaf at batch
+  preflight from an explicit host supplier in the same `WithParent` or
+  `Shared` group. Child preparation excludes the parent by Session ID and
+  canonical reference. A group excludes aliases through lane retirement.
+  No new process or nested factory.
 - [Persistent](../../../crates/aw-host/src/service/collaborator.rs):
   `agents.collaborator` binds the original private child. One keyed
   background submission, not a wait while holding the parent's root.
@@ -47,7 +52,8 @@ copy a transcript or translate a Tool call into a second execution loop.
   changes its foreground only after reconciling the original review.
 - [MCP](../../../crates/aw-mcp/src/client.rs): one peer, separate Tool,
   prompt, resource and template selections pinned to the original source
-  and revisions. Expanded URIs require exact access. `docs.revoke()`
+  and revisions. Expanded URIs require exact access. `PinnedData::project`
+  checks the original selection around delayed local review. `docs.revoke()`
   retires the selection. Use
   `docs.tools().install(&mut agent)?`;
   do not reinterpret third-party Tools as fresh trusted definitions.
