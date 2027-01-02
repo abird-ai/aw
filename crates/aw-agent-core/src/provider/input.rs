@@ -88,6 +88,10 @@ impl TurnOptions {
 
     /// Validate a borrowed input sequence before admission or encoding.
     pub fn validate_ordered_parts(parts: &[PromptPart], leading: &str) -> Result<()> {
+        Self::checked_prompt_bytes(parts, leading).map(drop)
+    }
+
+    pub(crate) fn checked_prompt_bytes(parts: &[PromptPart], leading: &str) -> Result<usize> {
         let has_leading = usize::from(!leading.is_empty() && !parts.is_empty());
         if parts.len() > Self::MAX_INPUT_PARTS - has_leading {
             return Err(Error::Limit("at most 32 input parts per Turn"));
@@ -114,7 +118,7 @@ impl TurnOptions {
         {
             return Err(Error::Config("an explicit text part is empty".into()));
         }
-        Ok(())
+        Ok(text_bytes)
     }
 
     pub(crate) fn prepare_input(&self, leading: String) -> Result<(String, Cow<'_, Self>)> {

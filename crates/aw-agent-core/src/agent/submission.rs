@@ -2,7 +2,30 @@
 use super::*;
 use std::future::{pending, IntoFuture, Pending};
 
-type Events = fn(&AgentEvent) -> Result<()>;
+pub(crate) type Events = fn(&AgentEvent) -> Result<()>;
+
+pub(crate) fn callbacks(
+    mut observe: impl FnMut(&AgentEvent) -> Result<()> + Send,
+    mut deliver: Option<impl FnMut(&AgentEvent) -> Result<()> + Send>,
+) -> (impl FnMut(&AgentEvent) -> Result<()> + Send, bool) {
+    let previews = deliver.is_some();
+    let callback = move |value: &AgentEvent| {
+        if !matches!(value, AgentEvent::Delta { .. }) {
+            observe(value)?;
+        }
+        deliver.as_mut().map_or(Ok(()), |sink| sink(value))
+    };
+    (callback, previews)
+}
+
+pub(crate) fn previews(
+    mut sink: impl FnMut(&str) -> Result<()> + Send,
+) -> impl FnMut(&AgentEvent) -> Result<()> + Send {
+    move |value| match value {
+        AgentEvent::Delta { text, .. } => sink(text),
+        _ => Ok(()),
+    }
+}
 
 struct Request<'a> {
     agent: &'a mut Agent,
@@ -83,12 +106,9 @@ impl<'a, C, E, D> Submission<'a, C, E, D> {
     /// Select a provisional text sink. Replaces any prior output sink.
     pub fn on_preview<F: FnMut(&str) -> Result<()> + Send>(
         self,
-        mut preview: F,
+        preview: F,
     ) -> Submission<'a, C, E, impl FnMut(&AgentEvent) -> Result<()> + Send> {
-        self.on_output(move |value| match value {
-            AgentEvent::Delta { text, .. } => preview(text),
-            _ => Ok(()),
-        })
+        self.on_output(previews(preview))
     }
 
     /// Select a single sink for both lifecycle facts and text deltas.
@@ -130,8 +150,8 @@ where
                         request,
                     },
                 cancel,
-                mut event,
-                mut delivery,
+                event,
+                delivery,
             } = self;
             let default;
             let selected = match request.selected {
@@ -147,19 +167,12 @@ where
                 }
             };
             let (prompt, options) = request.prepare()?;
-            let deliver = delivery.is_some();
-            let callback = |value: &AgentEvent| {
-                if !matches!(value, AgentEvent::Delta { .. }) {
-                    event(value)?;
-                }
-                delivery.as_mut().map_or(Ok(()), |sink| sink(value))
-            };
             agent
                 .generate_inner(
                     selected,
                     (prompt, source.unwrap_or_default(), None),
                     cancel,
-                    (callback, deliver),
+                    callbacks(event, delivery),
                     None,
                     &options,
                 )

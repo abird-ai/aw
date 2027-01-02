@@ -1,5 +1,6 @@
 //! A managed binding owns one Agent. Its controller remains independently usable.
 use super::*;
+use crate::agent::submission::{callbacks, previews, Events};
 use crate::{Checkpoint, HistoryState, ProviderSelection, RequestJournal, TurnJournal};
 
 /// Select an existing owner explicitly. No journal is inferred from account or model.
@@ -187,6 +188,7 @@ impl AgentSessionController {
             cancel: None,
             options: None,
             event: |_| Ok(()),
+            delivery: None,
         }
     }
 }
@@ -307,13 +309,14 @@ pub struct Managed<'a> {
 }
 
 #[must_use = "select run_next or resume to drive a Turn"]
-pub struct TurnDrive<'a, O, F = fn(&AgentEvent) -> Result<()>> {
+pub struct TurnDrive<'a, O, E = Events, D = Events> {
     agent: &'a mut Agent,
     selection: Option<&'a ProviderSelection>,
     cancel: Option<&'a CancellationToken>,
     owner: O,
     options: Option<Box<crate::TurnOptions>>,
-    event: F,
+    event: E,
+    delivery: Option<D>,
 }
 
 impl Agent {
@@ -326,34 +329,22 @@ impl Agent {
             owner: (),
             options: None,
             event: |_| Ok(()),
+            delivery: None,
         }
     }
 }
 
-impl<'a, O, F> TurnDrive<'a, O, F> {
+impl<'a, O, E, D> TurnDrive<'a, O, E, D> {
     pub fn cancel_on(mut self, stop: &'a CancellationToken) -> Self {
         self.cancel = Some(stop);
         self
     }
 
-    pub fn on_event<E: FnMut(&AgentEvent) -> Result<()> + Send>(
+    /// Lifecycle observer, independent of the preview or combined output sink.
+    pub fn on_event<F: FnMut(&AgentEvent) -> Result<()> + Send>(
         self,
-        mut event: E,
-    ) -> TurnDrive<'a, O, impl FnMut(&AgentEvent) -> Result<()> + Send> {
-        self.on_output(move |value| {
-            if matches!(value, AgentEvent::Delta { .. }) {
-                Ok(())
-            } else {
-                event(value)
-            }
-        })
-    }
-
-    /// A single mutable sink for lifecycle facts and released previews.
-    pub fn on_output<E: FnMut(&AgentEvent) -> Result<()> + Send>(
-        self,
-        event: E,
-    ) -> TurnDrive<'a, O, E> {
+        event: F,
+    ) -> TurnDrive<'a, O, F, D> {
         TurnDrive {
             agent: self.agent,
             selection: self.selection,
@@ -361,11 +352,39 @@ impl<'a, O, F> TurnDrive<'a, O, F> {
             owner: self.owner,
             options: self.options,
             event,
+            delivery: self.delivery,
+        }
+    }
+
+    pub fn on_preview<F: FnMut(&str) -> Result<()> + Send>(
+        self,
+        preview: F,
+    ) -> TurnDrive<'a, O, E, impl FnMut(&AgentEvent) -> Result<()> + Send> {
+        self.on_output(previews(preview))
+    }
+
+    /// A single mutable sink for lifecycle facts and released previews.
+    pub fn on_output<F: FnMut(&AgentEvent) -> Result<()> + Send>(
+        self,
+        output: F,
+    ) -> TurnDrive<'a, O, E, F> {
+        TurnDrive {
+            agent: self.agent,
+            selection: self.selection,
+            cancel: self.cancel,
+            owner: self.owner,
+            options: self.options,
+            event: self.event,
+            delivery: Some(output),
         }
     }
 }
 
-impl<F: FnMut(&AgentEvent) -> Result<()> + Send> TurnDrive<'_, (), F> {
+impl<E, D> TurnDrive<'_, (), E, D>
+where
+    E: FnMut(&AgentEvent) -> Result<()> + Send,
+    D: FnMut(&AgentEvent) -> Result<()> + Send,
+{
     pub async fn resume(self, checkpoint: &Checkpoint, operation: &str) -> Result<Turn> {
         let cancel = async {
             match self.cancel {
@@ -379,13 +398,17 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> TurnDrive<'_, (), F> {
                 operation,
                 self.selection.expect("explicit selection"),
                 cancel,
-                self.event,
+                callbacks(self.event, self.delivery),
                 None,
             )
             .await
     }
 }
-impl<F: FnMut(&AgentEvent) -> Result<()> + Send> TurnDrive<'_, Managed<'_>, F> {
+impl<E, D> TurnDrive<'_, Managed<'_>, E, D>
+where
+    E: FnMut(&AgentEvent) -> Result<()> + Send,
+    D: FnMut(&AgentEvent) -> Result<()> + Send,
+{
     /// A request-local contract for an in-memory Session. Recorded Inputs
     /// already pin their own options and reject overrides before a claim.
     #[cfg(feature = "structured-output")]
@@ -408,7 +431,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> TurnDrive<'_, Managed<'_>, F> {
                 self.cancel,
                 self.owner.verify,
                 Claim::Next(self.options.as_deref()),
-                self.event,
+                callbacks(self.event, self.delivery),
             )
             .await
     }
@@ -428,7 +451,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> TurnDrive<'_, Managed<'_>, F> {
                 self.cancel,
                 self.owner.verify,
                 Claim::Resume(checkpoint, operation),
-                self.event,
+                callbacks(self.event, self.delivery),
             )
             .await?
             .ok_or(Error::Conflict("original claim missing"))

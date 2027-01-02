@@ -4,9 +4,11 @@
 
 **Target design.** The [finite SDK profile](../../docs/SDK.md#submit-a-timed-demonstration)
 accepts application-normalized clips, a window-relative point track and
-ordered content. It uses a manually sealed cut, one immediate Runtime
-claim and a private Session watcher. The examples below also describe
-future capabilities, not hardware, duplex or recording support.
+ordered content. It checks optional window frame indexes, whole-route
+changes between takes and per-sink progress on released answers. It uses
+a manual cut, one immediate Runtime claim and a private Session watcher.
+The examples below also describe future capabilities, not hardware,
+duplex or recording support.
 
 **AW should be multimodal by design, not a text Agent with voice and video bolted on.**
 

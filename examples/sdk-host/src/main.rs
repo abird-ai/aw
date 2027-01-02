@@ -2,8 +2,8 @@
 mod fixture;
 
 use aw_agent_core::{
-    extension_registry::authoring::ProviderHandle, AccountDescriptor, Agent, AgentEvent,
-    AgentOptions, ComponentVersion, ExtensionRegistry, PrincipalId, ProviderAccounts, Result,
+    extension_registry::authoring::ProviderHandle, AccountDescriptor, Agent, AgentOptions,
+    CancellationToken, ComponentVersion, ExtensionRegistry, PrincipalId, ProviderAccounts, Result,
 };
 use aw_example_extension::PolicyExtension;
 use fixture::LocalFixture;
@@ -39,21 +39,33 @@ async fn main() -> Result<()> {
     let mut agent = Agent::builder_from_selection(selected, AgentOptions::new("fixture", "echo"))
         .shared_hook(snapshot.hook(&key)?)
         .build()?;
-    let turn = agent
-        .prompt("Hello from another Rust crate.")
-        .on_output(|event| {
-            if let AgentEvent::Delta { text, .. } = event {
-                print!("{text}");
-            }
+    #[cfg(not(feature = "media"))]
+    let request = agent.prompt("Hello from another Rust crate.");
+    #[cfg(feature = "media")]
+    let request = {
+        let clip = aw_agent_core::PromptMedia::from_bytes(
+            include_bytes!("../../sdk-client/fixtures/pixel.webm").to_vec(),
+        )
+        .map_err(|_| aw_agent_core::Error::Config("invalid example clip".into()))?;
+        let input = aw_agent_core::Input::follow_up("Describe the attachment.").attach(clip);
+        agent.generate(input.into_generate()?)
+    };
+    let stop = CancellationToken::new();
+    let turn = request
+        .cancel_on(&stop)
+        .on_preview(|delta| {
+            eprint!("{delta}");
             Ok(())
         })
-        .await?
-        .into_record();
-    println!(
+        .await?;
+    eprintln!(
         "\nOutcome: {:?}; retained turns: {}",
-        turn.outcome,
+        turn.record().outcome,
         agent.turns().len()
     );
+    if let Some(text) = turn.answer().and_then(|answer| answer.text()) {
+        println!("{text}");
+    }
     Ok(())
 }
 

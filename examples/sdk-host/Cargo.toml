@@ -6,6 +6,9 @@ rust-version = "1.88"
 publish = false
 license = "MIT"
 
+[features]
+media = ["aw-agent-core/prompt-media"]
+
 [dependencies]
 aw-agent-core = { version = "=0.17.0", path = "../../crates/aw-agent-core" }
 aw-example-extension = { version = "=0.17.0", path = "../rust-extension" }

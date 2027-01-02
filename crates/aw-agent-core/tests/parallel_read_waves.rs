@@ -2859,6 +2859,7 @@ mod exchange {
         });
         let proof = Arc::new(Proof::default());
         let requests = Requests::default();
+        proof.model_parallel.store(true, Ordering::SeqCst);
         let mut agent = open(&owner, &proof, &requests, Behavior::Immediate)?;
         agent.load_history_with_requests(HistoryState::default(), owner.clone())?;
         let selected = agent.default_selection()?;
@@ -2879,6 +2880,12 @@ mod exchange {
         assert!(direct
             .turn(&direct_selection)
             .resume(&checkpoint, "wrong-owner")
+            .await
+            .is_err());
+        let mut replacement = controller.attach(direct, SessionJournal::Attached, |_, _| Ok(()))?;
+        assert!(replacement
+            .turn(&direct_selection)
+            .resume(&checkpoint, "rebound")
             .await
             .is_err());
         let turn = session

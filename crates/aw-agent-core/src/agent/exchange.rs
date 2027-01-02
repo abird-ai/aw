@@ -47,7 +47,7 @@ impl Agent {
         operation: &str,
         selected: &ProviderSelection,
         cancel: C,
-        on_event: F,
+        callbacks: (F, bool),
         managed: Option<(
             &dyn crate::control::AgentStepGate,
             &str,
@@ -132,7 +132,7 @@ impl Agent {
             selected,
             input,
             cancel,
-            (on_event, true),
+            callbacks,
             managed.map(|(gate, ..)| gate),
             &TurnOptions::default(),
         ))

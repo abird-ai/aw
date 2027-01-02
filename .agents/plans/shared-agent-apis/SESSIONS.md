@@ -388,6 +388,10 @@ session
     .await?;
 ```
 
+Managed recovery additionally requires the original verified Runtime claim.
+It pins the journal object, scope, owner incarnation and Tool issuer. Neither
+a matching transcript nor a replacement Runtime supplies those checks.
+
 Separate what already happened from the next decision:
 
 ```text

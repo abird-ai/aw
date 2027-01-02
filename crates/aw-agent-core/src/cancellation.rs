@@ -41,6 +41,10 @@ impl CancellationToken {
         let (signal, _) = tokio::sync::watch::channel(false);
         Self { signal }
     }
+    #[cfg(feature = "realtime")]
+    pub(crate) fn same_signal(&self, other: &Self) -> bool {
+        self.signal.same_channel(&other.signal)
+    }
     pub fn cancel(&self) {
         self.signal.send_replace(true);
     }

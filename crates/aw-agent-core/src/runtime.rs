@@ -130,6 +130,41 @@ struct AgentRecord {
     active: Option<ActiveTurn>,
     pause_current: bool,
 }
+impl AgentRecord {
+    fn take_evidence(&mut self, message: &ActorMessage) -> Option<crate::AuthoritySegmentEvidence> {
+        self.pending_input_authority
+            .remove(&(message.from, message.id))
+    }
+}
+
+/// Only a verified original claim can be reentered. Never run a journal
+/// callback under the Runtime lock or retain a live journal there.
+pub(crate) struct ReadOwner {
+    journal: crate::provider::JournalBinding,
+    scope: crate::InvocationScope,
+    incarnation: String,
+    issuer: crate::tool::WeakToolBindingAuthority,
+}
+impl ReadOwner {
+    pub(crate) fn capture(agent: &crate::Agent) -> Result<Self> {
+        let missing = || Error::Denied("checkpoint requires a scoped journal owner");
+        Ok(Self {
+            journal: agent.journal_binding().ok_or_else(missing)?,
+            scope: agent.journal_scope()?.ok_or_else(missing)?,
+            incarnation: agent
+                .journal_owner_incarnation()
+                .ok_or_else(missing)?
+                .to_owned(),
+            issuer: agent.tool_binding_authority().downgrade(),
+        })
+    }
+    fn matches(&self, other: &Self) -> bool {
+        self.journal.same_journal(&other.journal)
+            && self.scope == other.scope
+            && self.incarnation == other.incarnation
+            && self.issuer.same_issuer(&other.issuer)
+    }
+}
 struct ActiveTurn {
     turn_id: u64,
     message: ActorMessage,
@@ -137,6 +172,7 @@ struct ActiveTurn {
     pending_authority_update: Option<crate::control::AuthorityUpdate>,
     token: CancellationToken,
     read_checkpoints: bool,
+    verified: Option<Box<ReadOwner>>,
     /// An aborted runner may have sent billable/model requests or tools.
     /// It is NEVER silently claimed again from the queue.
     uncertain: bool,
@@ -209,6 +245,7 @@ struct PendingAgentHook {
 }
 struct DeferredMessage {
     message: ActorMessage,
+    evidence: Option<crate::AuthoritySegmentEvidence>,
     class: Class,
     next_index: usize,
     registry_version: u64,
@@ -1034,6 +1071,7 @@ impl HostRuntime {
                     token.id.get(),
                     DeferredMessage {
                         message,
+                        evidence: None,
                         class,
                         next_index,
                         registry_version: self.hooks.version(),
@@ -1098,22 +1136,33 @@ impl HostRuntime {
         }
         let target = msg.to;
         let result = self.send(principal, epoch, msg, turn)?;
-        if matches!(result, Delivery::Queued(_)) {
-            let record = self
-                .agents
-                .get_mut(&target)
-                .expect("validated target Agent");
-            if record
-                .pending_input_authority
-                .insert(sidecar_key, evidence)
-                .is_some()
-            {
-                return Err(Error::Protocol(
-                    "participant AuthoritySegment sidecar changed after queue admission",
-                ));
-            }
-        }
+        self.retain_evidence(target, sidecar_key, &result, evidence);
         Ok(result)
+    }
+
+    fn retain_evidence(
+        &mut self,
+        target: ActorKey,
+        key: (ActorKey, u64),
+        delivery: &Delivery,
+        evidence: crate::AuthoritySegmentEvidence,
+    ) {
+        match delivery {
+            Delivery::Queued(_) => {
+                self.agents
+                    .get_mut(&target)
+                    .expect("validated target Agent")
+                    .pending_input_authority
+                    .insert(key, evidence);
+            }
+            Delivery::Deferred(token) => {
+                self.deferred
+                    .get_mut(&token.id.get())
+                    .expect("reserved continuation")
+                    .evidence = Some(evidence);
+            }
+            Delivery::Consumed | Delivery::Applied(_) => {}
+        }
     }
 
     /// One-shot host-authorized resume. No provider/tool execution is implied,
@@ -1161,8 +1210,14 @@ impl HostRuntime {
             return Err(Error::Denied("resumed hook changed class"));
         }
         let next = self.mint_continuation(principal, msg.to, epoch)?;
+        let key = (msg.from, msg.id);
         let decision = self.apply_hooks(class, msg, next, entry.next_index)?;
-        self.finish_hook(principal, epoch, entry.current_turn, class, next, decision)
+        let result =
+            self.finish_hook(principal, epoch, entry.current_turn, class, next, decision)?;
+        if let Some(evidence) = entry.evidence {
+            self.retain_evidence(token.owner, key, &result, evidence);
+        }
+        Ok(result)
     }
     /// Pure derivation of the initial authority segment; does not authorize the Input.
     pub fn initial_authority_segment(
@@ -1350,9 +1405,7 @@ impl HostRuntime {
         else {
             return Ok(None);
         };
-        let evidence = record
-            .pending_input_authority
-            .remove(&(message.from, message.id));
+        let evidence = record.take_evidence(&message);
         let authority_segment = Self::initial_authority_segment(
             principal,
             key,
@@ -1369,6 +1422,7 @@ impl HostRuntime {
             pending_authority_update: None,
             token: cancellation.clone(),
             read_checkpoints,
+            verified: None,
             uncertain: false,
         });
         Ok(Some(ClaimedInput {
@@ -1717,6 +1771,23 @@ impl HostRuntime {
             .as_ref()
             .is_some_and(|active| active.turn_id == turn && !active.uncertain))
     }
+    pub(crate) fn verify_read_owner(
+        &mut self,
+        key: ActorKey,
+        turn: u64,
+        owner: ReadOwner,
+    ) -> Result<()> {
+        let active = self
+            .agents
+            .get_mut(&key)
+            .and_then(|r| r.active.as_mut())
+            .filter(|a| {
+                a.turn_id == turn && !a.uncertain && a.read_checkpoints && a.verified.is_none()
+            })
+            .ok_or(Error::Conflict("not the original Read claim"))?;
+        active.verified = Some(Box::new(owner));
+        Ok(())
+    }
     /// Reenter only the original abandoned claim. Never consume an inbox item,
     /// reset cancellation, or reconstruct an Actor from transcript evidence.
     pub(crate) fn recover_claim(
@@ -1725,6 +1796,7 @@ impl HostRuntime {
         key: ActorKey,
         epoch: Option<NonZeroU64>,
         turn: u64,
+        owner: &ReadOwner,
     ) -> Result<ClaimedInput> {
         let record = self.bound(principal, key, epoch)?;
         let active = record
@@ -1732,7 +1804,10 @@ impl HostRuntime {
             .as_ref()
             .ok_or(Error::Conflict("no retained Actor claim"))?;
         if !active.uncertain
-            || !active.read_checkpoints
+            || !active
+                .verified
+                .as_ref()
+                .is_some_and(|pin| pin.matches(owner))
             || active.turn_id != turn
             || active.token.is_cancelled()
             || active.pending_authority_update.is_some()
@@ -1864,12 +1939,13 @@ impl HostRuntime {
                 "caller does not control pending Input source",
             ));
         }
-        self.agents
-            .get_mut(&key)
-            .expect("checked")
+        let record = self.agents.get_mut(&key).expect("checked");
+        let deleted = record
             .inbox
             .delete_input(sender, id)
-            .map_err(|_| Error::Conflict("Input not pending"))
+            .map_err(|_| Error::Conflict("Input not pending"))?;
+        record.take_evidence(&deleted);
+        Ok(deleted)
     }
 
     /// Read-only child/process notification. A notification has no tool/model
@@ -1933,12 +2009,12 @@ impl HostRuntime {
         epoch: Option<NonZeroU64>,
     ) -> Result<Vec<ActorMessage>> {
         self.bound(principal, key, epoch)?;
-        Ok(self
-            .agents
-            .get_mut(&key)
-            .expect("verified Agent")
-            .inbox
-            .reject_stale_sources(&self.actors))
+        let record = self.agents.get_mut(&key).expect("verified Agent");
+        let rejected = record.inbox.reject_stale_sources(&self.actors);
+        for message in &rejected {
+            record.take_evidence(message);
+        }
+        Ok(rejected)
     }
     /// Host-owned Turn advance. Explicitly targeted missed inputs are
     /// returned for an expired/denied notice, never silently retargeted or
@@ -1954,12 +2030,12 @@ impl HostRuntime {
         if current_turn == 0 {
             return Err(Error::Denied("invalid current Turn"));
         }
-        Ok(self
-            .agents
-            .get_mut(&key)
-            .expect("checked Actor")
-            .inbox
-            .reject_settled(current_turn))
+        let record = self.agents.get_mut(&key).expect("checked Actor");
+        let rejected = record.inbox.reject_settled(current_turn);
+        for message in &rejected {
+            record.take_evidence(message);
+        }
+        Ok(rejected)
     }
     pub fn pending(
         &self,
@@ -3058,19 +3134,35 @@ mod tests {
             .unwrap();
         r.record_state(&user(), root, Some(nz(1)), ActorState::Running)
             .unwrap();
-        r.add_hook(
-            &user(),
-            Registration {
-                owner: "p".into(),
-                class: Class::Input,
-                capability: Capability::Gate,
-                priority: 0,
-                handler: Arc::new(DeferredHook),
-            },
-        )
-        .unwrap();
+        let hook = r
+            .add_hook(
+                &user(),
+                Registration {
+                    owner: "p".into(),
+                    class: Class::Input,
+                    capability: Capability::Gate,
+                    priority: 0,
+                    handler: Arc::new(DeferredHook),
+                },
+            )
+            .unwrap();
         let message = msg(root, root, 1, Kind::Input);
-        let Delivery::Deferred(token) = r.send(&user(), Some(nz(1)), message.clone(), 1).unwrap()
+        let evidence = crate::AuthoritySegmentEvidence {
+            actor: user(),
+            identity: None,
+            payer_ref: "payer".into(),
+            causal_root: "root".into(),
+            membership_epoch: 1,
+            audience_epoch: 1,
+            access_generation: Some([1; 32]),
+            provider_model_ceiling_ref: "model".into(),
+            tool_envelope_ref: "tools".into(),
+            disclosure_projection_ref: "view".into(),
+            context_fingerprint: [2; 32],
+        };
+        let Delivery::Deferred(token) = r
+            .send_with_authority(&user(), Some(nz(1)), message.clone(), 1, evidence.clone())
+            .unwrap()
         else {
             panic!("should defer rather than claim enqueue");
         };
@@ -3093,7 +3185,19 @@ mod tests {
         assert_eq!(receipt.id, 1);
         assert_eq!(r.deferred_count(), 0);
         assert!(r.resume(&user(), Some(nz(1)), token, None).is_err());
-        assert_eq!(r.pending(&user(), root, Some(nz(1))).unwrap(), 1);
+        let claim = r
+            .claim_next_input(&user(), root, Some(nz(1)), 1, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.authority_segment.evidence.as_deref(), Some(&evidence));
+        r.finish_claim(&user(), root, Some(nz(1)), 1, true).unwrap();
+        r.remove_hook(&user(), hook).unwrap();
+        let next = msg(root, root, 2, Kind::Input);
+        r.send_with_authority(&user(), Some(nz(1)), next, 2, evidence)
+            .unwrap();
+        r.delete_pending_input(&user(), root, Some(nz(1)), root, 2)
+            .unwrap();
+        assert!(r.agents[&root].pending_input_authority.is_empty());
     }
     #[test]
     fn registry_change_or_authority_rewrite_invalidates_defer() {

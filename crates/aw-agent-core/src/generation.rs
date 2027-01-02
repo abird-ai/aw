@@ -244,6 +244,8 @@ enum StoredPart {
 #[derive(Debug)]
 pub struct Turn {
     pub(crate) record: TurnRecord,
+    #[cfg(feature = "realtime")]
+    pub(crate) playback: Option<crate::CancellationToken>,
     delegations: Vec<crate::Delegation>,
     parts: Vec<StoredPart>,
     #[cfg(feature = "structured-output")]
@@ -264,6 +266,8 @@ impl Turn {
             record,
             delegations,
             parts: content.parts,
+            #[cfg(feature = "realtime")]
+            playback: None,
             #[cfg(feature = "structured-output")]
             schema: _options.output_schema.clone(),
             #[cfg(feature = "structured-output")]

@@ -1,5 +1,5 @@
 //! Finite, in-memory conversations over application-supplied, encoded tracks.
-//! No device activation, provider fallback, recording or presentation.
+//! No device activation, provider fallback or implicit recording.
 use super::*;
 use crate::{
     runtime::{MessageKind, TurnTarget},
@@ -45,16 +45,53 @@ pub struct Route<'a> {
 
 type Authorize = dyn Fn(Route<'_>) -> Result<()> + Send + Sync;
 
+#[derive(Clone)]
 struct Binding {
     tracks: Arc<[Track]>,
     output: OutputSpec,
     selected: ProviderSelection,
     controller: AgentSessionController,
-    authorize: Box<Authorize>,
+    authorize: Arc<Authorize>,
     end: CancellationToken,
 }
 
 impl Binding {
+    fn preflight(&self) -> Result<()> {
+        if !(1..=8).contains(&self.tracks.len()) {
+            return Err(Error::Limit("live track count"));
+        }
+        let mut remaining = TurnOptions::MAX_MEDIA_BYTES;
+        for (index, track) in self.tracks.iter().enumerate() {
+            let valid = match track.source {
+                Source::Pointer { window } => {
+                    track.bytes == 0
+                        && self
+                            .tracks
+                            .iter()
+                            .any(|t| t.id == window && matches!(t.source, Source::Window { .. }))
+                }
+                Source::Window { width, height } => {
+                    track.bytes > 0
+                        && u64::from(width.get()) * u64::from(height.get()) <= 32_000_000
+                }
+                _ => track.bytes > 0,
+            };
+            if !valid || self.tracks[..index].iter().any(|t| t.id == track.id) {
+                return Err(Error::Denied("invalid or duplicate live track"));
+            }
+            remaining = remaining
+                .checked_sub(track.bytes)
+                .ok_or(Error::Limit("live media reservations"))?;
+        }
+        self.check()?;
+        self.selected.provider().preflight_capture(
+            &self.selected.identity().model,
+            &self.tracks,
+            self.output,
+        )?;
+        self.check()
+    }
+
     fn check(&self) -> Result<()> {
         if self.end.is_cancelled() {
             return Err(Error::Cancelled);
@@ -118,6 +155,7 @@ pub struct Timeline {
     binding: Weak<Binding>,
     tracks: Arc<[Track]>,
     segments: Vec<Segment>,
+    windows: Vec<(TrackId, Vec<Duration>)>,
     points: Vec<Point>,
     end: Duration,
     key: NonZeroU64,
@@ -133,6 +171,14 @@ impl Timeline {
     }
     pub fn points(&self) -> &[Point] {
         &self.points
+    }
+    /// Normalized presentation order for an explicitly indexed window.
+    /// A bare encoded clip supplies no independent frame evidence.
+    pub fn frames(&self, window: TrackId) -> Option<&[Duration]> {
+        self.windows
+            .iter()
+            .find(|(id, _)| *id == window)
+            .map(|(_, frames)| frames.as_slice())
     }
     pub fn duration(&self) -> Duration {
         self.end
@@ -218,44 +264,16 @@ impl<'a> Builder<'a> {
         {
             return Err(Error::Limit("live capture bounds"));
         }
-        let mut remaining = TurnOptions::MAX_MEDIA_BYTES;
-        for (index, track) in self.tracks.iter().enumerate() {
-            let valid = match track.source {
-                Source::Pointer { window } => {
-                    track.bytes == 0
-                        && self
-                            .tracks
-                            .iter()
-                            .any(|t| t.id == window && matches!(t.source, Source::Window { .. }))
-                }
-                Source::Window { width, height } => {
-                    track.bytes > 0
-                        && u64::from(width.get()) * u64::from(height.get()) <= 32_000_000
-                }
-                _ => track.bytes > 0,
-            };
-            if !valid || self.tracks[..index].iter().any(|t| t.id == track.id) {
-                return Err(Error::Denied("invalid or duplicate live track"));
-            }
-            remaining = remaining
-                .checked_sub(track.bytes)
-                .ok_or(Error::Limit("live media reservations"))?;
-        }
         let binding = Arc::new(Binding {
             tracks: self.tracks.into(),
             output: self.output,
             selected: self.selected.clone(),
             controller: self.controller.clone(),
-            authorize: Box::new(authorize),
+            authorize: Arc::new(authorize),
             end: CancellationToken::new(),
         });
-        binding.check()?;
-        self.selected.provider().preflight_capture(
-            &self.selected.identity().model,
-            &binding.tracks,
-            self.output,
-        )?;
-        binding.check()?;
+        binding.preflight()?;
+        let highest_track = binding.tracks.iter().map(|t| t.id).max().unwrap();
         Ok(Conversation {
             agent: self.agent,
             verify: self.verify,
@@ -263,6 +281,8 @@ impl<'a> Builder<'a> {
             max_duration: self.max_duration,
             tolerance: self.tolerance,
             last_key: 0,
+            highest_track,
+            playback: None,
         })
     }
 }
@@ -275,10 +295,13 @@ pub struct Conversation<'a> {
     max_duration: Duration,
     tolerance: Duration,
     last_key: u64,
+    highest_track: TrackId,
+    playback: Option<CancellationToken>,
 }
 impl Drop for Conversation<'_> {
     fn drop(&mut self) {
         self.binding.end.cancel();
+        self.stop_playback();
     }
 }
 
@@ -288,6 +311,84 @@ impl<'a> Conversation<'a> {
         self.binding.end.clone()
     }
 
+    /// Change the whole set between takes. Kept tracks must be identical;
+    /// new bindings use fresh increasing IDs. Failure leaves the old set intact.
+    /// For immediate withdrawal cancel the live binding, without preflight.
+    pub fn select_inputs(&mut self, tracks: &[Track]) -> Result<()> {
+        if tracks.len() > 8 {
+            return Err(Error::Limit("live track count"));
+        }
+        let mut highest = self.highest_track;
+        for track in tracks {
+            if track.id <= self.highest_track && !self.binding.tracks.contains(track) {
+                return Err(Error::Conflict("retired or changed live track"));
+            }
+            highest = highest.max(track.id);
+        }
+        self.agent.check_capture(&self.binding.selected)?;
+        let next = Binding {
+            tracks: tracks.into(),
+            ..(*self.binding).clone()
+        };
+        next.preflight()?;
+        self.stop_playback();
+        self.binding = Arc::new(next);
+        self.highest_track = highest;
+        Ok(())
+    }
+
+    /// Withdraw all endpoints for this response, not a Tool or its settlement.
+    pub fn stop_playback(&mut self) {
+        if let Some(stop) = self.playback.take() {
+            stop.cancel();
+        }
+    }
+
+    /// Release one accepted part to an explicitly authorized endpoint. The
+    /// endpoint must flush on interruption, even when no more data arrives.
+    pub fn present<'t>(
+        &self,
+        turn: &'t Turn,
+        part: usize,
+        endpoint: TrackId,
+        authorize: impl FnOnce(&InvocationIdentity, TrackId, ContentType) -> Result<()>,
+    ) -> Result<(Part<'t>, Presentation)> {
+        let stop = self
+            .playback
+            .as_ref()
+            .filter(|token| {
+                turn.playback
+                    .as_ref()
+                    .is_some_and(|pin| pin.same_signal(token))
+            })
+            .ok_or(Error::Conflict("not the current live answer"))?;
+        let value = turn
+            .answer()
+            .and_then(|a| a.parts().nth(part))
+            .ok_or(Error::Conflict("missing released part"))?;
+        let binding = &self.binding;
+        binding.check()?;
+        authorize(binding.selected.identity(), endpoint, value.kind())?;
+        binding.check()?;
+        if value.kind() == ContentType::Audio {
+            let c = &binding.controller;
+            c.with_runtime(|r| {
+                if !c.active_envelope(r)?.spec().speaker {
+                    return Err(Error::Denied("speaker outside Actor Envelope"));
+                }
+                Ok(())
+            })?;
+        }
+        let presentation = Presentation {
+            stop: stop.clone(),
+            end: binding.end.clone(),
+            queued: 0,
+            presented: 0,
+        };
+        presentation.check()?;
+        Ok((value, presentation))
+    }
+
     /// Use the authenticated Actor's normal, monotonic self-Message sequence.
     /// A dropped take consumes its key locally but never submits work.
     pub fn begin_input(&mut self, key: NonZeroU64) -> Result<Take<'_, 'a>> {
@@ -295,15 +396,62 @@ impl<'a> Conversation<'a> {
         if key.get() <= self.last_key {
             return Err(Error::Conflict("stale live key"));
         }
+        self.stop_playback();
         self.last_key = key.get();
         Ok(Take {
             call: self,
             key,
             clips: vec![],
+            windows: vec![],
+            decoded_pixels: 0,
             points: vec![],
             suffix: vec![],
             failed: false,
         })
+    }
+}
+
+/// One sink and part. Positions count the sink's samples or displayed frames,
+/// never received bytes or elapsed wall time. Stop does not undo past progress.
+pub struct Presentation {
+    stop: CancellationToken,
+    end: CancellationToken,
+    queued: u64,
+    presented: u64,
+}
+
+impl Presentation {
+    /// Observe withdrawal without gaining control of another sink.
+    pub async fn interrupted(&self) {
+        tokio::select! {
+            _ = self.stop.cancelled() => (),
+            _ = self.end.cancelled() => (),
+        }
+    }
+    pub fn check(&self) -> Result<()> {
+        if self.stop.is_cancelled() || self.end.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+    pub fn queued_through(&mut self, position: u64) -> Result<()> {
+        self.check()?;
+        if position < self.queued {
+            return Err(Error::Conflict("stale queued position"));
+        }
+        self.queued = position;
+        Ok(())
+    }
+    pub fn presented_through(&mut self, position: u64) -> Result<()> {
+        self.check()?;
+        if !(self.presented..=self.queued).contains(&position) {
+            return Err(Error::Conflict("unconfirmed presentation position"));
+        }
+        self.presented = position;
+        Ok(())
+    }
+    pub fn position(&self) -> u64 {
+        self.presented
     }
 }
 
@@ -313,6 +461,8 @@ pub struct Take<'call, 'session> {
     call: &'call mut Conversation<'session>,
     key: NonZeroU64,
     clips: Vec<(TrackId, Stamp, PromptMedia)>,
+    windows: Vec<(TrackId, Vec<Duration>)>,
+    decoded_pixels: u64,
     points: Vec<Point>,
     suffix: Vec<PromptPart>,
     failed: bool,
@@ -346,6 +496,7 @@ impl Take<'_, '_> {
     /// A rejected segment invalidates the take rather than dropping content.
     pub fn push(&mut self, track: TrackId, stamp: Stamp, media: PromptMedia) -> Result<()> {
         self.start_edit()?;
+        self.call.binding.check()?;
         let source = self.track(track)?;
         let kind = match source.source {
             Source::Microphone => ContentType::Audio,
@@ -366,6 +517,37 @@ impl Take<'_, '_> {
             return Err(Error::Denied("invalid live segment"));
         }
         self.clips.push((track, stamp, media));
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Supply the complete, trusted decoder's presentation index for a
+    /// fixed-geometry window. Identity is (take, binding, frame ordinal).
+    pub fn push_window(
+        &mut self,
+        track: TrackId,
+        stamp: Stamp,
+        media: PromptMedia,
+        frames: Vec<Duration>,
+    ) -> Result<()> {
+        self.push(track, stamp, media)?;
+        self.failed = true;
+        let Source::Window { width, height } = self.track(track)?.source else {
+            return Err(Error::Denied("not a window"));
+        };
+        if !(1..=7200).contains(&frames.len())
+            || frames[0] != stamp.start
+            || frames.windows(2).any(|pair| pair[0] >= pair[1])
+            || frames[frames.len() - 1] >= stamp.start + stamp.duration
+        {
+            return Err(Error::Conflict("invalid window frame index"));
+        }
+        self.decoded_pixels +=
+            u64::from(width.get()) * u64::from(height.get()) * frames.len() as u64;
+        if self.decoded_pixels > 1_920 * 1_080 * 30 * 120 {
+            return Err(Error::Limit("decoded window pixels"));
+        }
+        self.windows.push((track, frames));
         self.failed = false;
         Ok(())
     }
@@ -424,6 +606,11 @@ impl Take<'_, '_> {
                 let mut found = false;
                 for point in self.points.iter().filter(|p| p.pointer == track.id) {
                     found = true;
+                    if let Some((_, frames)) = self.windows.iter().find(|(id, _)| *id == window) {
+                        if frames.binary_search(&point.at).is_err() {
+                            return Err(Error::Conflict("point does not identify a window frame"));
+                        }
+                    }
                     if !self.clips.iter().any(|(id, stamp, _)| {
                         *id == window
                             && point.at >= stamp.start
@@ -453,24 +640,24 @@ impl Take<'_, '_> {
             parts.push(PromptPart::Media(clip.clone()));
         }
         parts.append(&mut self.suffix);
-        TurnOptions::validate_ordered_parts(&parts, "")?;
-        let prompt = TurnOptions::project_input_parts(&parts);
+        let mut options = TurnOptions {
+            output: binding.output,
+            ..Default::default()
+        };
+        let prompt = crate::Input::from_parts(crate::Intent::Followup { after: None }, parts)?
+            .bind_immediate(&mut options)?;
         let lease = Arc::new(());
         let timeline = Timeline {
             binding: Arc::downgrade(binding),
             tracks: binding.tracks.clone(),
             segments,
+            windows: self.windows,
             points: self.points,
             end,
             key: self.key,
             lease: Arc::downgrade(&lease),
         };
-        let options = TurnOptions {
-            parts,
-            output: binding.output,
-            ..Default::default()
-        }
-        .with_generation(timeline);
+        let options = options.with_generation(timeline);
         binding.check()?;
         let owner = &binding.controller;
         let message = ActorMessage {
@@ -484,16 +671,22 @@ impl Take<'_, '_> {
             payload: prompt,
             content_type: ContentType::Text,
         };
-        owner
+        let mut turn = owner
             .run_claim(
                 self.call.agent,
                 Some(&binding.selected),
                 Some(&binding.end),
                 self.call.verify,
                 Claim::Immediate(message, &options),
-                |_| Ok(()),
+                (|_| Ok(()), false),
             )
             .await?
-            .ok_or(Error::Conflict("live Input lost its claim"))
+            .ok_or(Error::Conflict("live Input lost its claim"))?;
+        if turn.answer().is_some() && !turn.record().needs_reconciliation {
+            let generation = CancellationToken::new();
+            turn.playback = Some(generation.clone());
+            self.call.playback = Some(generation);
+        }
+        Ok(turn)
     }
 }

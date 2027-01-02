@@ -28,8 +28,9 @@
   continuation, prompt attachments, context and policy hooks, claims, approvals
   and the journal. A worker cannot introduce calls or authorize an effect.
   The owner checks the installed registrations and grant generations before
-  provider disclosure and Tool entry. A changed checkpoint retires the lease
-  even if the next Turn ID is unchanged. A lost or abandoned generation
+  provider disclosure and Tool entry. A changed checkpoint or committed
+  native harness installation retires the lease even if the next Turn ID
+  is unchanged. Preparation and failed CAS do not. A lost or abandoned generation
   stays fenced across history resets. A settled incomplete reply is not loss.
   Store recovery uses the original Run ticket under its writer fence. If
   normal failure settlement already scheduled a retry, recovery disarms

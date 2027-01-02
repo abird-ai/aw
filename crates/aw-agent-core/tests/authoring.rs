@@ -66,7 +66,7 @@ async fn direct_and_ordered_share_an_answer_view() -> Result<()> {
     assert_eq!(previews, "ready");
     let parts = [Part::Text("Another")];
     let turn = agent
-        .generate(Generate::new(&parts).using(&provider))
+        .generate_from(Default::default(), Generate::new(&parts).using(&provider))
         .await?;
     assert_eq!(turn.record().id, 2);
     assert_eq!(turn.into_record().outcome, Outcome::Completed);

@@ -4,7 +4,13 @@ The [lightweight executable](src/main.rs) embeds `aw-agent-core` with the exampl
 
 ```sh
 cargo run --locked -p aw-sdk-example
+cargo run --locked -p aw-sdk-example --features media
 ```
+
+The second invocation submits text and the existing short WebM clip in order.
+The fixture echoes the transcript and encoded size, not a video interpretation.
+Both paths use the same cancellation token and preview sink (stderr). Only the
+accepted final text goes to stdout.
 
 ## Preview a history prefix without changing it
 

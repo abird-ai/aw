@@ -1,7 +1,7 @@
 //! Authored content. Delivery, attachment grants and execution are separate.
 #[cfg(feature = "prompt-image")]
 pub use crate::PromptPart as InputPart;
-use crate::{Error, Generate, Result};
+use crate::{limits::MAX_PROMPT_BYTES, Error, Generate, Result};
 use serde::{Deserialize, Serialize};
 #[cfg(not(feature = "prompt-image"))]
 pub enum InputPart {
@@ -47,6 +47,71 @@ impl Input {
     pub fn parts(&self) -> &[InputPart] {
         &self.parts
     }
+    /// Adopt an existing ordered sequence without copying attachment bytes.
+    pub fn from_parts(intent: Intent, parts: Vec<InputPart>) -> Result<Self> {
+        if parts.is_empty() {
+            return Err(Error::Denied("empty Input"));
+        }
+        Ok(Self { intent, parts })
+    }
+
+    /// For an immediate Actor submission: bind the original parts and derive
+    /// the matching Message payload. The owner still authorizes the claim.
+    #[cfg(feature = "prompt-image")]
+    pub fn bind_immediate(self, options: &mut crate::TurnOptions) -> Result<String> {
+        self.require_untargeted()?;
+        if options.has_input_parts() || options.is_live() {
+            return Err(Error::Conflict("Input already bound"));
+        }
+        options.validate_input_parts()?;
+        self.validate()?;
+        let prompt = crate::TurnOptions::project_input_parts(&self.parts);
+        options.parts = self.parts;
+        Ok(prompt)
+    }
+
+    /// Local content bounds only. The delivery owner checks intent, custody and grants.
+    pub fn validate(&self) -> Result<()> {
+        self.checked_prompt_bytes().map(drop)
+    }
+
+    fn checked_prompt_bytes(&self) -> Result<usize> {
+        #[cfg(feature = "prompt-image")]
+        return crate::TurnOptions::checked_prompt_bytes(&self.parts, "");
+        #[cfg(not(feature = "prompt-image"))]
+        match self.parts.as_slice() {
+            [InputPart::Text(text)] if (1..=MAX_PROMPT_BYTES).contains(&text.len()) => {
+                Ok(text.len())
+            }
+            [InputPart::Text(_)] => Err(Error::Limit("empty or oversized prompt")),
+            _ => Err(Error::Unavailable("ordered input is not enabled")),
+        }
+    }
+
+    /// Apply a final edit (e.g. dictated words) to one UTF-8 byte range on
+    /// this working copy. Never target another part or change its attachments.
+    pub fn replace_text(
+        &mut self,
+        part: usize,
+        range: std::ops::Range<usize>,
+        replacement: &str,
+    ) -> Result<()> {
+        let total = self.checked_prompt_bytes()?;
+        let Some(InputPart::Text(text)) = self.parts.get_mut(part) else {
+            return Err(Error::Conflict("expected a text part"));
+        };
+        if text.get(range.clone()).is_none()
+            || (range.len() == text.len() && replacement.is_empty())
+        {
+            return Err(Error::Conflict("invalid text edit"));
+        }
+        if replacement.len() > MAX_PROMPT_BYTES - total + range.len() {
+            return Err(Error::Limit("prompt exceeds 128 KiB"));
+        }
+        text.replace_range(range, replacement);
+        Ok(())
+    }
+
     pub fn text(mut self, text: impl Into<String>) -> Self {
         self.parts.push(InputPart::Text(text.into()));
         self
@@ -65,12 +130,16 @@ impl Input {
         }
         Err(Error::Unavailable("this owner requires one text part"))
     }
-    pub fn into_generate<'a>(self) -> Result<Generate<'a>> {
+    fn require_untargeted(&self) -> Result<()> {
         if !matches!(self.intent, Intent::Followup { after: None }) {
             return Err(Error::Denied(
                 "targeted Input requires its original Session",
             ));
         }
+        Ok(())
+    }
+    pub fn into_generate<'a>(self) -> Result<Generate<'a>> {
+        self.require_untargeted()?;
         #[cfg(feature = "prompt-image")]
         if !matches!(self.parts.as_slice(), [InputPart::Text(_)]) {
             return Generate::ordered(self.parts);

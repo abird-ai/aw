@@ -1,6 +1,6 @@
 //! Decode the browser's bounded attachment list into the ordinary Agent input.
 use super::*;
-use aw_agent_core::{PromptMedia, PromptPart, TurnOptions};
+use aw_agent_core::{Input, Intent, PromptMedia, PromptPart, TurnOptions};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
 pub(super) fn bounded<'de, D: serde::Deserializer<'de>>(
@@ -53,9 +53,9 @@ pub(super) fn prepare(
         fingerprint.update(media.descriptor().sha256);
         parts.push(PromptPart::Media(media));
     }
-    options.parts = parts;
-    options.validate_input_parts().map_err(api_error)?;
-    command.prompt = TurnOptions::project_input_parts(&options.parts);
+    command.prompt = Input::from_parts(Intent::Followup { after: None }, parts)
+        .and_then(|input| input.bind_immediate(options))
+        .map_err(api_error)?;
     if command.prompt.len() > aw_agent_kernel::message::MAX_PAYLOAD_BYTES {
         return Err(ApiError(
             StatusCode::PAYLOAD_TOO_LARGE,

@@ -263,6 +263,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                     &self.turn.tool_records,
                 )?)
             } else if agent.request_journal.is_some()
+                || self.exchange.is_some()
                 || resident_grants.is_some()
                 || self.family.is_some()
                 || (self.round_tools.is_some() && !self.specs.is_empty())

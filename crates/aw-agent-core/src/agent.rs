@@ -16,7 +16,7 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 mod authored_read;
 mod drive;
 pub(crate) mod specialist;
-mod submission;
+pub(crate) mod submission;
 #[cfg(feature = "structured-output")]
 pub use specialist::SpecialistAnswer;
 pub use specialist::{
@@ -1287,6 +1287,9 @@ impl Agent {
         harness: crate::harness::FrozenHarness,
         system_prompt: String,
     ) {
+        // A warm worker retains the previous system history and Tool registrations.
+        // Retire only on installation, never on preparation or a rejected CAS.
+        self.residence.retire();
         self.options.system_prompt = system_prompt.clone();
         self.options.model = harness.selection.identity().model.clone();
         Arc::make_mut(&mut self.conversation).install_system(system_prompt);
@@ -2467,7 +2470,7 @@ impl Agent {
             Option<&crate::TurnOptions>,
         ),
         cancel: C,
-        on_event: F,
+        (on_event, deliver): (F, bool),
         gate: &dyn crate::control::AgentStepGate,
     ) -> Result<crate::Turn>
     where
@@ -2503,7 +2506,7 @@ impl Agent {
             selected,
             (prompt, input.1, None),
             cancel,
-            (on_event, options.output.is_text()),
+            (on_event, deliver && options.output.is_text()),
             Some(gate),
             options,
         ))

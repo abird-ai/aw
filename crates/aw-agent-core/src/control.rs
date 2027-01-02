@@ -864,7 +864,7 @@ impl AgentSessionController {
         parent_cancel: Option<&CancellationToken>,
         verification: &ClaimedInputVerification<'_>,
         claim: Claim<'_>,
-        on_event: F,
+        callbacks: (F, bool),
     ) -> Result<Option<Turn>>
     where
         F: FnMut(&AgentEvent) -> Result<()> + Send,
@@ -880,6 +880,9 @@ impl AgentSessionController {
         }
         let turn_id = agent.next_turn_id();
         let checkpoints = agent.uses_read_checkpoints();
+        let read_owner = checkpoints
+            .then(|| crate::runtime::ReadOwner::capture(agent))
+            .transpose()?;
         let (resume, options) = match &claim {
             Claim::Next(options) => (None, *options),
             Claim::Resume(checkpoint, operation) => (Some((*checkpoint, *operation)), None),
@@ -904,8 +907,14 @@ impl AgentSessionController {
             Claim::Resume(checkpoint, _)
                 if checkpoints && checkpoint.turn == turn_id && selected.is_some() =>
             {
-                r.recover_claim(&self.principal, self.actor, self.writer_epoch, turn_id)
-                    .map(Some)
+                r.recover_claim(
+                    &self.principal,
+                    self.actor,
+                    self.writer_epoch,
+                    turn_id,
+                    read_owner.as_ref().expect("checked enrollment"),
+                )
+                .map(Some)
             }
             Claim::Resume(..) => Err(Error::Conflict("checkpoint does not match a selected Turn")),
             Claim::Next(_) => r.claim_next_input(
@@ -951,7 +960,13 @@ impl AgentSessionController {
         // The first checkpoint can already consume a steer. Bind the original
         // Input to the claim, never to whichever segment is current later.
         let source = self.input_source(turn_id, &claimed.authority_segment);
-        self.with_runtime(|runtime| guard.require_current(runtime))?;
+        self.with_runtime(|runtime| {
+            guard.require_current(runtime)?;
+            if let (None, Some(owner)) = (resume, read_owner) {
+                runtime.verify_read_owner(self.actor, turn_id, owner)?;
+            }
+            Ok(())
+        })?;
         // No Runtime mutex is held during provider, tools, hooks or journal
         // awaits. Concurrent authenticated send/cancel/freeze/resume can run.
         let combined_cancel = async {
@@ -972,7 +987,7 @@ impl AgentSessionController {
                         selected,
                         (claimed.message.payload, source, options),
                         combined_cancel,
-                        on_event,
+                        callbacks,
                         self,
                     )
                     .await
@@ -985,7 +1000,7 @@ impl AgentSessionController {
                         operation,
                         selected.ok_or(Error::Conflict("missing recovery selection"))?,
                         combined_cancel,
-                        on_event,
+                        callbacks,
                         Some((self, &claimed.message.payload, &source)),
                     )
                     .await
@@ -1028,6 +1043,7 @@ impl AgentSessionController {
         token: aw_agent_kernel::hook_contract::Continuation,
         flow: aw_agent_kernel::hook_contract::HookFlow<crate::HookEvent>,
     ) -> Result<()> {
+        self.verify_writer_fence()?;
         self.with_runtime(|r| {
             r.resolve_agent_hook(&self.principal, self.actor, self.writer_epoch, token, flow)
         })
@@ -1647,9 +1663,15 @@ mod tests {
             })
             .unwrap();
         for (id, text) in [(1, "urgent"), (2, "ordinary")] {
+            let mut preview = String::new();
             let turn = session
                 .turn(&selected)
+                .on_preview(|delta| {
+                    preview.push_str(delta);
+                    Ok(())
+                })
                 .on_event(|event| {
+                    assert!(!matches!(event, AgentEvent::Delta { .. }));
                     if let AgentEvent::Started { turn_id, .. } = event {
                         verified.push(*turn_id);
                     }
@@ -1660,6 +1682,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(turn.answer().unwrap().text(), Some(text));
+            assert_eq!(preview, text);
             assert_eq!(turn.record().id, id);
         }
         assert_eq!(verified, [1, 2]);

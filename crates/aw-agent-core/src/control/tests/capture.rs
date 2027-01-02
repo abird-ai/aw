@@ -28,7 +28,7 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
                 let cut = request.timeline().unwrap();
                 assert_eq!(cut.segments()[0].track, nz(1));
                 if cut.tracks().len() > 1 {
-                    assert_eq!(cut.points()[0].at, Duration::from_millis(20));
+                    assert_eq!(cut.points()[0].at, cut.frames(nz(1)).unwrap()[0]);
                     assert_eq!(cut.segments()[1].part, 1);
                     assert!(
                         matches!(request.options().parts.last(),Some(crate::PromptPart::Text(s)) if s=="why?")
@@ -59,8 +59,8 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
     let window = Track {
         id: nz(1),
         source: Source::Window {
-            width: 1.try_into().unwrap(),
-            height: 1.try_into().unwrap(),
+            width: 16.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
         },
         bytes: 100_000,
     };
@@ -91,7 +91,7 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
     .unwrap();
     let stamp = Stamp {
         start: Duration::ZERO,
-        duration: Duration::from_millis(100),
+        duration: Duration::from_secs(1),
         uncertainty: Duration::ZERO,
     };
     let mut call = session
@@ -108,11 +108,18 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
             Ok(())
         })?;
     let fill = |take: &mut Take<'_, '_>| -> Result<()> {
-        take.push(mic.id, stamp, audio.clone())?;
-        take.push(window.id, stamp, video.clone())?;
+        take.push(
+            mic.id,
+            Stamp {
+                duration: Duration::from_millis(28),
+                ..stamp
+            },
+            audio.clone(),
+        )?;
+        take.push_window(window.id, stamp, video.clone(), vec![Duration::ZERO])?;
         take.point(Point {
             pointer: nz(3),
-            at: Duration::from_millis(20),
+            at: Duration::ZERO,
             x: 0,
             y: 0,
         })?;
@@ -129,12 +136,41 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
     assert!(take.submit(Duration::from_millis(90)).await.is_err());
     let mut take = call.begin_input(nz(5))?;
     fill(&mut take)?;
-    let turn = take.submit(stamp.duration).await?;
-    assert_eq!(turn.answer().unwrap().text(), Some("ok"));
-    assert!(call.begin_input(nz(5)).is_err());
-    let stop = call.cancellation();
+    // Inside the clip but not a frame presentation timestamp.
+    take.point(Point {
+        pointer: nz(3),
+        at: Duration::from_millis(20),
+        x: 1,
+        y: 1,
+    })?;
+    assert!(matches!(
+        take.submit(stamp.duration).await,
+        Err(Error::Conflict(_))
+    ));
     let mut take = call.begin_input(nz(6))?;
     fill(&mut take)?;
+    let turn = take.submit(stamp.duration).await?;
+    assert_eq!(turn.answer().unwrap().text(), Some("ok"));
+    assert!(call.begin_input(nz(6)).is_err());
+    let (_, mut display) = call.present(&turn, 0, nz(9), |_, _, _| Ok(()))?;
+    display.queued_through(3)?;
+    assert!(display.presented_through(4).is_err());
+    display.presented_through(1)?;
+    assert!(call
+        .select_inputs(&[Track {
+            bytes: 20,
+            ..window
+        }])
+        .is_err());
+    display.check()?;
+    call.select_inputs(&[window])?;
+    assert!(display.presented_through(2).is_err());
+    assert_eq!(display.position(), 1);
+    assert!(call.select_inputs(&[window, mic]).is_err());
+    assert!(call.present(&turn, 0, nz(9), |_, _, _| Ok(())).is_err());
+    let stop = call.cancellation();
+    let mut take = call.begin_input(nz(7))?;
+    take.push(window.id, stamp, video.clone())?;
     stop.cancel();
     assert!(take.submit(stamp.duration).await.is_err());
     drop(call);
@@ -148,7 +184,7 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
         .input(window)
         .response(OutputSpec::allow([ContentType::Video]).require([ContentType::Video])?)
         .open(|_| Ok(()))?;
-    let mut take = call.begin_input(nz(7))?;
+    let mut take = call.begin_input(nz(8))?;
     take.push(window.id, stamp, video.clone())?;
     let turn = take.submit(stamp.duration).await?;
     assert_eq!(turn.record().id, 2);

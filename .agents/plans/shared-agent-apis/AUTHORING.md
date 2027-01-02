@@ -200,6 +200,9 @@ authorized owner; a viewer gets a projection, never this raw accessor.
 
 ## Stream without a second run
 
+The [SDK host](../../../examples/sdk-host/README.md) uses the same preview,
+cancellation and final answer path for plain text and an ordered WebM request.
+
 ```rust
 let result = agent.prompt("Explain the change")
     .on_event(report)

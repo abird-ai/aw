@@ -2291,6 +2291,10 @@ pub struct WeakToolBindingAuthority {
 }
 
 impl WeakToolBindingAuthority {
+    pub(crate) fn same_issuer(&self, other: &Self) -> bool {
+        self.inner.ptr_eq(&other.inner)
+    }
+
     pub fn belongs_to(&self, authority: &ToolBindingAuthority) -> bool {
         std::ptr::eq(self.inner.as_ptr(), Arc::as_ptr(&authority.inner))
     }
