@@ -533,7 +533,13 @@ impl Tool for Specialist {
 /// Pin the effective input and exact grant before any member of the
 /// provider batch starts. A synthetic ToolContext cannot enter this path.
 pub(crate) struct Prepared {
-    specialist: Specialist,
+    // Validation and lane selection are done. Do not copy the declaration,
+    // argument schema, mapper or every unused placement into each call.
+    name: String,
+    target: Target,
+    #[cfg(feature = "structured-output")]
+    schema: Option<OutputSchema>,
+    project: Option<Arc<Projection>>,
     placement: Option<Arc<Placement>>,
     task: String,
     grant: CapturedToolGrant,
@@ -572,7 +578,11 @@ impl Prepared {
         let placement = member.next_placement(agent, |id| sessions.insert(id))?;
         member.check(selected)?;
         Ok(Some(Arc::new(Self {
-            specialist: member.clone(),
+            name: member.spec.name.clone(),
+            target: member.target.clone(),
+            #[cfg(feature = "structured-output")]
+            schema: member.schema.clone(),
+            project: member.project.clone(),
             placement,
             task,
             grant,
@@ -589,11 +599,10 @@ impl Prepared {
             agent.check_ancestry()?;
             self.grant
                 .with_revalidated_binding(&agent.binding_authority, &ctx.actor, || Ok(()))?;
-            let s = &self.specialist;
-            if let Target::Background(send) = &s.target {
+            if let Target::Background(send) = &self.target {
                 return send.invoke(self, agent, ctx, ledger).await;
             }
-            let Target::Fresh(recipe) = &s.target else {
+            let Target::Fresh(recipe) = &self.target else {
                 return Err(UNAVAILABLE);
             };
             recipe.selection.revalidate()?;
@@ -625,7 +634,7 @@ impl Prepared {
             let source = input_history::Source::new(input_history::Origin::Agent);
             let request = Generate::text(self.task.as_str()).using(&recipe.selection);
             #[cfg(feature = "structured-output")]
-            let request = match &s.schema {
+            let request = match &self.schema {
                 Some(schema) => request.schema(schema),
                 None => request,
             };
@@ -649,7 +658,7 @@ impl Prepared {
                     "specialist did not complete; inspect original delegation",
                 ));
             }
-            let result = catch_unwind(AssertUnwindSafe(|| match &s.project {
+            let result = catch_unwind(AssertUnwindSafe(|| match &self.project {
                 Some(project) => project(&turn),
                 None => turn
                     .answer()

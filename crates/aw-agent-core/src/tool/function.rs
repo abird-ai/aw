@@ -4,8 +4,8 @@ use crate::TypedSchema;
 use serde::de::DeserializeOwned;
 
 pub struct ReadFunction<A, F> {
-    name: String,
-    description: String,
+    name: Arc<str>,
+    description: Arc<str>,
     schema: TypedSchema<A>,
     run: F,
 }
@@ -85,8 +85,8 @@ where
     }
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: self.read.name.clone(),
-            description: self.read.description.clone(),
+            name: self.read.name.to_string(),
+            description: self.read.description.to_string(),
             parameters: self.read.schema.schema().clone(),
             effect: ToolEffect::Read,
         }
@@ -125,34 +125,55 @@ where
     T: 'static,
     P: Fn(&T) -> ToolOutput + Send + Sync + 'static,
 {
-    let schema = crate::OutputSchema::of::<A>()?;
-    let (name, description) = (name.to_owned(), description.to_owned());
+    Ok(read_factory_with_schema(
+        name,
+        description,
+        crate::OutputSchema::of()?,
+        make,
+        project,
+    ))
+}
+
+/// The same execution-local Read, using an already compiled contract. No
+/// schema derivation or per-execution schema compilation is required.
+pub fn read_factory_with_schema<A, M, F, Fut, T, P>(
+    name: &str,
+    description: &str,
+    schema: TypedSchema<A>,
+    make: M,
+    project: P,
+) -> impl Tool
+where
+    A: DeserializeOwned + 'static,
+    M: Fn() -> F + Send + Sync + 'static,
+    F: Fn(ToolContext, A) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+    T: 'static,
+    P: Fn(&T) -> ToolOutput + Send + Sync + 'static,
+{
+    let (name, description) = (Arc::<str>::from(name), Arc::<str>::from(description));
     let (make, project) = (Arc::new(make), Arc::new(project));
     let bind = move || -> Arc<dyn Tool> {
         let (make, project) = (make.clone(), project.clone());
         let handler = std::sync::OnceLock::new();
-        Arc::new(
-            read_with_schema(
-                &name,
-                &description,
-                (*schema).clone().typed(),
-                move |ctx, args: A| handler.get_or_init(|| make())(ctx, args),
-            )
-            .project(move |result| project(result)),
-        )
+        let read = ReadFunction {
+            name: name.clone(),
+            description: description.clone(),
+            schema: (*schema).clone().typed(),
+            run: move |ctx, args: A| handler.get_or_init(|| make())(ctx, args),
+        };
+        Arc::new(read.project(move |result| project(result)))
     };
-    Ok(Factory {
+    Factory {
         prototype: bind(),
         bind: Box::new(bind),
-    })
+    }
 }
 
-#[cfg(feature = "typed")]
 pub(super) struct Factory {
     prototype: Arc<dyn Tool>,
     pub(super) bind: Box<dyn Fn() -> Arc<dyn Tool> + Send + Sync>,
 }
-#[cfg(feature = "typed")]
 impl Tool for Factory {
     fn reusable_read(&self) -> bool {
         true

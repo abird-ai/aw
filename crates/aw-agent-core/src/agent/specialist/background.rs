@@ -148,7 +148,7 @@ impl Background {
 
 impl Prepared {
     pub(in crate::agent) fn submission_key(&self) -> Option<Arc<str>> {
-        match &self.specialist.target {
+        match &self.target {
             Target::Background(send) => Some(send.operation.clone()),
             _ => None,
         }

@@ -25,7 +25,7 @@ mod function;
 #[cfg(feature = "typed")]
 pub use function::{read, read_factory};
 #[cfg(feature = "structured-output")]
-pub use function::{read_with_schema, ReadFunction};
+pub use function::{read_factory_with_schema, read_with_schema, ReadFunction};
 
 pub const MAX_TOOL_CALLS_PER_ROUND: usize = aw_agent_kernel::turn::MAX_BATCH;
 const MAX_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
@@ -1423,7 +1423,7 @@ impl CapturedTool {
         source: ToolSource,
         component_version: Option<ComponentVersion>,
     ) -> Result<Self> {
-        #[cfg(feature = "typed")]
+        #[cfg(feature = "structured-output")]
         if !source.is_trusted_host()
             && tool.as_ref().type_id() == std::any::TypeId::of::<function::Factory>()
         {
@@ -1503,7 +1503,7 @@ pub struct ToolRegistry {
     pub(crate) specialists: usize,
     // The exact factory registration stays pinned in `tools`. Only the local
     // handler changes on a new execution identity, not on policy publication.
-    #[cfg(feature = "typed")]
+    #[cfg(feature = "structured-output")]
     instances: BTreeMap<String, Arc<dyn Tool>>,
     pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
     revision: u64,
@@ -1556,7 +1556,7 @@ impl ToolRegistry {
             .tools
             .remove(name)
             .ok_or(Error::Unavailable("native Tool not in catalog"))?;
-        #[cfg(feature = "typed")]
+        #[cfg(feature = "structured-output")]
         self.instances.remove(name);
         self.specialists -= usize::from(
             removed.tool.as_ref().type_id() == std::any::TypeId::of::<crate::Specialist>(),
@@ -1589,7 +1589,7 @@ impl ToolRegistry {
         self.specialists += usize::from(
             entry.tool.as_ref().type_id() == std::any::TypeId::of::<crate::Specialist>(),
         );
-        #[cfg(feature = "typed")]
+        #[cfg(feature = "structured-output")]
         if let Some(factory) = (entry.tool.as_ref() as &dyn Any).downcast_ref::<function::Factory>()
         {
             self.instances
@@ -1598,7 +1598,7 @@ impl ToolRegistry {
         self.tools.insert(entry.spec.name.clone(), entry);
     }
     pub(crate) fn fresh(&self) -> Self {
-        #[cfg(feature = "typed")]
+        #[cfg(feature = "structured-output")]
         if !self.instances.is_empty() {
             let mut fresh = Self::default();
             for entry in self.tools.values() {
@@ -1609,7 +1609,7 @@ impl ToolRegistry {
         self.clone()
     }
     pub(crate) fn implementation<'a>(&'a self, definition: &'a CapturedTool) -> &'a Arc<dyn Tool> {
-        #[cfg(feature = "typed")]
+        #[cfg(feature = "structured-output")]
         if let Some(instance) = self.instances.get(&definition.spec.name) {
             return instance;
         }

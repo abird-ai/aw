@@ -74,7 +74,7 @@ impl Prepared {
             call_id: ctx.call_id.clone(),
             child_turn: None,
             submission,
-            specialist: self.specialist.spec.name.clone(),
+            specialist: self.name.clone(),
             outcome: None,
             invocations: Vec::new(),
             unsettled: None,
