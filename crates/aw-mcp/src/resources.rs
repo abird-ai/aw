@@ -110,7 +110,7 @@ pub(super) struct Revisions {
     pub resources: AtomicU64,
 }
 impl Revisions {
-    fn invalidate_all(&self) {
+    pub(super) fn invalidate_all(&self) {
         // Once a change stream closes, it can no longer guarantee that a
         // registered capability is current. Fail closed, without reconnect.
         self.tools.fetch_add(1, Ordering::AcqRel);
@@ -499,13 +499,19 @@ async fn templates(conn: &Connection) -> Result<Vec<ResourceTemplate>> {
     .map_err(|_| Error::Timeout)?
 }
 
-pub(super) async fn read(conn: &Connection, server: &str, uri: &str) -> Result<Vec<DataRow>> {
+pub(super) async fn read(
+    conn: &Connection,
+    revision: u64,
+    server: &str,
+    uri: &str,
+) -> Result<Vec<DataRow>> {
     valid_uri(uri)?;
     let response = tokio::time::timeout(CONNECT_TIMEOUT, async {
-        conn.peer
-            .lock()
-            .await
-            .read_resource_once(ReadResourceRequestParams::new(uri))
+        let peer = conn.peer.lock().await;
+        if conn.revisions.resources.load(Ordering::Acquire) != revision {
+            return Err(Error::Denied("MCP resource selection expired"));
+        }
+        peer.read_resource_once(ReadResourceRequestParams::new(uri))
             .await
             .map_err(|_| Error::Transport("MCP resources/read failed"))
     })
@@ -560,6 +566,7 @@ pub(super) async fn read(conn: &Connection, server: &str, uri: &str) -> Result<V
 }
 async fn get_prompt(
     conn: &Connection,
+    revision: u64,
     server: &str,
     prompt: &Prompt,
     values: &std::collections::BTreeMap<String, String>,
@@ -570,10 +577,11 @@ async fn get_prompt(
         .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
         .collect();
     let response = tokio::time::timeout(CONNECT_TIMEOUT, async {
-        conn.peer
-            .lock()
-            .await
-            .get_prompt_once(GetPromptRequestParams::new(&prompt.name).with_arguments(args))
+        let peer = conn.peer.lock().await;
+        if conn.revisions.prompts.load(Ordering::Acquire) != revision {
+            return Err(Error::Denied("MCP prompt selection expired"));
+        }
+        peer.get_prompt_once(GetPromptRequestParams::new(&prompt.name).with_arguments(args))
             .await
             .map_err(|_| Error::Transport("MCP prompts/get failed"))
     })
@@ -871,6 +879,7 @@ pub(super) async fn inspect_connected(
         _ => Some(&conn.revisions.resources),
     };
     let initial = pinned.or_else(|| revision.map(|r| r.load(Ordering::Acquire)));
+    let selected_revision = || initial.ok_or(Error::Denied("missing MCP data revision"));
     let check = || {
         if initial != revision.map(|r| r.load(Ordering::Acquire)) {
             return Err(Error::Denied("MCP data changed during selection"));
@@ -926,7 +935,14 @@ pub(super) async fn inspect_connected(
                 .find(|p| p.name == *name)
                 .ok_or(Error::Denied("MCP prompt not advertised"))?;
             check()?;
-            get_prompt(conn, server, &found, &arguments(args)?).await?
+            get_prompt(
+                conn,
+                selected_revision()?,
+                server,
+                &found,
+                &arguments(args)?,
+            )
+            .await?
         }
         DataAction::Read { uri, .. } => {
             capability(conn, "resource")?;
@@ -935,7 +951,7 @@ pub(super) async fn inspect_connected(
                 return Err(Error::Denied("MCP resource URI not advertised"));
             }
             check()?;
-            read(conn, server, uri).await?
+            read(conn, selected_revision()?, server, uri).await?
         }
         DataAction::ReadTemplate { name, args, .. } => {
             capability(conn, "resource")?;
@@ -946,7 +962,7 @@ pub(super) async fn inspect_connected(
                 .ok_or(Error::Denied("MCP template not advertised"))?;
             let expanded = expand_template(&found.uri_template, &arguments(args)?)?;
             check()?;
-            read(conn, server, &expanded).await?
+            read(conn, selected_revision()?, server, &expanded).await?
         }
         DataAction::Watch {
             resource, seconds, ..

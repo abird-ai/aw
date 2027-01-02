@@ -98,7 +98,10 @@ impl Mcp {
                 return Err(Error::Denied("duplicate resource selection"));
             }
         }
+        let source = ToolSource::new(SourceKind::Mcp, server, epoch()?)?;
         let conn = connect_in(spec, domain).await?;
+        let prompt_revision = conn.revisions.prompts.load(Ordering::Acquire);
+        let resource_revision = conn.revisions.resources.load(Ordering::Acquire);
         let tools = if grants.is_empty() && options.resource_allow.is_empty() {
             resources::subscribe_authorized(
                 &conn,
@@ -112,12 +115,14 @@ impl Mcp {
         } else {
             let mut selection = Preparation::new(&options, grants);
             selection
-                .discover(&server, conn.clone(), !named.is_empty(), !uris.is_empty())
+                .discover(&source, conn.clone(), !named.is_empty(), !uris.is_empty())
                 .await?;
             selection.finish()?
         };
         Ok(Connected {
-            server,
+            source,
+            prompt_revision,
+            resource_revision,
             conn,
             tools,
             prompts: named,
@@ -127,7 +132,9 @@ impl Mcp {
 }
 
 pub struct Connected {
-    server: String,
+    source: ToolSource,
+    prompt_revision: u64,
+    resource_revision: u64,
     conn: Arc<Connection>,
     tools: PreparedTools,
     prompts: BTreeSet<String>,
@@ -144,8 +151,16 @@ impl Connected {
     pub fn resources(&self) -> Resources<'_> {
         Resources(self)
     }
-    async fn data(&self, action: DataAction) -> Result<Vec<DataRow>> {
-        resources::inspect_connected(&self.conn, &self.server, &action, None).await
+    /// Host-minted identity shared with the selected Tools, not a grant.
+    pub fn source(&self) -> &ToolSource {
+        &self.source
+    }
+    /// Retire this selection, including previously installed Tool handles.
+    pub fn revoke(&self) {
+        self.conn.revisions.invalidate_all();
+    }
+    async fn data(&self, action: DataAction, revision: u64) -> Result<Vec<DataRow>> {
+        resources::inspect_connected(&self.conn, &self.source.id, &action, Some(revision)).await
     }
 }
 pub struct Prompts<'a>(&'a Connected);
@@ -154,11 +169,17 @@ impl<'a> Prompts<'a> {
         if self.0.prompts.is_empty() {
             return Err(Error::Denied("no MCP prompts selected"));
         }
-        let mut rows = self.0.data(DataAction::Prompts).await?;
+        let mut rows = self
+            .0
+            .data(DataAction::Prompts, self.0.prompt_revision)
+            .await?;
         rows.retain(|row| self.0.prompts.contains(&row.name));
         Ok(rows)
     }
     pub fn get(&self, name: &str) -> Result<PromptRequest<'a>> {
+        if self.0.conn.revisions.prompts.load(Ordering::Acquire) != self.0.prompt_revision {
+            return Err(Error::Denied("MCP prompt selection expired"));
+        }
         let name = self
             .0
             .prompts
@@ -166,7 +187,6 @@ impl<'a> Prompts<'a> {
             .ok_or(Error::Denied("MCP prompt not selected"))?;
         Ok(PromptRequest {
             client: self.0,
-            revision: self.0.conn.revisions.prompts.load(Ordering::Acquire),
             name,
             args: Vec::new(),
         })
@@ -174,7 +194,6 @@ impl<'a> Prompts<'a> {
 }
 pub struct PromptRequest<'a> {
     client: &'a Connected,
-    revision: u64,
     name: &'a str,
     args: Vec<String>,
 }
@@ -191,17 +210,16 @@ impl PromptRequest<'_> {
         Ok(self)
     }
     pub async fn resolve(self) -> Result<Vec<DataRow>> {
-        resources::inspect_connected(
-            &self.client.conn,
-            &self.client.server,
-            &DataAction::Prompt {
-                server: self.client.server.clone(),
-                name: self.name.into(),
-                args: self.args,
-            },
-            Some(self.revision),
-        )
-        .await
+        self.client
+            .data(
+                DataAction::Prompt {
+                    server: self.client.source.id.clone(),
+                    name: self.name.into(),
+                    args: self.args,
+                },
+                self.client.prompt_revision,
+            )
+            .await
     }
 }
 pub struct Resources<'a>(&'a Connected);
@@ -210,7 +228,10 @@ impl Resources<'_> {
         if self.0.resources.is_empty() {
             return Err(Error::Denied("no MCP resources selected"));
         }
-        let mut rows = self.0.data(DataAction::Resources).await?;
+        let mut rows = self
+            .0
+            .data(DataAction::Resources, self.0.resource_revision)
+            .await?;
         rows.retain(|row| {
             row.uri
                 .as_ref()
@@ -223,10 +244,13 @@ impl Resources<'_> {
             return Err(Error::Denied("MCP resource not selected"));
         }
         self.0
-            .data(DataAction::Read {
-                server: self.0.server.clone(),
-                uri: uri.into(),
-            })
+            .data(
+                DataAction::Read {
+                    server: self.0.source.id.clone(),
+                    uri: uri.into(),
+                },
+                self.0.resource_revision,
+            )
             .await
     }
 }

@@ -73,6 +73,7 @@ async fn named_peer_separates_tools_prompts_and_exact_resource_reads() -> Result
     .await
     .expect("Tool notification must invalidate the original offer");
     assert!(stale.resolve().await.is_err());
+    assert!(docs.prompts().get("review").is_err());
     assert_eq!(
         docs.resources().read(URI).await?[0].text.as_deref(),
         Some("src/lib.rs")
@@ -82,6 +83,8 @@ async fn named_peer_separates_tools_prompts_and_exact_resource_reads() -> Result
         .build()?;
     assert!(tools.install(&mut second).is_err());
     assert!(second.registered_tool_names().is_empty());
+    docs.revoke();
+    assert!(docs.resources().read(URI).await.is_err());
     assert!(agent.turns().is_empty());
     Ok(())
 }

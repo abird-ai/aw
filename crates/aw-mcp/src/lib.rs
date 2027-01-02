@@ -760,9 +760,11 @@ impl Tool for RemoteTool {
             if arguments != request {
                 return Err(Error::Denied("MCP operation changed"));
             }
-            resident::reply(McpToolResult::try_from(
+            let reply = resident::reply(McpToolResult::try_from(
                 self.request(&ctx, arguments).await?,
-            )?)
+            )?)?;
+            self.check_revision()?;
+            Ok(reply)
         })
     }
 
@@ -775,7 +777,12 @@ impl Tool for RemoteTool {
     }
     fn execute<'a>(&'a self, ctx: ToolContext, args: &'a Value) -> ToolFuture<'a> {
         Box::pin(async move {
-            tool_output_from_response(self.request(&ctx, args).await?, ctx.result_budget_bytes)
+            let output = tool_output_from_response(
+                self.request(&ctx, args).await?,
+                ctx.result_budget_bytes,
+            )?;
+            self.check_revision()?;
+            Ok(output)
         })
     }
 }
@@ -810,11 +817,9 @@ impl RemoteTool {
             .ok_or(Error::Denied("invalid arguments"))?;
         let params = CallToolRequestParams::new(self.remote.clone()).with_arguments(arguments);
         let call = async {
-            self.conn
-                .peer
-                .lock()
-                .await
-                .call_tool_once(params)
+            let peer = self.conn.peer.lock().await;
+            self.check_revision()?;
+            peer.call_tool_once(params)
                 .await
                 .map_err(|_| Error::Transport("MCP tool response/connection failed"))
         };
@@ -823,9 +828,7 @@ impl RemoteTool {
             outcome=tokio::time::timeout(TOOL_TIMEOUT,call)=>
                 outcome.map_err(|_|Error::Timeout)??,
         };
-        // Notifications during a remote call invalidate its cached
-        // descriptor, rather than silently applying it after the fact.
-        self.validate(args)?;
+        self.check_revision()?;
         Ok(response)
     }
 }
@@ -881,14 +884,15 @@ impl Tool for RemoteResource {
             let uri = args["uri"].as_str().ok_or(Error::Denied("invalid URI"))?;
             let rows = tokio::select! {
                 _ = ctx.cancellation.cancelled() => return Err(Error::Cancelled),
-                result = tokio::time::timeout(TOOL_TIMEOUT, resources::read(&self.conn, "", uri)) =>
+                result = tokio::time::timeout(TOOL_TIMEOUT, resources::read(&self.conn, self.revision, "", uri)) =>
                     result.map_err(|_| Error::Timeout)??,
             };
-            self.validate(args)?; // notifications during the read invalidate its result
             let parts = rows
                 .into_iter()
                 .map(|row| row.text.ok_or(Error::Protocol("invalid resource text")));
-            text_projection(parts, None, false, ctx.result_budget_bytes)
+            let output = text_projection(parts, None, false, ctx.result_budget_bytes)?;
+            self.check_revision()?;
+            Ok(output)
         })
     }
 }
@@ -1348,8 +1352,9 @@ pub async fn prepare_tools_in(
     }
     let mut preparation = Preparation::new(options, grants);
     for spec in sources {
+        let source = ToolSource::new(SourceKind::Mcp, spec.id(), epoch()?)?;
         preparation
-            .discover(spec.id(), connect_in(&spec, domain).await?, false, false)
+            .discover(&source, connect_in(&spec, domain).await?, false, false)
             .await?;
     }
     preparation.finish()
@@ -1384,11 +1389,12 @@ impl Preparation {
     }
     async fn discover(
         &mut self,
-        server: &str,
+        source: &ToolSource,
         conn: Arc<Connection>,
         prompts: bool,
         resources: bool,
     ) -> Result<()> {
+        let server = source.id.as_str();
         let Self {
             grants,
             resource_grants,
@@ -1486,7 +1492,6 @@ impl Preparation {
                 "MCP capabilities changed before registration",
             ));
         }
-        let source = ToolSource::new(SourceKind::Mcp, server, epoch()?)?;
         for (remote, desc, validator) in offered_tools {
             prepared.push(GrantedTool {
                 source: source.clone(),
@@ -1501,7 +1506,7 @@ impl Preparation {
         }
         if let Some((desc, uris, revision)) = resource_tool {
             prepared.push(GrantedTool {
-                source,
+                source: source.clone(),
                 tool: Arc::new(RemoteResource {
                     spec: desc,
                     allowed: uris,
