@@ -91,6 +91,43 @@ impl Input {
         }
     }
 
+    /// Replace occurrences in a working copy. An empty range inserts; an
+    /// empty replacement removes. Check the complete result before mutation.
+    #[cfg(feature = "prompt-image")]
+    pub fn replace_parts(
+        &mut self,
+        range: std::ops::Range<usize>,
+        replacement: Vec<InputPart>,
+    ) -> Result<()> {
+        if self.parts.get(range.clone()).is_none() {
+            return Err(Error::Conflict("invalid Input part range"));
+        }
+        if range.len() == self.parts.len() && replacement.is_empty() {
+            return Err(Error::Denied("empty Input"));
+        }
+        let proposed = self.parts[..range.start]
+            .iter()
+            .chain(&replacement)
+            .chain(&self.parts[range.end..]);
+        crate::TurnOptions::check_sequence(proposed, "")?;
+        self.parts.splice(range, replacement);
+        Ok(())
+    }
+
+    /// Move one occurrence to its final index, without copying media bytes.
+    #[cfg(feature = "prompt-image")]
+    pub fn move_part(&mut self, from: usize, to: usize) -> Result<()> {
+        if from.max(to) >= self.parts.len() {
+            return Err(Error::Conflict("invalid Input part index"));
+        }
+        if from < to {
+            self.parts[from..=to].rotate_left(1);
+        } else if from > to {
+            self.parts[to..=from].rotate_right(1);
+        }
+        Ok(())
+    }
+
     /// Apply a final edit (e.g. dictated words) to one UTF-8 byte range on
     /// this working copy. Never target another part or change its attachments.
     pub fn replace_text(

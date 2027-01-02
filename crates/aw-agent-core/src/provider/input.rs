@@ -92,31 +92,37 @@ impl TurnOptions {
     }
 
     pub(crate) fn checked_prompt_bytes(parts: &[PromptPart], leading: &str) -> Result<usize> {
-        let has_leading = usize::from(!leading.is_empty() && !parts.is_empty());
-        if parts.len() > Self::MAX_INPUT_PARTS - has_leading {
-            return Err(Error::Limit("at most 32 input parts per Turn"));
+        Self::check_sequence(parts.iter(), leading)
+    }
+
+    /// Also accepts a proposed splice, before any part changes ownership.
+    pub(crate) fn check_sequence<'a>(
+        parts: impl Iterator<Item = &'a PromptPart>,
+        leading: &str,
+    ) -> Result<usize> {
+        let mut text_bytes = leading.len();
+        let mut media_bytes = 0;
+        let prefix = usize::from(!leading.is_empty());
+        for (index, part) in parts.enumerate() {
+            if index >= Self::MAX_INPUT_PARTS - prefix {
+                return Err(Error::Limit("at most 32 input parts per Turn"));
+            }
+            if matches!(part, PromptPart::Text(text) if text.is_empty()) {
+                return Err(Error::Config("an explicit text part is empty".into()));
+            }
+            if let Some(media) = part.media() {
+                media_bytes += media.bytes().len();
+                if media_bytes > Self::MAX_MEDIA_BYTES {
+                    return Err(Error::Limit("prompt media exceed 32 MiB per Turn"));
+                }
+            }
+            text_bytes = text_bytes.saturating_add(usize::from(index + prefix != 0));
+            for fragment in part.transcript_fragments() {
+                text_bytes = text_bytes.saturating_add(fragment.len());
+            }
         }
-        let text_bytes = Self::transcript_fragments(parts).fold(
-            leading.len().saturating_add(has_leading),
-            |bytes, fragment| bytes.saturating_add(fragment.len()),
-        );
         if text_bytes > MAX_PROMPT_BYTES {
             return Err(Error::Limit("prompt exceeds 128 KiB"));
-        }
-        if parts
-            .iter()
-            .filter_map(PromptPart::media)
-            .map(|media| media.bytes().len())
-            .sum::<usize>()
-            > Self::MAX_MEDIA_BYTES
-        {
-            return Err(Error::Limit("prompt media exceed 32 MiB per Turn"));
-        }
-        if parts
-            .iter()
-            .any(|part| matches!(part, PromptPart::Text(text) if text.is_empty()))
-        {
-            return Err(Error::Config("an explicit text part is empty".into()));
         }
         Ok(text_bytes)
     }

@@ -299,7 +299,15 @@ async fn finite_take_claims_the_exact_cut_once() -> Result<()> {
     .await
     .unwrap()?;
     drop(call);
-    let input = crate::Input::follow_up("first").attach(video).text("last");
+    let mut input = crate::Input::follow_up("first")
+        .text("discard")
+        .attach(video);
+    input.replace_parts(1..2, vec![crate::InputPart::Text("last".into())])?;
+    input.move_part(2, 1)?;
+    assert!(input.replace_parts(0..3, vec![]).is_err());
+    assert!(input
+        .replace_parts(1..2, vec![crate::InputPart::Text(String::new())])
+        .is_err());
     let turn = session
         .turn(&selected)
         .input(nz(9), input)?
