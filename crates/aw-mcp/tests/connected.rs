@@ -26,6 +26,7 @@ async fn named_peer_separates_tools_prompts_and_exact_resource_reads() -> Result
     .allow_tools(["lookup"])
     .allow_prompts(["review"])
     .allow_resources([URI])
+    .allow_templates(["document"])
     .connect()
     .await?;
     let mut agent = Agent::builder()
@@ -40,6 +41,13 @@ async fn named_peer_separates_tools_prompts_and_exact_resource_reads() -> Result
     assert_eq!(specs[0].effect, ToolEffect::Unknown);
     assert_eq!(docs.prompts().list().await?.len(), 1);
     assert_eq!(docs.resources().list().await?.len(), 1);
+    assert_eq!(docs.resources().templates().await?.len(), 1);
+    let document = |name: &str| docs.resources().template("document")?.arg("name", name);
+    assert!(document("other")?.resolve().await.is_err());
+    assert_eq!(
+        document("result")?.resolve().await?[0].text.as_deref(),
+        Some("unresolved")
+    );
     assert!(docs.prompts().get("unselected").is_err());
     assert!(docs.prompts().get("review")?.resolve().await.is_err());
     assert!(docs.resources().read("docs://review/other").await.is_err());
@@ -83,7 +91,9 @@ async fn named_peer_separates_tools_prompts_and_exact_resource_reads() -> Result
         .build()?;
     assert!(tools.install(&mut second).is_err());
     assert!(second.registered_tool_names().is_empty());
+    let pending = document("result")?;
     docs.revoke();
+    assert!(pending.resolve().await.is_err());
     assert!(docs.resources().read(URI).await.is_err());
     assert!(agent.turns().is_empty());
     Ok(())

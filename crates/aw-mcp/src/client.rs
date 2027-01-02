@@ -7,6 +7,7 @@ pub struct Mcp {
     options: Options,
     prompts: Vec<String>,
     resources: Vec<String>,
+    templates: Vec<String>,
 }
 impl Mcp {
     pub fn http(server: &str, url: &str) -> Self {
@@ -18,6 +19,7 @@ impl Mcp {
             },
             prompts: Vec::new(),
             resources: Vec::new(),
+            templates: Vec::new(),
         }
     }
     /// Also supports an explicit stdio executable, bearer environment
@@ -35,6 +37,7 @@ impl Mcp {
             options,
             prompts: Vec::new(),
             resources: Vec::new(),
+            templates: Vec::new(),
         })
     }
     pub fn allow_tools<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
@@ -52,6 +55,17 @@ impl Mcp {
             names
                 .into_iter()
                 .take(129usize.saturating_sub(self.prompts.len()))
+                .map(str::to_owned),
+        );
+        self
+    }
+    /// Select advertised templates by name. Expansion never grants a URI:
+    /// every concrete read still needs its own `allow_resources` entry.
+    pub fn allow_templates<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        self.templates.extend(
+            names
+                .into_iter()
+                .take(129usize.saturating_sub(self.templates.len()))
                 .map(str::to_owned),
         );
         self
@@ -77,20 +91,26 @@ impl Mcp {
             options,
             prompts,
             resources,
+            templates,
         } = self;
         let (endpoints, grants) = options.parsed()?;
         let [spec] = endpoints.as_slice() else {
             return Err(Error::Denied("select exactly one MCP server"));
         };
-        if server != spec.id() || grants.len() > 32 || prompts.len() > 128 || resources.len() > 16 {
+        if server != spec.id() || grants.len() > 32 || resources.len() > 16 {
             return Err(Error::Denied("invalid MCP selection"));
         }
-        let mut named = BTreeSet::new();
-        for prompt in prompts {
-            if !label(&prompt, 64) || !named.insert(prompt) {
-                return Err(Error::Denied("invalid or duplicate prompt selection"));
+        let named = |names: Vec<String>| -> Result<BTreeSet<String>> {
+            let mut set = BTreeSet::new();
+            for name in names {
+                if set.len() >= 128 || !label(&name, 64) || !set.insert(name) {
+                    return Err(Error::Denied("invalid or duplicate MCP selection"));
+                }
             }
-        }
+            Ok(set)
+        };
+        let prompts = named(prompts)?;
+        let templates = named(templates)?;
         let mut uris = BTreeSet::new();
         for uri in resources {
             resources::valid_uri(&uri)?;
@@ -98,6 +118,7 @@ impl Mcp {
                 return Err(Error::Denied("duplicate resource selection"));
             }
         }
+        let resource_access = !uris.is_empty() || !templates.is_empty();
         let source = ToolSource::new(SourceKind::Mcp, server, epoch()?)?;
         let conn = connect_in(spec, domain).await?;
         let prompt_revision = conn.revisions.prompts.load(Ordering::Acquire);
@@ -107,15 +128,15 @@ impl Mcp {
                 &conn,
                 false,
                 &BTreeSet::new(),
-                !named.is_empty(),
-                !uris.is_empty(),
+                !prompts.is_empty(),
+                resource_access,
             )
             .await?;
             PreparedTools::default()
         } else {
             let mut selection = Preparation::new(&options, grants);
             selection
-                .discover(&source, conn.clone(), !named.is_empty(), !uris.is_empty())
+                .discover(&source, conn.clone(), !prompts.is_empty(), resource_access)
                 .await?;
             selection.finish()?
         };
@@ -125,7 +146,8 @@ impl Mcp {
             resource_revision,
             conn,
             tools,
-            prompts: named,
+            prompts,
+            templates,
             resources: uris,
         })
     }
@@ -139,6 +161,7 @@ pub struct Connected {
     tools: PreparedTools,
     prompts: BTreeSet<String>,
     resources: BTreeSet<String>,
+    templates: BTreeSet<String>,
 }
 impl Connected {
     /// Clones keep this exact connection and source epoch, not a reconnect recipe.
@@ -160,7 +183,13 @@ impl Connected {
         self.conn.revisions.invalidate_all();
     }
     async fn data(&self, action: DataAction, revision: u64) -> Result<Vec<DataRow>> {
-        resources::inspect_connected(&self.conn, &self.source.id, &action, Some(revision)).await
+        resources::inspect_connected(
+            &self.conn,
+            &self.source.id,
+            &action,
+            Some((revision, &self.resources)),
+        )
+        .await
     }
 }
 pub struct Prompts<'a>(&'a Connected);
@@ -185,45 +214,83 @@ impl<'a> Prompts<'a> {
             .prompts
             .get(name)
             .ok_or(Error::Denied("MCP prompt not selected"))?;
-        Ok(PromptRequest {
+        Ok(DataRequest {
+            kind: RequestKind::Prompt,
             client: self.0,
             name,
             args: Vec::new(),
         })
     }
 }
-pub struct PromptRequest<'a> {
+pub type PromptRequest<'a> = DataRequest<'a>;
+enum RequestKind {
+    Prompt,
+    Template,
+}
+pub struct DataRequest<'a> {
+    kind: RequestKind,
     client: &'a Connected,
     name: &'a str,
     args: Vec<String>,
 }
-impl PromptRequest<'_> {
+impl DataRequest<'_> {
     pub fn arg(mut self, key: &str, value: &str) -> Result<Self> {
         if self.args.len() >= 16
             || !label(key, 64)
             || value.len() > 2048
             || value.chars().any(char::is_control)
         {
-            return Err(Error::Denied("invalid MCP prompt argument"));
+            return Err(Error::Denied("invalid MCP data argument"));
         }
         self.args.push(format!("{key}={value}"));
         Ok(self)
     }
     pub async fn resolve(self) -> Result<Vec<DataRow>> {
-        self.client
-            .data(
-                DataAction::Prompt {
-                    server: self.client.source.id.clone(),
-                    name: self.name.into(),
-                    args: self.args,
-                },
+        let server = self.client.source.id.clone();
+        let name = self.name.to_owned();
+        let args = self.args;
+        let (action, revision) = match self.kind {
+            RequestKind::Prompt => (
+                DataAction::Prompt { server, name, args },
                 self.client.prompt_revision,
-            )
-            .await
+            ),
+            RequestKind::Template => (
+                DataAction::ReadTemplate { server, name, args },
+                self.client.resource_revision,
+            ),
+        };
+        self.client.data(action, revision).await
     }
 }
 pub struct Resources<'a>(&'a Connected);
-impl Resources<'_> {
+impl<'a> Resources<'a> {
+    pub async fn templates(&self) -> Result<Vec<DataRow>> {
+        if self.0.templates.is_empty() {
+            return Err(Error::Denied("no MCP templates selected"));
+        }
+        let mut rows = self
+            .0
+            .data(DataAction::Templates, self.0.resource_revision)
+            .await?;
+        rows.retain(|row| self.0.templates.contains(&row.name));
+        Ok(rows)
+    }
+    pub fn template(&self, name: &str) -> Result<DataRequest<'a>> {
+        if self.0.conn.revisions.resources.load(Ordering::Acquire) != self.0.resource_revision {
+            return Err(Error::Denied("MCP resource selection expired"));
+        }
+        let name = self
+            .0
+            .templates
+            .get(name)
+            .ok_or(Error::Denied("MCP template not selected"))?;
+        Ok(DataRequest {
+            client: self.0,
+            name,
+            args: Vec::new(),
+            kind: RequestKind::Template,
+        })
+    }
     pub async fn list(&self) -> Result<Vec<DataRow>> {
         if self.0.resources.is_empty() {
             return Err(Error::Denied("no MCP resources selected"));

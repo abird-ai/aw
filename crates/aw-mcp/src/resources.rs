@@ -386,15 +386,17 @@ fn expand_template(
     Ok(output)
 }
 
-async fn prompts(conn: &Connection) -> Result<Vec<Prompt>> {
+async fn prompts(conn: &Connection, initial_revision: u64) -> Result<Vec<Prompt>> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
         let peer = conn.peer.lock().await;
-        let initial_revision = conn.revisions.prompts.load(Ordering::Acquire);
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
         let mut names = BTreeSet::new();
         let mut next = None;
         for page in 0..MAX_PAGES {
+            if conn.revisions.prompts.load(Ordering::Acquire) != initial_revision {
+                return Err(Error::Denied("MCP selection changed before listing"));
+            }
             let reply = peer
                 .list_prompts(Some(PaginatedRequestParams::default().with_cursor(next)))
                 .await
@@ -423,15 +425,17 @@ async fn prompts(conn: &Connection) -> Result<Vec<Prompt>> {
     .await
     .map_err(|_| Error::Timeout)?
 }
-pub(super) async fn resources(conn: &Connection) -> Result<Vec<Resource>> {
+pub(super) async fn resources(conn: &Connection, initial_revision: u64) -> Result<Vec<Resource>> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
         let peer = conn.peer.lock().await;
-        let initial_revision = conn.revisions.resources.load(Ordering::Acquire);
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
         let mut uris = BTreeSet::new();
         let mut next = None;
         for page in 0..MAX_PAGES {
+            if conn.revisions.resources.load(Ordering::Acquire) != initial_revision {
+                return Err(Error::Denied("MCP selection changed before listing"));
+            }
             let reply = peer
                 .list_resources(Some(PaginatedRequestParams::default().with_cursor(next)))
                 .await
@@ -460,15 +464,17 @@ pub(super) async fn resources(conn: &Connection) -> Result<Vec<Resource>> {
     .await
     .map_err(|_| Error::Timeout)?
 }
-async fn templates(conn: &Connection) -> Result<Vec<ResourceTemplate>> {
+async fn templates(conn: &Connection, initial_revision: u64) -> Result<Vec<ResourceTemplate>> {
     tokio::time::timeout(CONNECT_TIMEOUT, async {
         let peer = conn.peer.lock().await;
-        let initial_revision = conn.revisions.resources.load(Ordering::Acquire);
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
         let mut names = BTreeSet::new();
         let mut next = None;
         for page in 0..MAX_PAGES {
+            if conn.revisions.resources.load(Ordering::Acquire) != initial_revision {
+                return Err(Error::Denied("MCP selection changed before listing"));
+            }
             let reply = peer
                 .list_resource_templates(Some(PaginatedRequestParams::default().with_cursor(next)))
                 .await
@@ -732,7 +738,11 @@ async fn watch(
     };
     if let Some(uri) = uri {
         valid_uri(uri)?;
-        if !resources(conn).await?.iter().any(|r| r.uri == uri) {
+        if !resources(conn, conn.revisions.resources.load(Ordering::Acquire))
+            .await?
+            .iter()
+            .any(|r| r.uri == uri)
+        {
             return Err(Error::Denied(
                 "MCP resource subscription URI not advertised",
             ));
@@ -871,14 +881,16 @@ pub(super) async fn inspect_connected(
     conn: &Connection,
     server: &str,
     action: &DataAction,
-    pinned: Option<u64>,
+    pinned: Option<(u64, &BTreeSet<String>)>,
 ) -> Result<Vec<DataRow>> {
     let revision = match action {
         DataAction::Prompts | DataAction::Prompt { .. } => Some(&conn.revisions.prompts),
         DataAction::Watch { .. } => None,
         _ => Some(&conn.revisions.resources),
     };
-    let initial = pinned.or_else(|| revision.map(|r| r.load(Ordering::Acquire)));
+    let initial = pinned
+        .map(|(rev, _)| rev)
+        .or_else(|| revision.map(|r| r.load(Ordering::Acquire)));
     let selected_revision = || initial.ok_or(Error::Denied("missing MCP data revision"));
     let check = || {
         if initial != revision.map(|r| r.load(Ordering::Acquire)) {
@@ -890,7 +902,7 @@ pub(super) async fn inspect_connected(
     let selected = match action {
         DataAction::Prompts => {
             capability(conn, "prompt")?;
-            prompts(conn)
+            prompts(conn, selected_revision()?)
                 .await?
                 .into_iter()
                 .map(|p| {
@@ -903,7 +915,7 @@ pub(super) async fn inspect_connected(
         }
         DataAction::Resources => {
             capability(conn, "resource")?;
-            resources(conn)
+            resources(conn, selected_revision()?)
                 .await?
                 .into_iter()
                 .map(|r| {
@@ -916,7 +928,7 @@ pub(super) async fn inspect_connected(
         }
         DataAction::Templates => {
             capability(conn, "resource")?;
-            templates(conn)
+            templates(conn, selected_revision()?)
                 .await?
                 .into_iter()
                 .map(|t| {
@@ -929,7 +941,7 @@ pub(super) async fn inspect_connected(
         }
         DataAction::Prompt { name, args, .. } => {
             capability(conn, "prompt")?;
-            let found = prompts(conn)
+            let found = prompts(conn, selected_revision()?)
                 .await?
                 .into_iter()
                 .find(|p| p.name == *name)
@@ -947,7 +959,11 @@ pub(super) async fn inspect_connected(
         DataAction::Read { uri, .. } => {
             capability(conn, "resource")?;
             valid_uri(uri)?;
-            if !resources(conn).await?.iter().any(|r| &r.uri == uri) {
+            if !resources(conn, selected_revision()?)
+                .await?
+                .iter()
+                .any(|r| &r.uri == uri)
+            {
                 return Err(Error::Denied("MCP resource URI not advertised"));
             }
             check()?;
@@ -955,12 +971,15 @@ pub(super) async fn inspect_connected(
         }
         DataAction::ReadTemplate { name, args, .. } => {
             capability(conn, "resource")?;
-            let found = templates(conn)
+            let found = templates(conn, selected_revision()?)
                 .await?
                 .into_iter()
                 .find(|t| t.name == *name)
                 .ok_or(Error::Denied("MCP template not advertised"))?;
             let expanded = expand_template(&found.uri_template, &arguments(args)?)?;
+            if pinned.is_some_and(|(_, allowed)| !allowed.contains(&expanded)) {
+                return Err(Error::Denied("expanded MCP resource not selected"));
+            }
             check()?;
             read(conn, selected_revision()?, server, &expanded).await?
         }

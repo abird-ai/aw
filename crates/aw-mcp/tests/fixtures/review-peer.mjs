@@ -35,7 +35,13 @@ const replies = {
   "resources/list": () => ({
     resources: [{ name: "result", uri }, { name: "other", uri: "docs://review/other" }],
   }),
-  "resources/read": () => ({ contents: [{ uri, text: selected, mimeType: "text/plain" }] }),
+  "resources/templates/list": () => ({
+    resourceTemplates: [{ name: "document", uriTemplate: "docs://review/{name}" }],
+  }),
+  "resources/read": ({ uri: requested }) => {
+    if (requested !== uri) throw new Error("unselected URI reached the peer");
+    return ({ contents: [{ uri, text: selected, mimeType: "text/plain" }] });
+  },
 };
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);

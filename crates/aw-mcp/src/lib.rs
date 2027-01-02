@@ -3,7 +3,7 @@
 //! No background server is started merely by constructing these options.
 #![forbid(unsafe_code)]
 mod client;
-pub use client::{Connected, Mcp, PromptRequest, Prompts, Resources};
+pub use client::{Connected, DataRequest, Mcp, PromptRequest, Prompts, Resources};
 mod legacy_sse;
 mod resources;
 #[cfg(feature = "server")]
@@ -1440,7 +1440,7 @@ impl Preparation {
         } else {
             resources::capability(&conn, "resource")?;
             let revision = conn.revisions.resources.load(Ordering::Acquire);
-            let advertised = resources::resources(&conn).await?;
+            let advertised = resources::resources(&conn, revision).await?;
             if conn.revisions.resources.load(Ordering::Acquire) != revision {
                 return Err(Error::Denied("MCP resources changed during discovery"));
             }
