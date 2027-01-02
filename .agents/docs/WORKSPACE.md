@@ -552,8 +552,10 @@ Enter Input commands on one line. Receipts appear outside model history.
   quotes a leading slash as `//` to prevent command execution. Ordinary
   prompt templates still apply. Omit the extra slash in `/pending edit`
   or `/queue` text. Commands start in column one. Requeue with a fresh key.
-- `/pending show KEY` checks the original publication. `/pending run KEY ID`
-  cannot run an edit or move. Use `/pending run-id ID REV` to run **one**
+- `/pending show KEY` checks the original publication. For your private
+  queue, `/pending delivery KEY` follows the content across moves but not
+  edits. `/pending run KEY ID` cannot run an edit or move.
+  Use `/pending run-id ID REV` to run **one**
   exact eligible revision on the bound model. Neither skips earlier eligible
   work. Check delivery by ID in `/pending`; delivery alone isn't an answer.
 - `/pending hold` and `/pending resume` change future admission only.

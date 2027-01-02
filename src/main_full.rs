@@ -8890,7 +8890,7 @@ impl Host {
         }
         match args.split_whitespace().take(7).collect::<Vec<_>>().as_slice() {
             [] => {
-                feedback.line(format_args!("Future admission · {:?}", snapshot.admission));
+                feedback.line(format_args!("Future admission · {:?} · follow the original input: /pending delivery KEY", snapshot.admission));
                 feedback.line(format_args!("Check a live update: /pending steer TURN KEY or /pending interrupt TURN KEY · acceptance is not application."));
                 let activity = handle.input_activity()?;
                 let describe = queued_prompt::describe_execution;
@@ -8981,6 +8981,7 @@ impl Host {
                 }
             }
             ["show", key] => self.show_queued_prompt(key, feedback)?,
+            ["delivery", key] => self.show_delivery(key, feedback)?,
             [action @ ("steer" | "interrupt"), turn, key] => {
                 self.show_control(action, number(turn)?, key, feedback)?;
             }

@@ -784,6 +784,11 @@ Use unclaimed `Pending` items:
 - `/pending show KEY` checks the original publication and any confirmed
   Turn status and attachment. It can show a changed revision but never
   attributes that revision's execution to the original key.
+- `/pending delivery KEY` follows the **submitted content** across moves
+  and restarts. It reports the matching Turn only with journal evidence.
+  Even an identical edit yields `Superseded`; a pull or drop of unchanged
+  content yields `Withdrawn`. This private read needs View, Manage and the
+  current writer. It never opens the text, runs work or refreshes a claim.
 - `/pending run KEY ID` runs **only the original**, still-pristine next
   Input (revision 1). After an edit or move, use `/pending run-id ID REV`
   to run **one** exact pending follow-up. Check delivery by ID in `/pending`.

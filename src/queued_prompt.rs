@@ -605,6 +605,35 @@ impl Host {
         Ok(())
     }
 
+    pub(super) fn show_delivery(
+        &self,
+        key: &str,
+        feedback: &mut tui::feedback::Feedback,
+    ) -> Result<()> {
+        use aw_store::inputs::Status;
+        let (add, send) = keys("queue", key)?;
+        let status = self.stored()?.handle.followup_delivery(
+            &add,
+            &send,
+            self.pending_writer_epoch()?,
+        )?;
+        let (label, run) = match status {
+            Status::Pending => ("Pending", None),
+            Status::Held => ("Held", None),
+            Status::Claimed => ("Claimed", None),
+            Status::Accepted(run) => ("Accepted · delivery not finalized", run),
+            Status::Settled(run) => ("Settled", Some(run)),
+            Status::Withdrawn => ("Withdrawn", None),
+            Status::Superseded => ("Superseded · replacement is a different submission", None),
+            Status::Inspection(run) => ("Inspection required · do not resend", run),
+        };
+        feedback.line(format_args!("Original input · {key} · {label}"));
+        if let Some(run) = run {
+            feedback.line(format_args!("{}", describe_execution(run)));
+        }
+        Ok(())
+    }
+
     pub(super) fn pending_writer_epoch(&self) -> Result<u64> {
         let saved = self.stored()?;
         // A live Actor cannot adopt a newer writer epoch. A dormant Agent
@@ -726,7 +755,7 @@ pub(super) fn show_changed_revision(
     feedback: &mut tui::feedback::Feedback,
 ) {
     feedback.line(format_args!(
-        "The original key cannot run an edited or moved input. Check order with /pending."
+        "The original key cannot run an edited or moved input. Check order with /pending or the original content's status with /pending delivery KEY."
     ));
     feedback.line(format_args!(
         "Run once with the current model if eligible: /pending run-id {} {revision}",

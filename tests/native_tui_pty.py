@@ -1982,6 +1982,7 @@ class NativeTerminal(unittest.TestCase):
         command(b"/pending hold", b"Held")
         command(first, b"admission is held")
         command(b"/pending show check", first)
+        command(b"/pending delivery check", b"Held")
         command(b"/pending resume", b"Open")
         command(second, b"not the next eligible")
         extra = queue(b"optional", b"NeverDispatch").split()[-1]
@@ -2000,6 +2001,12 @@ class NativeTerminal(unittest.TestCase):
         moved = b"/pending run-id " + review + b" 2"
         command(b"/pending show review", moved)
         command(moved, b"OfflineAnswer")
+        reopen()
+        # The last Turn is not evidence for a different publication.
+        command(b"/pending delivery check", b"Turn 2")
+        observed = command(b"/pending delivery review", b"Turn 3")
+        self.assertIn(b"Settled", observed)
+        self.assertNotIn(b"ReviewOnce", observed)
         deliveries = command(b"/pending", b"No outstanding queued inputs")
         self.assertIn(b"Recent deliveries", deliveries)
         self.assertLess(deliveries.index(review), deliveries.index(first.split()[-1]))
@@ -2048,6 +2055,8 @@ class NativeTerminal(unittest.TestCase):
         command(b"/pending run-id " + current[drop], b"not the next eligible")
         self.assertEqual(len(requests), 1)
         command(b"/pending run-id " + current[run], b"OfflineAnswer")
+        self.assertNotIn(b"Turn 2", command(b"/pending delivery check", b"Superseded"))
+        command(b"/pending delivery review", b"Withdrawn")
         command(b"/prompts unknown Run", "Unknown · ".encode() + edited)
         pending(drop)
         command(b"/pending drop " + current[drop])

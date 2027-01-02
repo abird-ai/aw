@@ -188,8 +188,10 @@ Keep the distinctions that protect work today:
   Selected Send currently permits at most one steer or interrupt. Offline
   composition is not an offline Send.
 - [The pending editor](../../docs/SDK.md#inspect-the-current-agents-mailbox)
-  observes individual Queue revisions. Native editing requires eligible
-  self-sent untargeted work. [Browser editing](../../docs/BROWSER-WORKSPACE.md#manage-pending-browser-follow-ups)
+  observes individual Queue revisions. Native `inputs.read_pending(&item)`
+  opens a working copy of an exact editable private self-Followup. It does
+  not withdraw or lock it. Save against the same revision or use `pull`
+  before editing to remove it from delivery. [Browser editing](../../docs/BROWSER-WORKSPACE.md#manage-pending-browser-follow-ups)
   checks the original registration and predecessor. An arbitrary sender,
   event, retry, exact blocker or another user's Input is not editable just
   because it is visible. Preserve capacity, priority and fairness rules.
@@ -340,6 +342,10 @@ A Store-only editor can stage offline; publication needs the authorized
 delivery owner. Do not wake it until the publication has committed.
 
 ### Edit content and attachments together
+
+Today `Input::replace_parts` and `move_part` edit ordered **in-memory**
+content by occurrence. The proposed persistent attachment workflow below
+still needs revision-bound custody; SQLite v81 accepts one text part.
 
 ```rust
 let mut draft = inputs.edit(&pending).await?;
@@ -620,7 +626,10 @@ to your request.
 After losing the reply, recover the **original** publication under current
 access. The private SQLite client can inspect a single native self-Send
 by key without reconstructing an edit token. `receipt` returns the original
-`Submission` directly if a local handle is needed.
+`Submission` directly if a local handle is needed. In the terminal,
+[`/pending delivery KEY`](../../docs/CLI.md#manage-a-pending-follow-up)
+checks both original operations and the same disposition in one snapshot.
+`/pending show KEY` still describes the publication, not a refreshed claim.
 
 ```rust
 let current = inputs.status_keyed(&original_key).await?;
