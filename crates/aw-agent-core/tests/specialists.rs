@@ -340,15 +340,20 @@ async fn explicitly_granted_function_stays_inside_the_specialist() -> Result<()>
         symbol: String,
     }
     let (selection, calls) = fixture()?;
-    let lookup = tool::read(
+    let instances = Arc::new(AtomicUsize::new(0));
+    let made = instances.clone();
+    let lookup = tool::read_factory(
         "lookup",
         "Find symbol",
-        |_: ToolContext, q: Query| async move {
-            assert_eq!(q.symbol, "diff");
-            Ok("public")
+        move || {
+            made.fetch_add(1, Ordering::Relaxed);
+            |_: ToolContext, q: Query| async move {
+                assert_eq!(q.symbol, "diff");
+                Ok("public")
+            }
         },
-    )?
-    .project(|value| ToolOutput::text(*value));
+        |value| ToolOutput::text(*value),
+    )?;
     let mut policy = ToolPolicy::default();
     policy.permit_host(
         selection.identity().actor.clone(),
@@ -361,12 +366,16 @@ async fn explicitly_granted_function_stays_inside_the_specialist() -> Result<()>
         .tool(lookup)
         .build()?;
     let mut root = parent(&selection, child.as_tool("review", "Review")?, 4)?;
+    assert_eq!(instances.load(Ordering::Relaxed), 0);
+    let mut other = root.fresh_execution_identity()?;
+    other.prompt("check").await?;
     let turn = root.prompt("check").await?;
     assert_eq!(
         turn.answer().and_then(|a| a.text()),
         Some("seen seen public")
     );
-    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(instances.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 8);
     assert!(!serde_json::to_string(turn.record())
         .unwrap()
         .contains("lookup"));

@@ -338,7 +338,7 @@ impl<'a> NativeReadPort<'a> {
             name: registered.spec.name.clone(),
             arguments,
         };
-        let tool = &registered.tool;
+        let tool = self.access.agent.tools.implementation(registered);
         let argument_bytes = call.validated_argument_bytes()?;
         let mut component = None;
         if let Some(worker) = &mut worker {

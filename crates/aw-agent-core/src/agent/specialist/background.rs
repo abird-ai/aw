@@ -147,14 +147,10 @@ impl Background {
 }
 
 impl Prepared {
-    pub(in crate::agent) fn single_use_key(&self) -> Option<(bool, Arc<str>)> {
+    pub(in crate::agent) fn submission_key(&self) -> Option<Arc<str>> {
         match &self.specialist.target {
-            Target::Background(send) => Some((false, send.operation.clone())),
-            _ => self
-                .specialist
-                .placement
-                .as_ref()
-                .map(|p| (true, p.binding.session_id().into())),
+            Target::Background(send) => Some(send.operation.clone()),
+            _ => None,
         }
     }
 }

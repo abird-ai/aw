@@ -248,6 +248,11 @@ impl Provider for Delegate {
                                 _ => panic!("unexpected offer"),
                             },
                         })
+                        .chain([aw_agent_core::ToolCall {
+                            id: "second-review".into(),
+                            name: "review".into(),
+                            arguments: serde_json::json!({"task":"exact diff"}),
+                        }])
                         .collect::<Vec<_>>(),
                     Default::default(),
                 );
@@ -260,7 +265,7 @@ impl Provider for Delegate {
 async fn placed_specialists(worker: Worker) -> Result<()> {
     use aw_agent_core::{AccountDescriptor, PrincipalId, ProviderAccounts};
     use std::sync::atomic::{AtomicU64, Ordering};
-    let worker = worker.threads(2)?;
+    let worker = worker.threads(3)?;
     let supervisor = Supervisor::new().support(worker.clone());
     let cohort = supervisor.cohort();
     let shared = supervisor.agent_group(&cohort, worker.clone())?;
@@ -323,7 +328,14 @@ async fn placed_specialists(worker: Worker) -> Result<()> {
         let placed = workers.place(&agent, prepared, target, offer(name)?, move || {
             Ok(live.load(Ordering::Acquire))
         })?;
-        let tool = if name == "research" {
+        let tool = if name == "review" {
+            let again = session("second-review")?;
+            let next = bind(None)?.prepare(&[], &again)?;
+            let live = generation.clone();
+            workers.place(&agent, &next, target, placed, move || {
+                Ok(live.load(Ordering::Acquire))
+            })?
+        } else if name == "research" {
             aw_agent_core::Agents::new().insert(placed)?.as_tool()?
         } else {
             placed
@@ -342,7 +354,7 @@ async fn placed_specialists(worker: Worker) -> Result<()> {
         "{:?}",
         turn.record().error
     );
-    assert_eq!(turn.delegations().len(), 3);
+    assert_eq!(turn.delegations().len(), 4);
     assert!(turn
         .delegations()
         .iter()

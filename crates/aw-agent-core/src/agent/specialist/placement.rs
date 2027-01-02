@@ -1,4 +1,4 @@
-//! Explicit placement of one fresh model-only specialist. No listener
+//! Explicit placement of fresh model-only specialists. No listener
 //! fallback, second workspace claim or transfer of a live parent lease.
 use super::*;
 use crate::resident::{EffectPort, SessionExecutor, WorkerImage, WorkerTool};
@@ -57,27 +57,41 @@ impl Placement {
 
 impl Specialist {
     pub(super) fn placed(&self) -> bool {
-        self.placement.is_some()
-            || matches!(&self.target, Target::Catalog(items) if items.values().any(|member| member.placement.is_some()))
+        !self.placements.is_empty()
+            || matches!(&self.target, Target::Catalog(items) if items.values().any(|member| !member.placements.is_empty()))
     }
     pub(super) fn check_parent(&self, agent: &Agent) -> Result<()> {
         if let Target::Catalog(items) = &self.target {
             return items.values().try_for_each(|s| s.check_parent(agent));
         }
-        match &self.placement {
-            None => agent.direct_specialist_owner(),
-            Some(place) => {
-                place.check(agent)?;
-                if place.worker.lock().map_err(|_| INVALID)?.is_none() {
-                    return Err(INVALID);
-                }
-                Ok(())
-            }
-        }
+        self.next_placement(agent, |_| true).map(drop)
     }
 
-    /// Trusted placement owner only. Bind one distinct prepared Session
-    /// before registration. The check must be short and nonblocking.
+    // Pin before accepting the batch. A concurrent consumer may exhaust this
+    // exact reservation, but cannot redirect an accepted call to the next one.
+    pub(super) fn next_placement<'a>(
+        &'a self,
+        agent: &Agent,
+        mut reserve: impl FnMut(&'a str) -> bool,
+    ) -> Result<Option<Arc<Placement>>> {
+        if self.placements.is_empty() {
+            agent.direct_specialist_owner()?;
+            return Ok(None);
+        }
+        for place in &self.placements {
+            place.check(agent)?;
+            if place.worker.lock().map_err(|_| INVALID)?.is_some()
+                && reserve(place.binding.session_id())
+            {
+                return Ok(Some(place.clone()));
+            }
+        }
+        Err(INVALID)
+    }
+
+    /// Append a distinct prepared Session before registration. Calls consume
+    /// reservations in order, with no fallback on denial or worker failure.
+    /// The trusted owner's check must be short and nonblocking.
     pub fn in_worker(
         mut self,
         parent: &Agent,
@@ -90,7 +104,11 @@ impl Specialist {
         };
         let original = parent.session_executor().ok_or(INVALID)?;
         let owner = parent.execution_binding().ok_or(INVALID)?;
-        if self.placement.is_some()
+        if self.placements.len() >= crate::tool::MAX_TOOL_CALLS_PER_ROUND
+            || self.placements.iter().any(|p| {
+                p.binding.session_id() == binding.session_id()
+                    || p.binding.canonical_ref() == binding.canonical_ref()
+            })
             || !recipe.template.tools.tools.is_empty()
             || !recipe.template.hooks.is_empty()
             || recipe.template.release.is_some()
@@ -105,14 +123,18 @@ impl Specialist {
         }
         self.check(&parent.default_selection()?)?;
         executor.check_binding(Some(&binding))?;
-        self.placement = Some(Arc::new(Placement {
+        let place = Arc::new(Placement {
             parent: Arc::downgrade(&original),
             issuer: parent.binding_authority.downgrade(),
             binding,
             worker: Mutex::new(Some(executor)),
             check: Box::new(check),
-        }));
-        self.check_parent(parent)?;
+        });
+        place.check(parent)?;
+        if !self.placements.is_empty() {
+            self.check_parent(parent)?;
+        }
+        self.placements.push(place);
         Ok(self)
     }
 }

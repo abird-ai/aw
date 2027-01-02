@@ -1386,7 +1386,7 @@ impl Agent {
             hooks: self.hooks.clone(),
             release: self.release.clone(),
             context_program: self.context_program.clone(),
-            tools: self.tools.clone(),
+            tools: self.tools.fresh(),
             tool_policy: self.tool_policy.clone(),
             binding_authority: self.binding_authority.clone(),
             scope_lifecycles: self.scope_lifecycles.clone(),

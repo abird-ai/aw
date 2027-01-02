@@ -23,7 +23,7 @@ use std::{
 #[cfg(feature = "structured-output")]
 mod function;
 #[cfg(feature = "typed")]
-pub use function::read;
+pub use function::{read, read_factory};
 #[cfg(feature = "structured-output")]
 pub use function::{read_with_schema, ReadFunction};
 
@@ -1423,6 +1423,14 @@ impl CapturedTool {
         source: ToolSource,
         component_version: Option<ComponentVersion>,
     ) -> Result<Self> {
+        #[cfg(feature = "typed")]
+        if !source.is_trusted_host()
+            && tool.as_ref().type_id() == std::any::TypeId::of::<function::Factory>()
+        {
+            return Err(Error::Denied(
+                "Read factory requires local host registration",
+            ));
+        }
         let spec = tool.spec();
         let claim_route = tool.claim_route();
         let requires_native_approval = Self::approval(tool.as_ref())?.is_some();
@@ -1493,6 +1501,10 @@ impl CapturedTool {
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     pub(crate) specialists: usize,
+    // The exact factory registration stays pinned in `tools`. Only the local
+    // handler changes on a new execution identity, not on policy publication.
+    #[cfg(feature = "typed")]
+    instances: BTreeMap<String, Arc<dyn Tool>>,
     pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
     revision: u64,
 }
@@ -1544,6 +1556,8 @@ impl ToolRegistry {
             .tools
             .remove(name)
             .ok_or(Error::Unavailable("native Tool not in catalog"))?;
+        #[cfg(feature = "typed")]
+        self.instances.remove(name);
         self.specialists -= usize::from(
             removed.tool.as_ref().type_id() == std::any::TypeId::of::<crate::Specialist>(),
         );
@@ -1575,7 +1589,31 @@ impl ToolRegistry {
         self.specialists += usize::from(
             entry.tool.as_ref().type_id() == std::any::TypeId::of::<crate::Specialist>(),
         );
+        #[cfg(feature = "typed")]
+        if let Some(factory) = (entry.tool.as_ref() as &dyn Any).downcast_ref::<function::Factory>()
+        {
+            self.instances
+                .insert(entry.spec.name.clone(), (factory.bind)());
+        }
         self.tools.insert(entry.spec.name.clone(), entry);
+    }
+    pub(crate) fn fresh(&self) -> Self {
+        #[cfg(feature = "typed")]
+        if !self.instances.is_empty() {
+            let mut fresh = Self::default();
+            for entry in self.tools.values() {
+                fresh.insert_checked(entry.clone(), self.revision);
+            }
+            return fresh;
+        }
+        self.clone()
+    }
+    pub(crate) fn implementation<'a>(&'a self, definition: &'a CapturedTool) -> &'a Arc<dyn Tool> {
+        #[cfg(feature = "typed")]
+        if let Some(instance) = self.instances.get(&definition.spec.name) {
+            return instance;
+        }
+        &definition.tool
     }
     pub fn revision(&self) -> u64 {
         self.revision

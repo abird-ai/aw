@@ -234,7 +234,7 @@ enum Target {
 pub struct Specialist {
     spec: ToolSpec,
     target: Target,
-    placement: Option<Arc<Placement>>,
+    placements: Vec<Arc<Placement>>,
     input: Option<Arc<Mapper>>,
     #[cfg(feature = "structured-output")]
     arguments: Option<OutputSchema>,
@@ -360,7 +360,7 @@ impl Specialist {
                 effect: ToolEffect::Process,
             },
             target,
-            placement: None,
+            placements: Vec::new(),
             input: None,
             #[cfg(feature = "structured-output")]
             arguments: None,
@@ -370,7 +370,7 @@ impl Specialist {
         })
     }
     fn check_disclosure(&self) -> Result<()> {
-        if let Some(place) = &self.placement {
+        for place in &self.placements {
             place.authorize()?;
         }
         match &self.target {
@@ -432,7 +432,7 @@ impl Specialist {
         map: impl Fn(A) -> Result<Input> + Send + Sync + 'static,
     ) -> Result<Self> {
         if self.input.is_some()
-            || self.placement.is_some()
+            || !self.placements.is_empty()
             || !matches!(self.target, Target::Fresh(_))
         {
             return Err(Error::Conflict("specialist input already fixed"));
@@ -534,16 +534,18 @@ impl Tool for Specialist {
 /// provider batch starts. A synthetic ToolContext cannot enter this path.
 pub(crate) struct Prepared {
     specialist: Specialist,
+    placement: Option<Arc<Placement>>,
     task: String,
     grant: CapturedToolGrant,
 }
 impl Prepared {
-    pub(super) fn bind(
+    pub(super) fn bind<'a>(
         agent: &Agent,
         selected: &ProviderSelection,
         call: &ToolCall,
-        tool: &dyn Tool,
+        tool: &'a dyn Tool,
         grants: Option<&[CapturedToolGrant]>,
+        sessions: &mut std::collections::BTreeSet<&'a str>,
     ) -> Result<Option<Arc<Self>>> {
         let Some(specialist) = downcast(tool) else {
             return Ok(None);
@@ -567,10 +569,11 @@ impl Prepared {
             return Err(UNAVAILABLE);
         }
         let (member, task) = specialist.resolve(&call.arguments)?;
-        member.check_parent(agent)?;
+        let placement = member.next_placement(agent, |id| sessions.insert(id))?;
         member.check(selected)?;
         Ok(Some(Arc::new(Self {
             specialist: member.clone(),
+            placement,
             task,
             grant,
         })))
@@ -601,7 +604,7 @@ impl Prepared {
                 return Err(Error::Limit("specialist tree attempt budget exhausted"));
             }
             let mut child = recipe.template.fresh_execution_identity()?;
-            if let Some(place) = &s.placement {
+            if let Some(place) = &self.placement {
                 place.bind(agent, &mut child)?;
             }
             let reserve = lock(ledger).remaining.reserve(parent.as_deref(), &child);
@@ -614,7 +617,7 @@ impl Prepared {
                 slot,
                 reserve,
                 recipe: recipe.clone(),
-                placement: s.placement.clone(),
+                placement: self.placement.clone(),
                 authority: agent.binding_authority.clone(),
                 grant: self.grant.clone(),
                 cancellation: ctx.cancellation.clone(),
@@ -636,7 +639,7 @@ impl Prepared {
                 receipt.outcome = Some(turn.record().outcome);
                 receipt.child_turn = Some(turn.record().id);
             }
-            if s.placement.is_some() {
+            if self.placement.is_some() {
                 child.retire_session_worker().await?;
             }
             child.check_ancestry()?;

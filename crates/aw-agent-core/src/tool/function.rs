@@ -106,3 +106,64 @@ where
         })
     }
 }
+
+/// A local typed Read with a fresh handler per Agent. `make` is synchronous
+/// setup only: no effects, grants or credentials. It runs lazily on first use,
+/// never during discovery, argument validation or specialist preparation.
+#[cfg(feature = "typed")]
+pub fn read_factory<A, M, F, Fut, T, P>(
+    name: &str,
+    description: &str,
+    make: M,
+    project: P,
+) -> Result<impl Tool>
+where
+    A: DeserializeOwned + schemars::JsonSchema + 'static,
+    M: Fn() -> F + Send + Sync + 'static,
+    F: Fn(ToolContext, A) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+    T: 'static,
+    P: Fn(&T) -> ToolOutput + Send + Sync + 'static,
+{
+    let schema = crate::OutputSchema::of::<A>()?;
+    let (name, description) = (name.to_owned(), description.to_owned());
+    let (make, project) = (Arc::new(make), Arc::new(project));
+    let bind = move || -> Arc<dyn Tool> {
+        let (make, project) = (make.clone(), project.clone());
+        let handler = std::sync::OnceLock::new();
+        Arc::new(
+            read_with_schema(
+                &name,
+                &description,
+                (*schema).clone().typed(),
+                move |ctx, args: A| handler.get_or_init(|| make())(ctx, args),
+            )
+            .project(move |result| project(result)),
+        )
+    };
+    Ok(Factory {
+        prototype: bind(),
+        bind: Box::new(bind),
+    })
+}
+
+#[cfg(feature = "typed")]
+pub(super) struct Factory {
+    prototype: Arc<dyn Tool>,
+    pub(super) bind: Box<dyn Fn() -> Arc<dyn Tool> + Send + Sync>,
+}
+#[cfg(feature = "typed")]
+impl Tool for Factory {
+    fn reusable_read(&self) -> bool {
+        true
+    }
+    fn spec(&self) -> ToolSpec {
+        self.prototype.spec()
+    }
+    fn validate(&self, args: &Value) -> Result<()> {
+        self.prototype.validate(args)
+    }
+    fn execute<'a>(&'a self, _: ToolContext, _: &'a Value) -> ToolFuture<'a> {
+        Box::pin(async { Err(Error::Denied("Read factory requires an Agent instance")) })
+    }
+}

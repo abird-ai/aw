@@ -62,6 +62,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
         let mut batch = Vec::new();
         let mut denied = std::collections::BTreeMap::<String, &'static str>::new();
         let mut submissions = std::collections::BTreeSet::new();
+        let mut sessions = std::collections::BTreeSet::new();
         let mut revisions =
             std::collections::BTreeMap::<String, (ToolCall, ToolSource, ToolEffect)>::new();
         for (ordinal, call) in calls.iter().enumerate() {
@@ -89,7 +90,7 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
             let registered = agent.tools.get(&call.name).ok_or(Error::Protocol(
                 "registered tool disappeared before preflight",
             ))?;
-            let tool = &registered.tool;
+            let tool = agent.tools.implementation(registered);
             let spec = &registered.spec;
             let component = match (&self.residence, tool.read_component()) {
                 (Some(worker), Some(component)) => {
@@ -249,9 +250,10 @@ impl<F: FnMut(&AgentEvent) -> Result<()> + Send> Services<'_, F> {
                         .as_deref()
                         .map(resident::Residence::grants)
                         .or(self.retry_grants.as_deref()),
+                    &mut sessions,
                 ) {
                     Ok(Some(pinned)) => {
-                        if let Some(key) = pinned.single_use_key() {
+                        if let Some(key) = pinned.submission_key() {
                             if !submissions.insert(key) {
                                 denied.insert(call.id.clone(), "duplicate single-use specialist");
                                 continue;

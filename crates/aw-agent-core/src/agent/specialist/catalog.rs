@@ -102,13 +102,13 @@ impl Agents {
     /// The compact catalog accepts only the common task input. Use
     /// AgentBuilder::tools for named members with individual argument schemas.
     pub fn as_tool(self) -> Result<Specialist> {
-        let placed = self.0.values().any(|s| s.placement.is_some());
+        let placed = self.0.values().any(|s| !s.placements.is_empty());
         if self.0.is_empty()
             || self.0.len() > OFFER
             || self
                 .0
                 .values()
-                .any(|s| s.input.is_some() || s.placement.is_some() != placed)
+                .any(|s| s.input.is_some() || s.placements.is_empty() == placed)
         {
             return Err(Error::Unavailable(
                 "catalog requires named text-task specialists",

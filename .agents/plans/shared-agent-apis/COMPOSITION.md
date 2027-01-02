@@ -25,21 +25,27 @@ copy a transcript or translate a Tool call into a second execution loop.
 
 - [Direct](../../../crates/aw-agent-core/tests/specialists.rs): same
   selection, ordinary Process dispatch, fresh nested calls and reusable
-  function Reads; `Agents::insert` takes an already named specialist.
+  function Reads or per-incarnation `tool::read_factory` handlers;
+  `Agents::insert` takes an already named specialist.
   Explicit typed projection, ranked selection, metadata-only search and
   [delegation progress](../../../crates/aw-agent-core/src/agent/specialist/progress.rs).
   No private state or approval inheritance.
 - [Placement](../../../crates/aw-host/tests/component_workers.rs):
   `Group::place` on an authorized prepared Session, one reserved lane per
-  model-only child. A bounded catalog can group placed specialists;
+  model-only child. Repeated placement reserves an ordered set of distinct
+  child Sessions. A bounded catalog can group placed specialists;
   don't mix those entries with direct ones. General recursive worker
   hosting is separate.
 - [Persistent](../../../crates/aw-host/src/service/collaborator.rs):
   `agents.collaborator` binds the original private child. One keyed
   background submission, not a wait while holding the parent's root.
   Read the original execution with `child_delivery`. No implicit handoff.
+  The [application example](../../../examples/sdk-client/test_owner_join.py)
+  changes its foreground only after reconciling the original review.
 - [MCP](../../../crates/aw-mcp/src/client.rs): one peer, separate Tool,
-  prompt and resource selections. Use `docs.tools().install(&mut agent)?`;
+  prompt and resource selections pinned to the original source and
+  revisions. `docs.revoke()` retires that selection. Use
+  `docs.tools().install(&mut agent)?`;
   do not reinterpret third-party Tools as fresh trusted definitions.
   Existing selected Control server, child MCP and Skill routes remain
   separate. No new constructor argument, prompt export or wire format.

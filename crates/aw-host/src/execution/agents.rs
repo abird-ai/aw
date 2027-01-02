@@ -152,6 +152,7 @@ impl Group {
 
     /// Bind a plain specialist to an already selected worker. Reserve a
     /// separate lane before disclosure: a parent must never wait on itself.
+    /// Pass the returned offer to `place` again to reserve the next call.
     pub fn place(
         &self,
         parent: &Agent,
