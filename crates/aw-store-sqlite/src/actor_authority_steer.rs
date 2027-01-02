@@ -213,6 +213,25 @@ pub struct ControlProgress {
     pub responses: usize,
 }
 
+/// Custody and original Run evidence at one read cut. Never a new answer.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ControlDelivery {
+    pub state: AuthoritySteerState,
+    pub progress: Option<ControlProgress>,
+}
+
+impl ControlDelivery {
+    pub fn is_pending(&self) -> bool {
+        matches!(
+            self.state,
+            AuthoritySteerState::Accepted | AuthoritySteerState::Applied
+        ) && self
+            .progress
+            .as_ref()
+            .is_some_and(|p| p.status == crate::TurnStatus::Running)
+    }
+}
+
 impl crate::SessionHandle {
     /// The journal can witness a boundary before Applied is finalized. Neither
     /// a boundary nor a terminal Turn proves that a model answered this Input.
@@ -238,67 +257,129 @@ impl crate::SessionHandle {
                     "control changed; inspect the current receipt",
                 ));
             }
-            let Some(run) = crate::turn_observation::metadata_for_view_in(
-                tx,
-                self.actor(),
-                key,
-                request.turn_id,
-            )?
-            else {
-                return Ok(None);
-            };
-            let mut progress = ControlProgress {
-                status: run.status,
-                attachment: run.attachment,
-                provider_dispatch_unknown: run.provider_dispatch_unknown,
-                boundary: None,
-                model_admissions: 0,
-                model_starts: 0,
-                not_dispatched: 0,
-                responses: 0,
-            };
-            if matches!(
-                fact.state,
-                AuthoritySteerState::Accepted | AuthoritySteerState::Applied
-            ) {
-                let proof =
-                    SteeringProof::load(tx, key.session, key.branch, request.turn_id, false)?;
-                progress.boundary = proof.boundary(fact)?;
-                if progress.boundary.is_some() {
-                    let admitted = |a: &aw_agent_core::ModelInvocationAdmission| {
-                        Some(a.authority_segment) == fact.segment_ordinal
-                            && Some(a.authority_fingerprint) == fact.segment_fingerprint
-                    };
-                    let receipts = &proof.receipts;
-                    progress.model_admissions =
-                        receipts.admissions.values().filter(|a| admitted(a)).count();
-                    for call in &receipts.invocations {
-                        let Some(a) = receipts
-                            .admissions
-                            .get(&call.ordinal)
-                            .filter(|a| admitted(a))
-                        else {
-                            continue;
-                        };
-                        if a.identity != call.identity
-                            || a.tool_declarations != call.tool_declarations
-                        {
-                            return Err(Error::Storage(
-                                "control invocation differs from its admission",
-                            ));
-                        }
-                        progress.model_starts += 1;
-                        match call.outcome.as_str() {
-                            "not_dispatched" => progress.not_dispatched += 1,
-                            "response_received" => progress.responses += 1,
-                            _ => (),
-                        }
-                    }
-                }
-            }
-            Ok(Some(progress))
+            progress_in(tx, self.actor(), key, fact)
         })
     }
+
+    /// Follow the owner’s exact self-Add and Send. No worker, queue drive
+    /// or current writer required to read the original evidence.
+    pub fn control_delivery(
+        &self,
+        add: &str,
+        send: &str,
+        intent: &crate::AgentInputIntent,
+    ) -> Result<ControlDelivery> {
+        let branch = self.branch()?;
+        let key = crate::agent_owner::AgentKey::new(self.session_id(), &branch.id);
+        self.store()
+            .read_agent_snapshot(|tx| control_delivery_in(tx, self.actor(), key, add, send, intent))
+    }
+}
+
+pub(crate) fn control_delivery_in(
+    tx: &rusqlite::Connection,
+    actor: &PrincipalId,
+    key: crate::agent_owner::AgentKey<'_>,
+    add: &str,
+    send: &str,
+    intent: &crate::AgentInputIntent,
+) -> Result<ControlDelivery> {
+    use crate::agent_input_plan::StoredIntent;
+    let (turn, expected) = intent.control_target()?;
+    if !principal_is_session_owner(tx, key.session, actor)? {
+        return Err(Error::Denied("expected the original Session owner"));
+    }
+    crate::agent_owner::authorize_permission(tx, actor, key, crate::AgentPermission::View)?;
+    let (_, id) = crate::host_operation::HostInputOperation::self_control_in(
+        tx, actor, key, add, send, intent,
+    )?;
+    let fact =
+        current(tx, key.session, &id)?.ok_or(Error::Conflict("control receipt unavailable"))?;
+    let request = &fact.request;
+    request.validate()?;
+    if request.session_id != key.session
+        || request.branch_id != key.branch
+        || request.turn_id != turn
+        || request.participant.is_some()
+        || request.canonical_target
+            != format!("{}/t:{turn}", crate::agent_owner::canonical_ref(tx, key)?)
+    {
+        return Err(Error::Conflict("control belongs to a different Turn"));
+    }
+    let progress = progress_in(tx, actor, key, &fact)?;
+    if progress
+        .as_ref()
+        .and_then(|p| p.boundary)
+        .is_some_and(|kind| kind != expected)
+    {
+        return Err(Error::Conflict(
+            "control boundary differs from published intent",
+        ));
+    }
+    Ok(ControlDelivery {
+        state: fact.state,
+        progress,
+    })
+}
+
+fn progress_in(
+    tx: &rusqlite::Connection,
+    actor: &PrincipalId,
+    key: crate::agent_owner::AgentKey<'_>,
+    fact: &AuthoritySteerFact,
+) -> Result<Option<ControlProgress>> {
+    let request = &fact.request;
+    let Some(run) = crate::turn_observation::metadata_for_view_in(tx, actor, key, request.turn_id)?
+    else {
+        return Ok(None);
+    };
+    let mut progress = ControlProgress {
+        status: run.status,
+        attachment: run.attachment,
+        provider_dispatch_unknown: run.provider_dispatch_unknown,
+        boundary: None,
+        model_admissions: 0,
+        model_starts: 0,
+        not_dispatched: 0,
+        responses: 0,
+    };
+    if matches!(
+        fact.state,
+        AuthoritySteerState::Accepted | AuthoritySteerState::Applied
+    ) {
+        let proof = SteeringProof::load(tx, key.session, key.branch, request.turn_id, false)?;
+        progress.boundary = proof.boundary(fact)?;
+        if progress.boundary.is_some() {
+            let admitted = |a: &aw_agent_core::ModelInvocationAdmission| {
+                Some(a.authority_segment) == fact.segment_ordinal
+                    && Some(a.authority_fingerprint) == fact.segment_fingerprint
+            };
+            let receipts = &proof.receipts;
+            progress.model_admissions =
+                receipts.admissions.values().filter(|a| admitted(a)).count();
+            for call in &receipts.invocations {
+                let Some(a) = receipts
+                    .admissions
+                    .get(&call.ordinal)
+                    .filter(|a| admitted(a))
+                else {
+                    continue;
+                };
+                if a.identity != call.identity || a.tool_declarations != call.tool_declarations {
+                    return Err(Error::Storage(
+                        "control invocation differs from its admission",
+                    ));
+                }
+                progress.model_starts += 1;
+                match call.outcome.as_str() {
+                    "not_dispatched" => progress.not_dispatched += 1,
+                    "response_received" => progress.responses += 1,
+                    _ => (),
+                }
+            }
+        }
+    }
+    Ok(Some(progress))
 }
 
 pub struct ClaimedAuthoritySteer {

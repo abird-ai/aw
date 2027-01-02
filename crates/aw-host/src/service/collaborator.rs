@@ -82,6 +82,24 @@ impl Agents<'_> {
                 .child_delivery(ctx.caller, ctx.current_agent_ref, creation, send)
         })
     }
+
+    /// One budgeted observation on the original keys. No worker reservation
+    /// or implicit retry. A scoped deadline/Stop detaches only the observer.
+    pub async fn wait_child_delivery<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        creation: &OperationKey,
+        send: &OperationKey,
+    ) -> Result<ChildDelivery> {
+        let call = context.into();
+        call.watch(self.store.wait_child_delivery(
+            call.origin.caller,
+            call.origin.current_agent_ref,
+            creation,
+            send,
+        ))
+        .await
+    }
 }
 
 impl<R> Collaborator<R>

@@ -8885,6 +8885,10 @@ mod tests {
             let inputs = service.inputs(&router);
             let context =
                 aw_host::CallContext::from_trusted_host(&principal, &canonical, &project)?;
+            let (_, handle) = f
+                .store
+                .activate(&principal, &f.owner.session, &f.owner.branch)?;
+            let client = handle.inputs(f.owner.epoch.get())?;
             f.owner
                 .submit_bound_text_from(&f.agent, "start", automation)?;
 
@@ -8942,6 +8946,9 @@ mod tests {
                         assert!(!serde_json::to_string(&accepted)
                             .unwrap()
                             .contains("replace"));
+                        assert!(handle
+                            .control_delivery("stage", "publish", &intent)?
+                            .is_pending());
                         published = Some((rev, sent, accepted));
                     }
                     Ok(())
@@ -8974,6 +8981,33 @@ mod tests {
             assert_eq!(applied.segment_fingerprint, accepted.segment_fingerprint);
             assert!(!serde_json::to_string(&applied).unwrap().contains("replace"));
             assert!(inputs.plan(&context, ".")?.items.is_empty());
+            let delivery = client
+                .wait_control(
+                    "stage",
+                    "publish",
+                    &intent,
+                    &aw_agent_core::CancellationToken::new(),
+                )
+                .await?;
+            assert_eq!(delivery.state, applied.state);
+            assert_eq!(delivery.progress.unwrap().responses, 1);
+            assert!(client
+                .control_delivery("stage", "reject", &intent)
+                .await
+                .is_err());
+            let follow = client
+                .stage(aw_agent_core::Input::follow_up("later"), "later-add")
+                .await?;
+            let writer = context.with_agent_state_writer_epoch(f.owner.epoch.get());
+            assert!(inputs
+                .send_draft(&context, &client, &follow, "later-send")
+                .is_err());
+            let queued = inputs.send_draft(&writer, &client, &follow, "later-send")?;
+            assert_eq!(
+                queued,
+                inputs.send_draft(&writer, &client, &follow, "later-send")?
+            );
+            drop((client, handle));
             let view = f
                 .store
                 .open(&principal, &f.owner.session, &f.owner.branch)?

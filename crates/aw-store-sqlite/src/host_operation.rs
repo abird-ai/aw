@@ -1252,11 +1252,74 @@ impl SessionStore {
         creation: &aw_control::OperationKey,
         send: &aw_control::OperationKey,
     ) -> Result<Option<ChildDelivery>> {
+        self.child_view(caller, origin_ref, creation, send, false)
+    }
+
+    /// Observe an already published delivery. Dropping this future stops
+    /// observation only. Do not hold a worker root waiting for a child.
+    pub async fn wait_child_delivery(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        creation: &aw_control::OperationKey,
+        send: &aw_control::OperationKey,
+    ) -> Result<ChildDelivery> {
+        let sample = || {
+            let store = self.clone();
+            let (caller, origin) = (caller.clone(), origin_ref.to_owned());
+            let (creation, send) = (creation.clone(), send.clone());
+            aw_store_api::blocking(move || {
+                store.child_view(&caller, &origin, &creation, &send, true)
+            })
+        };
+        self.wait_for_delivery(None, sample, Option::is_none)
+            .await?
+            .ok_or(Error::Conflict("missing child delivery"))
+    }
+
+    fn child_view(
+        &self,
+        caller: &PrincipalId,
+        origin_ref: &str,
+        creation: &aw_control::OperationKey,
+        send: &aw_control::OperationKey,
+        wait: bool,
+    ) -> Result<Option<ChildDelivery>> {
         self.read_agent_snapshot(|tx| {
-            let Some((_, child, fact)) = child_send_in(tx, caller, origin_ref, creation, send)?
+            let Some((locator, child, fact)) =
+                child_send_in(tx, caller, origin_ref, creation, send)?
             else {
+                if wait {
+                    return Err(Error::Conflict("child submission not confirmed"));
+                }
                 return Ok(None);
             };
+            if wait
+                && matches!(
+                    fact.state,
+                    crate::QueueState::Pending
+                        | crate::QueueState::Claimed
+                        | crate::QueueState::Accepted
+                )
+            {
+                let key =
+                    agent_owner::AgentKey::new(&locator.target_session, &locator.target_branch);
+                if fact.state == crate::QueueState::Pending {
+                    agent_owner::require_open_admission(tx, key)?;
+                    crate::model_agent_pause::require_future_admission(
+                        tx,
+                        key.session,
+                        key.branch,
+                    )?;
+                }
+                if crate::context::delivery_needs_inspection_in(
+                    tx,
+                    &crate::session_in(tx, key.session)?,
+                )? {
+                    return Err(Error::Conflict("child needs inspection"));
+                }
+                return Ok(None);
+            }
             let turn = match fact.state {
                 crate::QueueState::Accepted | crate::QueueState::Settled => {
                     if let Some(id) = fact.witnessed_turn_in(tx)? {

@@ -1287,13 +1287,21 @@ async fn keyed_pull_reopens_one_draft_without_reselecting_or_overwriting() -> Re
         .is_err());
     client.remove_draft(&moved, "remove").await?;
     client.remove_draft(&moved, "remove").await?;
-    let edited = client
-        .edit(
-            &client.drafts().await?[0],
-            Input::follow_up("changed"),
-            "edit",
-        )
-        .await?;
+    let draft = &client.drafts().await?[0];
+    let mut late = client.dictate(draft, 0..0).await?;
+    late.transcript.confirm(0, "late")?;
+    let mut voice = client.dictate(draft, 0..3).await?;
+    voice.transcript.partial(0, "cha")?;
+    voice.transcript.partial(0, "change")?;
+    assert_eq!(voice.transcript.caption(), "change");
+    voice.transcript.confirm(0, "change")?;
+    voice.transcript.confirm(0, "change")?;
+    voice.transcript.confirm(1, "d")?;
+    let edited = voice.save("edit").await?;
+    assert!(late.save("late").await.is_err());
+    let mut cut = client.dictate(&edited, 0..0).await?;
+    cut.transcript.partial(0, "partial")?;
+    assert!(cut.save("cut").await.is_err());
     let original = client.pulled_draft("pull").await?.unwrap();
     assert_eq!(original.id(), edited.id());
     assert!(client.read(&original).await.is_err());

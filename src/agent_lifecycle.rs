@@ -5641,25 +5641,28 @@ mod tests {
             .child_delivery(&ctx, &creation, &"stale-send".parse().unwrap())
             .unwrap()
             .is_none());
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let delivery = service
-                    .agents()
-                    .child_delivery(&ctx, &creation, &second)
-                    .unwrap()
-                    .unwrap();
-                if delivery.receipt.state == QueueState::Settled {
-                    let turn = delivery.turn.unwrap();
-                    assert_ne!(turn.execution_ref, first_result.execution_ref);
-                    assert_eq!(turn.status, aw_store::TurnStatus::Completed);
-                    assert_eq!(turn.result.unwrap().answer, "initial task complete");
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("background submission must reach its original worker");
+        let stop = aw_agent_core::CancellationToken::new();
+        let charged = AtomicUsize::new(0);
+        let charge = || {
+            charged.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let window = ctx.for_request(
+            &stop,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            &charge,
+        );
+        let delivery = service
+            .agents()
+            .wait_child_delivery(window, &creation, &second)
+            .await
+            .expect("background submission must reach its original worker");
+        assert_eq!(charged.load(Ordering::SeqCst), 1);
+        assert_eq!(delivery.receipt.state, QueueState::Settled);
+        let turn = delivery.turn.unwrap();
+        assert_ne!(turn.execution_ref, first_result.execution_ref);
+        assert_eq!(turn.status, aw_store::TurnStatus::Completed);
+        assert_eq!(turn.result.unwrap().answer, "initial task complete");
         workers.retire().unwrap();
         assert_eq!(
             service

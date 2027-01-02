@@ -166,7 +166,7 @@ async fn send_fault(missing_remainder: bool) {
         .unwrap();
     let (view, journal) = store.activate(&actor, &session.id, &branch.id).unwrap();
     agent
-        .load_history(view.history, Some(Arc::new(journal)))
+        .load_history(view.history, Some(Arc::new(journal.clone())))
         .unwrap();
     agent
         .bind_execution_owner(store.agent_execution_binding(&actor, &canonical).unwrap())
@@ -363,20 +363,41 @@ async fn send_fault(missing_remainder: bool) {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         return;
     }
+    // Pull while the provider is active. Only this draft becomes a control;
+    // the old delivery stays withdrawn even if publication is uncertain.
+    let writer = owner.bound_peer_scope().4;
+    let client = journal.inputs(writer).unwrap();
+    let pending = client
+        .enqueue(aw_agent_core::Input::follow_up("change course"), "later")
+        .await
+        .unwrap();
+    assert_eq!(
+        client.status(&pending).await.unwrap(),
+        aw_store::inputs::Status::Pending
+    );
+    let pulled = client.pull_keyed(&pending, "return").await.unwrap();
+    let update = client
+        .set_intent(&pulled, AgentInputIntent::Steer { turn: 1 }, "target")
+        .await
+        .unwrap();
+    let staged = inputs.list(&context, ".").unwrap();
     let stop = observed.lock().unwrap().request_stop.clone();
-    let call = context.for_request(
+    let call = context.with_agent_state_writer_epoch(writer).for_request(
         &stop,
         tokio::time::Instant::now() + Duration::from_secs(30),
         &|| Ok(()),
     );
     assert!(matches!(
-        inputs.send_keyed(call, "send-control", ".", None, staged.inputs_rev),
+        inputs.send_draft(call, &client, &update, "send-control"),
         Err(Error::Conflict(message)) if message.contains("outcome is unknown")
     ));
     assert!(matches!(inputs.plan(call, "."), Err(Error::Cancelled)));
     assert!(!router.has_live_owner(&canonical).unwrap());
     assert_eq!(inputs.list(&context, ".").unwrap(), staged);
-    assert!(owner.queue_list().unwrap().is_empty());
+    assert_eq!(
+        client.status(&pending).await.unwrap(),
+        aw_store::inputs::Status::Withdrawn
+    );
     let segment = observed.lock().unwrap().original_segment.clone().unwrap();
     let fact = store
         .authority_steer_fact(&actor, &session.id, &segment.boundary_id)
@@ -397,9 +418,14 @@ async fn send_fault(missing_remainder: bool) {
     );
     assert_eq!(receipt.state, aw_store::AgentInputMutationState::Unknown);
     assert!(receipt.resulting_revision.is_none());
-    assert_eq!(receipt.input_ids, vec![staged.items[0].id.clone()]);
+    assert_eq!(receipt.input_ids, [update.id()]);
     assert!(matches!(
-        inputs.send_keyed(&context, "send-control", ".", None, staged.inputs_rev),
+        inputs.send_draft(
+            &context.with_agent_state_writer_epoch(writer),
+            &client,
+            &update,
+            "send-control"
+        ),
         Err(Error::Conflict(_))
     ));
     assert_eq!(

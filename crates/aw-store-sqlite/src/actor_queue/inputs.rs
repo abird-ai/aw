@@ -1,5 +1,5 @@
-//! Editable native self-Followups. Commands use the existing plan, Send
-//! receipt and Actor Queue. No mailbox loop, delivery task or new ledger.
+//! Private native drafts and delivery observation over the existing plan,
+//! Send receipt and Actor Queue. No mailbox loop, delivery task or new ledger.
 use super::*;
 use crate::{
     agent_owner::{self, AgentKey},
@@ -59,6 +59,26 @@ impl Draft {
     }
     pub fn intent(&self) -> &Intent {
         &self.intent
+    }
+}
+
+/// A transient, caller-fed transcript over an exact private draft. No
+/// recognizer, recording or write on drop. Spans use zero-based ordinals;
+/// the recognizer supplies whitespace and punctuation, not commands.
+pub struct Dictation<'a> {
+    client: &'a Inputs,
+    draft: &'a Draft,
+    input: Input,
+    range: std::ops::Range<usize>,
+    pub transcript: aw_agent_core::Transcript,
+}
+
+impl Dictation<'_> {
+    /// Commit only a complete final, as one keyed Edit on the original plan.
+    pub async fn save(mut self, key: &str) -> Result<Draft> {
+        self.input
+            .replace_text(0, self.range, &self.transcript.finish()?)?;
+        self.client.edit(self.draft, self.input, key).await
     }
 }
 
@@ -247,8 +267,19 @@ impl Owner {
         Ok(self.draft(ids.remove(0), plan, intent))
     }
 
-    fn publish(&self, name: &str, draft: &Draft, key: &str) -> Result<Submission> {
+    fn prepare(&self, name: &str, draft: &Draft, key: &str) -> Result<HostAgentInputSendStart> {
         self.require(&draft.binding)?;
+        self.store().host_inputs_prepare_send(
+            self.actor(),
+            self.origin(name),
+            name,
+            key,
+            Some(std::slice::from_ref(&draft.id)),
+            draft.plan,
+        )
+    }
+
+    fn publish(&self, name: &str, draft: &Draft, key: &str) -> Result<Submission> {
         if !matches!(draft.intent, Intent::Followup { after: None }) {
             return Err(Error::Unavailable(
                 "targeted Send requires its original live owner",
@@ -256,14 +287,7 @@ impl Owner {
         }
         let store = self.store();
         let actor = self.actor();
-        let start = store.host_inputs_prepare_send(
-            actor,
-            self.origin(name),
-            name,
-            key,
-            Some(std::slice::from_ref(&draft.id)),
-            draft.plan,
-        )?;
+        let start = self.prepare(name, draft, key)?;
         if let HostAgentInputSendStart::Prepared(send) = start {
             if !send.is_native_followup() {
                 return Err(Error::Denied(
@@ -371,7 +395,7 @@ impl Owner {
                 QueueState::Inspected => Status::Inspection(execution),
                 _ if retired
                     || fact.request.writer_epoch != self.epoch
-                    || crate::context::needs_reconciliation_in(
+                    || crate::context::delivery_needs_inspection_in(
                         tx,
                         &session_in(tx, agent.session)?,
                     )? =>
@@ -542,6 +566,26 @@ impl Inputs {
         })
         .await
     }
+    /// Pin the destination before recognition starts. The native draft
+    /// owner admits one text part; offsets are UTF-8 byte boundaries.
+    pub async fn dictate<'a>(
+        &'a self,
+        draft: &'a Draft,
+        range: std::ops::Range<usize>,
+    ) -> Result<Dictation<'a>> {
+        let input = self.read(draft).await?;
+        if !matches!(input.parts(), [aw_agent_core::InputPart::Text(text)] if text.get(range.clone()).is_some())
+        {
+            return Err(Error::Conflict("invalid draft selection"));
+        }
+        Ok(Dictation {
+            client: self,
+            draft,
+            input,
+            range,
+            transcript: Default::default(),
+        })
+    }
     pub async fn read(&self, draft: &Draft) -> Result<Input> {
         self.0.require(&draft.binding)?;
         let draft = draft.clone();
@@ -552,6 +596,29 @@ impl Inputs {
             })
         })
         .await
+    }
+    /// Host adapter: select only this client's exact draft for publication
+    /// by its existing live owner. Preparation never resolves a worker.
+    pub fn prepare_send(
+        &self,
+        store: &SessionStore,
+        actor: &PrincipalId,
+        origin: AgentStateOrigin<'_>,
+        draft: &Draft,
+        key: &str,
+    ) -> Result<HostAgentInputSendStart> {
+        let owner = &self.0;
+        owner.check()?;
+        if !store.shares_owner(&owner.store())
+            || actor != owner.actor()
+            || origin.writer_epoch != Some(owner.epoch)
+            || origin.reference != owner.canonical()?
+        {
+            return Err(Error::Denied("draft requires its original private writer"));
+        }
+        let start = owner.prepare(origin.reference, draft, key)?;
+        owner.check()?;
+        Ok(start)
     }
     pub async fn enqueue_draft(&self, draft: &Draft, key: &str) -> Result<Submission> {
         let draft = draft.clone();
@@ -612,6 +679,45 @@ impl Inputs {
         let key = checked_key(key)?;
         self.io(move |o| o.status(&Target::Key(&key))).await
     }
+    pub async fn control_delivery(
+        &self,
+        add: &str,
+        send: &str,
+        intent: &Intent,
+    ) -> Result<crate::ControlDelivery> {
+        let (add, send, intent) = (checked_key(add)?, checked_key(send)?, intent.clone());
+        self.io(move |o| {
+            o.read(|tx, _| {
+                crate::actor_authority_steer::control_delivery_in(
+                    tx,
+                    o.actor(),
+                    o.agent(),
+                    &add,
+                    &send,
+                    &intent,
+                )
+            })
+        })
+        .await
+    }
+    /// Stop observing at settlement, uncertain custody or lost authority.
+    /// Cancellation does not stop the Turn or withdraw its control.
+    pub async fn wait_control(
+        &self,
+        add: &str,
+        send: &str,
+        intent: &Intent,
+        stop: &CancellationToken,
+    ) -> Result<crate::ControlDelivery> {
+        self.0
+            .store()
+            .wait_for_delivery(
+                Some(stop),
+                || self.control_delivery(add, send, intent),
+                crate::ControlDelivery::is_pending,
+            )
+            .await
+    }
     pub fn wait<'a>(&'a self, item: &'a Submission) -> Wait<'a> {
         Wait {
             inputs: self,
@@ -650,38 +756,59 @@ impl<'a> Wait<'a> {
         self.stop = Some(stop);
         self
     }
-    async fn observe(&self) -> Result<Status> {
-        // Subscribe before sampling. Wakes are hints; cross-process commits
-        // and writer revocation need a bounded refresh even without a pulse.
-        let mut wake = self.inputs.0.store().event_wake_receiver();
-        loop {
-            let status = match self.target {
-                Target::Submission(item) => self.inputs.status(item).await?,
-                Target::Key(key) => self.inputs.status_keyed(key).await?,
-            };
-            if !status.is_pending() {
-                return Ok(status);
-            }
-            tokio::select! {
-                changed=wake.changed()=>changed.map_err(|_|Error::Unavailable("Input observer closed"))?,
-                _=tokio::time::sleep(Duration::from_secs(2))=>{},
-            }
-        }
-    }
 }
 impl<'a> IntoFuture for Wait<'a> {
     type Output = Result<Status>;
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            match self.stop {
-                None => self.observe().await,
-                Some(stop) => tokio::select! {biased;
-                    _=stop.cancelled()=>Err(Error::Cancelled),
-                    status=self.observe()=>status,
-                },
-            }
+            self.inputs
+                .0
+                .store()
+                .wait_for_delivery(
+                    self.stop,
+                    || async {
+                        match self.target {
+                            Target::Submission(item) => self.inputs.status(item).await,
+                            Target::Key(key) => self.inputs.status_keyed(key).await,
+                        }
+                    },
+                    |s| s.is_pending(),
+                )
+                .await
         })
+    }
+}
+
+impl SessionStore {
+    pub(crate) async fn wait_for_delivery<T, F: Future<Output = Result<T>>>(
+        &self,
+        stop: Option<&CancellationToken>,
+        sample: impl Fn() -> F,
+        pending: impl Fn(&T) -> bool,
+    ) -> Result<T> {
+        // Subscribe before sampling. Cross-process commits and withdrawal
+        // require a bounded refresh even without a pulse.
+        let observe = async {
+            let mut wake = self.event_wake_receiver();
+            loop {
+                let value = sample().await?;
+                if !pending(&value) {
+                    return Ok(value);
+                }
+                tokio::select! {
+                    changed=wake.changed()=>changed.map_err(|_|Error::Unavailable("Input observer closed"))?,
+                    _=tokio::time::sleep(Duration::from_secs(2))=>{},
+                }
+            }
+        };
+        match stop {
+            None => observe.await,
+            Some(stop) => tokio::select! {biased;
+                _=stop.cancelled()=>Err(Error::Cancelled),
+                status=observe=>status,
+            },
+        }
     }
 }
 

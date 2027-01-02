@@ -26,7 +26,7 @@ const REBALANCE_SHIFT: i64 = 1_000_000_000;
 
 pub use aw_agent_core::Intent as AgentInputIntent;
 
-trait StoredIntent: Sized {
+pub(crate) trait StoredIntent: Sized {
     fn stored(&self) -> (&'static str, Option<u64>);
     fn from_stored(kind: &str, turn: Option<u64>) -> Result<Self>;
     fn control_target(&self) -> Result<(u64, aw_agent_core::AuthorityBoundaryKind)>;

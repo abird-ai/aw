@@ -556,6 +556,16 @@ pub(crate) fn history_from_projected_nodes(
 }
 
 pub(crate) fn needs_reconciliation_in(c: &Connection, s: &SessionInfo) -> Result<bool> {
+    review_required(c, s, Some(&s.id))
+}
+
+/// Observation only. A provably live Run is work to wait for, not a
+/// recovery request. Never use this weaker predicate for admission.
+pub(crate) fn delivery_needs_inspection_in(c: &Connection, s: &SessionInfo) -> Result<bool> {
+    review_required(c, s, None)
+}
+
+fn review_required(c: &Connection, s: &SessionInfo, fenced_session: Option<&str>) -> Result<bool> {
     let physical_root = key(&s.binding)?;
     // A child's recursive delegation can require inspection on its own Run
     // root even after its parent settles or the relation is interrupted.
@@ -590,7 +600,7 @@ pub(crate) fn needs_reconciliation_in(c: &Connection, s: &SessionInfo) -> Result
                          AND (p.lease_expires_at IS NULL OR p.lease_expires_at>?3)
                      ))
                  )",
-                params![physical_root, s.id, now()],
+                params![physical_root, fenced_session, now()],
                 |r| r.get(0),
             ))?
     };

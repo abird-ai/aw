@@ -181,14 +181,12 @@ fn control_status(
     turn: u64,
     inspect: bool,
 ) -> Result<String> {
-    let current = saved.agent_snapshot()?.canonical_ref;
-    let sent = publication(saved, &current, action, key)?;
-    let fact = sent.control_fact(
-        &saved.store,
-        &saved.actor,
-        saved.handle.session_id(),
-        &control_intent(action, turn)?,
-    )?;
+    let (add, send) = keys(action, key)?;
+    let fact = saved.handle.control_delivery(&add, &send, &control_intent(action, turn)?).or_else(|error| {
+        // Preserve the original diagnostic for a rejected or uncertain Send.
+        publication(saved, &saved.agent_snapshot()?.canonical_ref, action, key)?;
+        Err(error)
+    })?;
     let mut status = format!(
         "Turn {turn} · {action} {key} · {:?} · not a new Turn",
         fact.state
@@ -198,7 +196,7 @@ fn control_status(
         status.push_str(&format!(" · check /pending {action} {turn} {key}"));
         return Ok(status);
     }
-    let Some(progress) = saved.handle.control_progress(&fact)? else {
+    let Some(progress) = fact.progress else {
         status.push_str(" · original Turn unavailable; do not resend");
         return Ok(status);
     };

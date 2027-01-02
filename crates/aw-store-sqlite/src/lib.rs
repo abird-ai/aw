@@ -108,7 +108,7 @@ pub use actor_admission::{
 };
 pub use actor_authority_steer::{
     AuthoritySteerFact, AuthoritySteerRequest, AuthoritySteerState, ClaimedAuthoritySteer,
-    ControlProgress,
+    ControlDelivery, ControlProgress,
 };
 pub use actor_control::{
     ActorControlAction, ActorControlAdmission, ActorControlFact, ActorControlState,

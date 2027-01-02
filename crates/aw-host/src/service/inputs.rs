@@ -352,14 +352,47 @@ impl<R: InputRuntime + ?Sized> Inputs<'_, R> {
         let call = context.into().enter()?;
         let context = call.origin;
         let canonical = context.resolve_agent(reference)?;
-        let mut prepared = match self.store.host_inputs_prepare_send(
+        let start = self.store.host_inputs_prepare_send(
             context.caller,
             context.state_origin(),
             canonical,
             operation_key,
             ids,
             expected_rev,
-        )? {
+        )?;
+        self.publish_keyed(call, canonical, start)
+    }
+
+    /// Publish one observed native draft, including a same-Turn control.
+    /// Pulling, changing intent and dispatch are separate explicit choices.
+    pub fn send_draft<'c>(
+        &self,
+        context: impl Into<ScopedCall<'c>>,
+        client: &aw_store::inputs::Inputs,
+        draft: &aw_store::inputs::Draft,
+        key: &str,
+    ) -> Result<AgentInputMutationReceipt> {
+        let call = context.into().enter()?;
+        if self.web_receipt.is_some() {
+            return Err(Error::Denied("native draft cannot carry a web receipt"));
+        }
+        let start = client.prepare_send(
+            self.store,
+            call.origin.caller,
+            call.origin.state_origin(),
+            draft,
+            key,
+        )?;
+        self.publish_keyed(call, call.origin.current_agent_ref, start)
+    }
+
+    fn publish_keyed(
+        &self,
+        call: ScopedCall<'_>,
+        canonical: &str,
+        start: HostAgentInputSendStart,
+    ) -> Result<AgentInputMutationReceipt> {
+        let mut prepared = match start {
             HostAgentInputSendStart::Replay(receipt) => return Ok(receipt),
             HostAgentInputSendStart::Prepared(prepared) => {
                 (*prepared).with_followup_source(self.source.clone())
