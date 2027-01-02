@@ -2,7 +2,38 @@
 
 ## Submit ordered text and media in Rust
 
-Keep `agent.prompt(text, cancel, on_event)` for ordinary text. Use `generate`
+Choose the authorized account/model before constructing a live Agent:
+
+```rust
+let mut agent = Agent::builder().provider(selection).build()?;
+let turn = agent.prompt("What changed?").await?;
+if let Some(text) = turn.answer().and_then(|answer| answer.text()) {
+    display(text);
+}
+```
+
+Use `Agent::builder().model(provider, options)` to register a local provider
+with explicit options instead. Neither path opens a database. A request
+does nothing before polling. Add `.cancel_on(&stop)`, or `.cancel_when(future)`
+for other cancellation sources. Drop is abandonment, not rollback.
+
+- `.on_event(report)`: borrowed, fallible lifecycle observer. No previews.
+- `.on_preview(render_delta)`: provisional text only; clear on every exit.
+- `.on_output(deliver)`: alternative combined sink, after the observer.
+  A failed delivery cannot reverse an effect or an already settled Turn.
+- With `typed`, derive `Deserialize, JsonSchema` for closed input/output
+  objects. Use `OutputSchema::of::<Review>()?`, `.schema(&review)`, then
+  `review.decode(&turn)?` on the **same** checked contract. No repair call.
+  `structured-output` alone supports explicit `OutputSchema::from_slice`
+  and `.typed::<Review>()`. For an in-memory managed Session use
+  `session.turn(&selection).schema(&review).run_next().await?`.
+  Recorded Inputs own their original options; don't override them at
+  execution or resume.
+- `tool::read(...)?.project(...)` registers a trusted Rust function's public
+  result. Grant its exact actor, name and Read source separately. See the
+  [executable example](../../crates/aw-agent-core/tests/authoring.rs).
+
+Use `generate`
 for explicit selection, schema, provider settings or ordered content.
 Enable `prompt-media` on `aw-agent-core` and `aw-providers` for the full set
 of accepted input formats. A `prompt-image` build supports the smaller image
@@ -20,7 +51,7 @@ let parts = [
     Part::media(&after),
 ];
 let request = Generate::new(&parts).using(&selection);
-let result = agent.generate(request, std::future::pending(), |_| {}).await?;
+let result = agent.generate(request).await?;
 if let Some(answer) = result.answer() {
     for part in answer.parts() {
         // Final content only, in logical order.
@@ -34,7 +65,7 @@ if let Some(answer) = result.answer() {
   audio alone or audio with text; neither a caption nor progress counts as
   audio. A stock text codec does not acquire mixed output support just
   because it accepts media input. No automatic storage or remote transfer.
-- `result.turn()` retains the outcome and receipts even on a returned failure.
+- `result.record()` retains the outcome and receipts even on a returned failure.
   `answer()` is absent unless the final round completed successfully. A
   successful API return is not proof of acceptance. Never assemble a final
   answer from previews or treat a text projection as the complete mixed result.
@@ -57,7 +88,7 @@ JPEG parts, or send the images alone. The interleaved example above needs
 a different adapter. Text after an image, extra text parts, audio and
 video are rejected, not flattened. The Ollama Cloud preset stays text-only.
 
-`selection.validate_turn_options(&options)` checks the adapter and its recorded model facts without a network request. An application can use this to decide whether to offer transcription, frame sampling or another model. `agent.generate(request.using(&selection), cancel, observe)` submits through the explicitly selected provider and repeats admission against its current grant. Unknown model capabilities can still produce a refusal from the endpoint. The [CLI matrix](CLI.md#r12--machine-readable-stdout-and-stdio-rpc) lists the supported media for each stock adapter.
+`selection.validate_turn_options(&options)` checks the adapter and its recorded model facts without a network request. An application can use this to decide whether to offer transcription, frame sampling or another model. `agent.generate(request.using(&selection)).cancel_on(&stop).on_event(observe)` submits through the explicitly selected provider and repeats admission against its current grant. Unknown model capabilities can still produce a refusal from the endpoint. The [CLI matrix](CLI.md#r12--machine-readable-stdout-and-stdio-rpc) lists the supported media for each stock adapter.
 
 With the optional `structured-output` feature and a compatible Responses target, set `TurnOptions.output_schema` using `OutputSchema::from_slice(schema_bytes)`. Keep the selected schema and call `schema.answer(&turn)` to read the validated JSON or distinguish a refusal, incomplete response or validation failure. The invocation records retain reported usage.
 
@@ -135,16 +166,117 @@ parts.seal(0)?;
   releases fully sealed parts in logical order to normal acceptance checks.
   No new HTTP dialect, durable storage, Tool replay or live stream.
 
+## Submit a timed demonstration
+
+With `aw-agent-core/realtime`, bind an in-memory Session to its current
+selection. Supply already encoded clips, not device handles. The host
+must authorize the exact endpoint generations, scope, principal, site,
+destination and permitted use. The Actor Envelope must also allow a
+microphone. Construction opens no device or network connection.
+
+```rust
+let mut updates = session.watch()?;
+let mut call = session.conversation(&selection)
+    .input(window)
+    .input(microphone)
+    .input(pointer)
+    .open(authorize_route)?;
+let stop = call.cancellation(); // hand to the UI before capture
+let mut take = call.begin_input(sequence)?;
+take.push(microphone.id, audio_time, audio)?;
+take.push(window.id, video_time, video)?;
+take.point(point)?;
+take.text("Why does this jump?")?;
+let turn = take.submit(cut).await?;
+```
+
+- Each `realtime::Track` declares a unique binding ID, source and byte
+  reservation. Use one complete segment per selected media track, up to
+  eight tracks and 32 MiB of media. Supply normalized times relative to
+  the take, exact cropped window geometry and pointer presentation time.
+  The source adapter owns clock calibration, masking, encoded frame
+  validity and decoded limits. No inference from network arrival order.
+- The provider must accept the combination in `preflight_capture`.
+  Ordinary preflight still sees no prompt bytes or points. Use
+  `call.request().timeline()` for the mapping into the original ordered
+  parts. Revalidate the admission after setup and before disclosure.
+  A reference clip supplied by `attach` follows the timed segment.
+- `sequence` belongs to the Actor's monotonic self-Message sequence,
+  including controls. An idle, unheld mailbox and unchanged synchronous
+  admission are required. No pending text fallback. A missing reply is
+  not permission to retry. Stop on consent loss; discard the binding
+  before changing devices. Use a new sequence for each take.
+- A silent video needs no microphone or placeholder text. Choose
+  `.response(spec)` for non-text output. The accepted Turn owns the
+  answer, not an implicit speaker or recording. This finite path does
+  not enable browser capture, dictation, continuous sharing, remote
+  duplex, queued media or paid transport.
+  [Executable journey](../../crates/aw-agent-core/src/control/tests/capture.rs).
+- For an independent in-process view, take `session.watch()?` before
+  borrowing the drive. Read `updates.next().await?`; opt in to transient
+  text with `.previews(true)`. Keep `updates.cursor()` after applying a
+  snapshot. A stale `.after(&cursor)` or a lagging reader gets `Gap`;
+  rejoin with a fresh snapshot. Counts describe the Runtime inbox, not
+  durable Queue contents. Use the Host Event and receipt APIs for history.
+  Detaching the viewer cannot stop a Turn or acknowledge an effect.
+
 ## Inspect a contract without starting a host
 
 With `aw-control/schema`, `catalog::lookup("jobs.read")` returns the Control version and JSON Schemas for the parameters and success payload. Check the bound host’s `system.describe` for method availability. On MCP, `tools/list` also describes the target kinds offered by this connection. A finite mutation checks the issuing Agent's current authority at the owner. A valid v2 envelope for an unimplemented method receives `unsupported` / `not_started`.
 
 `Method::result_schema()` describes the serialized success payload. For `jobs.read`, the attached client decodes a `StreamPage` and checks its target, stream and byte range against the request.
 
+## Choose a Session Store
+
+Use `aw-store` with `sqlite` (default), `jsonl`, or `postgres`. Disable
+default features when selecting a non-SQLite backend. Storage features
+never open a network connection at startup. The CLI and rich Host services
+retain their existing backend requirements.
+
+```rust
+let store = aw_store::Sqlite::open(directory).await?;
+let sessions = store.sessions(&principal);
+let page = sessions.list(None, 32).await?;
+let branch = sessions.create("Review", binding).await?;
+let mut session = controller.attach(agent, branch.journal(), verify_input)?;
+let turn = session.turn(&selection).run_next().await?;
+```
+
+- `Jsonl::open(directory).await?` uses the same API. The local facade
+  runs blocking opens, Session operations and JSONL Turn journal I/O on
+  bounded Tokio workers. A detached waiter does not roll back a write.
+- `list(page.next.as_ref(), 32)` continues only when `next` is present.
+  Pages contain 1–128 requested items in creation order; visibility is
+  checked again. A position is not a snapshot or an authority token.
+- `sessions.open(session_id, branch_id).await?` returns a checked view
+  and its original journal. Consume them together with `branch.journal()`.
+  No request disclosure, checkpoint recovery or automatic replay.
+- For a private SQLite or JSONL branch, prepare
+  `let request = aw_store::Fork::new(branch.view(), title, operation_key)?;`
+  before consuming the branch. Use a fresh nonzero random 128-bit key.
+  `sessions.fork(&request).await?` checks the exact idle source head and
+  creates a distinct Session without copying live work. A repeated key
+  does not replace the destination. After an uncertain commit, inspect
+  the original destination; its locator alone does not prove success.
+- [PostgreSQL](../../crates/aw-store-postgres/README.md) requires an
+  explicitly provisioned application namespace. Bind a trusted pool with
+  `Postgres::from_pool(pool, namespace).schema("aw").open().await?`,
+  then `store.sessions(&writer)?`. Only plain single-owner text Sessions
+  on `main` are supported. No stock migration, queue, shared authority,
+  automatic failover or full Host parity.
+- [Borrowed admission](../../crates/aw-store/tests/admission.rs) uses
+  `EmbeddedSqlite::new(namespace).in_transaction(&tx)` or
+  `postgres.in_transaction(&mut tx)`. The **application** owns reservation,
+  grants, original request commitment, workflow, commit and reconciliation.
+  `admit(&intent, reservation)` is provisional. On any failure roll back;
+  after an uncertain commit inspect the exact operation, never send again.
+  Use [shared transitions](../../crates/aw-store-api/src/transition.rs)
+  directly with other native records under the same lock or CAS.
+
 ## Open a local SQLite Store
 
 `SessionStore::open` takes `owner.lock` exclusively. It initializes a fresh
-Store from [schema.sql](../../crates/aw-store/schema.sql) or reopens a Store
+Store from [schema.sql](../../crates/aw-store-sqlite/schema.sql) or reopens a Store
 with AW's unchanged `application_id` and `user_version = 81`. All older
 schemas are refused, not migrated. Preserve the old State and supply a new
 private directory to start fresh.
@@ -320,7 +452,7 @@ evidence. Never infer human origin from the role, principal or text.
 ```rust,ignore
 let source = Source::new(Origin::Automation).with_tags(["plugin:ralph".into()])?;
 let request = options.generate("continue").using(&selection);
-agent.generate_from(source, request, cancel, observe).await?;
+agent.generate_from(source, request).cancel_on(&stop).on_event(observe).await?;
 let history = agent.input_history();
 let prompts = history.recall(agent.turns(), View::UserMessages, 128);
 for input in history.select(agent.turns(), View::Tag("plugin:ralph")) {
@@ -353,6 +485,247 @@ for input in history.select(agent.turns(), View::Tag("plugin:ralph")) {
   the Agent. Check `Turn::same_inputs` before using positions in an existing
   transcript. [Browser search](BROWSER-WORKSPACE.md#find-and-reuse-a-prompt)
   returns only matching positions and origins, not another transcript.
+
+## Edit and follow a native submission
+
+Use the SQLite handle that owns the journal, not a second open. Bind
+once, then clone a client before taking an exclusive Turn drive:
+
+```rust
+let session = controller.attach(agent, journal, verify)?
+    .with_inputs(handle.clone())?;
+let inputs = session.inputs();
+let queued = inputs.enqueue(Input::follow_up("Review this"), "review-12").await?;
+let outcome = inputs.wait(&queued).cancel_on(&leave_view).await?;
+```
+
+- The original Host must still claim and drive work. Publication, inspection
+  and waiting never start a driver. Do not wait in the only driving task.
+  `handle.inputs(writer_epoch)?` is the independent Store client. Use
+  `inputs.receipt("review-12").await?` to recover the original submission
+  after reconnecting. References don't cross client bindings.
+- `stage`, `drafts`, `read`, `edit` and `enqueue_draft` use plan revisions.
+  `enqueue` combines a keyed Add and exact Send; interruption can leave
+  an unsent draft. Reuse the same key and content. Only native singleton
+  self-authored untargeted text can be published here. Targeted controls
+  require the live receiver. Unsupported parts fail before staging.
+- `stage_at` and `move_draft` use `Placement::Before(&anchor)` or
+  `Placement::After(&anchor)` in the observed plan. Use `set_intent`,
+  `remove_draft` or a single `change_draft` to combine text, intent and
+  ordering edits. Changing a draft is not retargeting a published Send.
+- `list().await?.pending()` shows editable rows, not implicit selection.
+  `move_before`, `move_after`, `replace` and `remove` require observed
+  Queue revisions; refresh after a conflict. `edit_queue` applies an
+  ordered batch atomically, one change per subject. `hold(&queue)` and
+  `resume(&queue)` compare the observed Agent revision. Neither starts
+  work nor overrides a separate pause. `pull` saves the selected
+  draft. `pull_head` also requires it to be the actual eligible head at
+  commit. Repeating the observed ID and revision looks up its draft,
+  never the next item. No blind or empty pop receipt in v81.
+- For a caller key use `pull_keyed(&item, key)` or
+  `pull_next(&observed_queue, key)`. Recover a lost response with
+  `pulled_draft(key)`; refresh the plan before editing a stale result.
+  `recover_unstarted(&submission)` requires proof of no Run under the
+  prior owner's fence. It cannot recover a possibly dispatched request.
+- `status` and `wait` follow the exact content across moves. Even an
+  equal-text replacement supersedes the original. Cancellation detaches
+  the wait only. Check `Status::Settled` for status, attachment and
+  dispatch evidence; `Inspection` never authorizes a retry.
+
+## Gate an action and observe its result
+
+```rust
+use aw_agent_core::{hooks::{model, tool, turn}, Hooks};
+
+let handlers = Hooks::new()
+    .before(model::prepare(), |cx, attempt| {
+        check_account(&attempt.identity)?;
+        Ok(cx.next())
+    })
+    .before(tool::call().writes(), |cx, proposal| {
+        Ok(if protected(proposal)? { cx.deny() } else { cx.next() })
+    })
+    .on(tool::finished(), show_receipt)
+    .on(turn::finished(), show_disposition);
+
+let mut agent = Agent::builder().provider(selection).hooks(handlers)?.build()?;
+```
+
+Alternatively use `controller.with_hooks(handlers)?.attach(agent, journal, verify)?`.
+Install a single ordered set. Trusted native gates must be short and
+nonblocking. `next()` continues checks, never grants an effect. A required
+decision error or panic refuses the candidate. Observers are synchronous
+and infallible at the interface; panics cannot roll back facts.
+
+- `turn::start()`, `input::admit()`, `context::prepare()`, `step::decide()`,
+  `tool::call()` and `tool::result()` use the native Hook chain. Only an
+  authenticated managed continuation port can defer. A system prefix is
+  bounded, a revision still requires host authorization, and `project`
+  changes only the model view after the Tool receipt.
+- `model::prepare()`: invocation metadata before each Agent admission,
+  including a proven non-dispatch retry. Not a network-send notification.
+  `model::admitted()` reports Agent admission; `model::finished()` observes
+  an attempt receipt, not billing confirmation. Gate selection changes
+  with `model::switch()` and discrete input descriptors with `media::transmit()`.
+- `approval::request()`, `child::start()`, `child::accept()` and
+  `context::compact()` gate their respective native operations. Use
+  `tool::batch_finished()` for one completed proposal group, not each
+  internal read wave. These selectors do not enroll a remote approval
+  service or authorize an external command.
+- `before(turn::finish(), ...)`: direct, in-memory text only, without Tools,
+  compaction, frozen harness, delegated or resident execution. Withholds
+  previews and broadcast deltas; only an accepted answer is released.
+  A refusal, failed review or Stop retains factual usage, not candidate
+  text. Incompatible paths refuse rather than bypass review.
+
+## Review one private action
+
+Use an explicitly enrolled SQLite policy owner. Construct
+`approvals::Action::new(effective_call, consequence)?` and commit its
+`request_sha256()?` in the ordinary local Ask. Keep the issuer and live
+wait with the executor, not the reviewer:
+
+```rust
+let reviews = handle.reviews(writer_epoch)?;
+let session = controller.attach(agent, journal, verify)?
+    .with_approvals(reviews.clone())?;
+let approvals = session.approvals();
+
+// Original executor, after committing the exact Ask:
+let waiting = reviews.present(original.clone(), action, &stop, check_grant).await?;
+
+// Authenticated view, independent of the Agent borrow:
+let page = approvals.pending().await?;
+let request = selected_request(page.items())?;
+let receipt = approvals.decide(request, decision, request.decision_key()).await?;
+```
+
+Choose `ApprovalDecision::ApproveOnce` or `Deny` explicitly. Keep the displayed
+reference for `approvals.receipt(request).await?` after a lost response.
+An opposite vote, another binding or a closed pending request fails.
+The key identifies the original vote; the reviewer cannot mint another.
+Dropping `waiting` retires the display, not the durable admission.
+
+The executor checks `waiting.wait().await?`, revalidates Stop, live grants
+and the exact effective action, then uses the original
+`policy_admission_consume_approval_once` under its existing authority
+boundary. A vote is not dispatch. Recovery reads the original policy
+fact; no new display or execution on restart. Browser, remote and
+provider approval identities are not interchangeable with this channel.
+
+## Offer a specialist
+
+Use an explicit public description. A direct specialist gets a fresh
+conversation on each call, not the reviewer's previous messages or event
+subscribers. Only its released text (or your typed projection) goes to
+the parent model. Use the same live provider selection on both sides.
+
+```rust
+let reviewer = Agent::builder()
+    .provider(selection.clone())
+    .instructions("Review correctness. Report concrete problems.")
+    .build()?;
+let review = reviewer.as_tool("review", "Review one change")?;
+
+let mut policy = ToolPolicy::default();
+policy.permit_host(selection.identity().actor.clone(), "review", &ToolEffect::Process)?;
+let mut parent = Agent::builder()
+    .provider(selection.clone())
+    .tool_policy(policy)
+    .tool(review)
+    .build()?;
+let turn = parent.prompt("Check this diff").await?;
+for child in turn.delegations() {
+    inspect(child);
+}
+```
+
+- For a common task schema, filter before offering:
+  `Agents::new().insert(review)?.select(&["review"])?.as_tool()?`.
+  Grant the resulting `delegate` Process, not a catalog member's name.
+  For individual signatures use named Tools. Registration alone grants nothing.
+- `ranked(&allowed, limit, score)` scores only authorized metadata.
+  `search_tool(&allowed, name, description, limit)` offers a separate
+  metadata Read. Neither grants dispatch. Use `agent.subscribe_delegations()`
+  for best-effort progress. Match the root Turn and slot to the returned
+  delegation; an invocation event alone proves neither send nor settlement.
+- With `typed`, use `.input(|q: Query| Ok(Input::follow_up(q.change)))?`
+  and `.schema(&contract).project(|r: &Review| ToolOutput::text(&r.summary))?`.
+  The mapper sees the effective arguments once. A failed projection never
+  justifies repeating the original work.
+- Local definitions support nested specialists and explicitly reusable
+  trusted function Reads. The parent and each subtree retain their own
+  attempt and call ceilings. The maximum local depth is four. No journal,
+  private Tool lease, delegated provider or managed Actor in this profile.
+- `Turn::delegations()` is live host evidence, not a second durable history.
+  Follow parent indexes, not call IDs alone. An unsettled attempt has unknown
+  dispatch and cost. Do not infer zero usage from a missing receipt.
+  [Executable examples](../../crates/aw-agent-core/tests/specialists.rs).
+
+### Choose a worker
+
+Use the Host's `Child` offers and exact grant generation. Prepare a
+distinct child Session. Bind the parent to its actual group, then call
+`parent_group.place(&parent, &child, &target_group, review, generation)?`.
+The short `generation` callback returns the current authorized generation
+or an error. Install the resulting single-use Tool under the parent's
+explicit Process grant. Opt the worker image into `resident::WithSpecialists`.
+
+`WithParent` reserves another lane of that same group. `Own` uses the
+selected private group; `Shared` uses the authorized group. A wrong or
+full group fails before execution. No listener fallback. This binding
+supports a fresh model-only reviewer, plain task input and an in-memory
+parent. The owner controls requests, receipts and result projection.
+[Worker example](../../crates/aw-host/tests/component_workers.rs).
+
+### Continue a private child
+
+The Host binds the original creation and one observed revision. Use a
+trusted `CallContext` with the current Project writer epoch. Select on
+the host Store lane. Save both operation keys before submission.
+
+```rust
+let agents = service.agents();
+let reviewer = agents.collaborator(&context, &creation_key, runtime.clone())?;
+let submit = reviewer.as_tool("review", "Submit a review", &selection, send_key.clone())?;
+// Register on the selected direct parent; explicitly grant Process.
+// Inspect the original delivery, including after a lost response.
+let delivery = agents.child_delivery(&context, &creation_key, &send_key)?;
+```
+
+Alternatively consume the binding directly with
+`reviewer.submit(Input::follow_up(text), send_key).await?`. The worker
+keeps its existing conversation, scheduling, budget and grant checks.
+Use a fresh selection and key for a new request. No automatic resend.
+
+This Tool confirms **submission only**. The parent need not hold an
+execution root waiting for the child. The original host can observe an
+exact journaled Turn separately; check attachment, status, reconciliation,
+dispatch uncertainty and truncation before using a result. A missing
+receipt is not proof of non-dispatch. An edited Input cannot supply the
+original answer. Neither publication nor inspection switches the
+application's foreground recipient.
+
+## Select MCP capabilities independently
+
+```rust
+let docs = aw_mcp::Mcp::http("docs", endpoint)
+    .allow_tools(["lookup"])
+    .allow_prompts(["review"])
+    .allow_resources(["docs://review/result"])
+    .connect().await?;
+docs.tools().install(&mut agent)?;
+let messages = docs.prompts().get("review")?
+    .arg("path", "src/lib.rs")?.resolve().await?;
+let rows = docs.resources().read("docs://review/result").await?;
+```
+
+For stdio use `Mcp::from_options(options)?`. All three handles use one
+selected connection. Host resource reads are not model grants. Read
+only the selected names and URIs. Treat messages as untrusted data with
+their original roles and source. No automatic prompt injection, storage
+or model call. A change invalidates the original selection, not a reason
+to reconnect automatically. [Stdio example](../../crates/aw-mcp/tests/connected.rs).
 
 ## Inspect the current Agent's mailbox
 
@@ -392,8 +765,10 @@ including one tied to a specific Turn. Replay cannot relabel it. Only
 
 - The Session owner can edit, move, pull or discard an eligible unclaimed
   local follow-up with its Queue ID, exact revision, Manage and current
-  writer epoch. `pull_pending_input` returns unsent text only after durable
-  deletion. A move retains the label; an edit replaces the payload and
+  writer epoch. `pull_pending_input` commits retirement and an encrypted
+  staged draft together; `saved_input_draft(id, revision, writer_epoch)`
+  reads the original, unedited draft even after reopening. Both require
+  a private audience. No private composer autosave is implied. A move retains the label; an edit replaces the payload and
   loses the label even for identical text. `discard_pending_input` can also
   retire an unclaimed, unprotected local `Exact` blocker after its Turn
   has passed. This grants no right to read, edit or resubmit its text.
@@ -1723,7 +2098,7 @@ To cancel an admitted private child Turn, select `jobs.cancel` and `--server-con
 
 On graceful owner shutdown, an admitted Turn can finish while an unclaimed sibling stays pending. Reopen the same parent read-only to inspect both receipts. To run the pending original task, enable task-bearing creation and replay its original key and spec. The creation wake can claim the original, unedited Input when normal queue ordering selects it. An independent wake can drain other eligible Inputs. [Stock sibling workflow](../../examples/sdk-client/test_owner_siblings.py)
 
-An ordinary child needs the shared root to be free before its Turn can begin. If the parent Turn holds that root, return from the Turn and observe the child from the SDK or a later Turn. A model-only delegated child can run alongside its parent when the Store verifies the original delegation. An interrupted Run or an unresolved effect still requires inspection. This also applies to an Input already accepted by an earlier binary that failed to start its Turn. [Journal admission](../../crates/aw-store/src/journal.rs) · [Queue driver](../../src/agent_lifecycle/driver.rs)
+An ordinary child needs the shared root to be free before its Turn can begin. If the parent Turn holds that root, return from the Turn and observe the child from the SDK or a later Turn. A model-only delegated child can run alongside its parent when the Store verifies the original delegation. An interrupted Run or an unresolved effect still requires inspection. This also applies to an Input already accepted by an earlier binary that failed to start its Turn. [Journal admission](../../crates/aw-store-sqlite/src/journal.rs) · [Queue driver](../../src/agent_lifecycle/driver.rs)
 
 ## Try the native Context and Strategy recipes
 
@@ -1895,11 +2270,20 @@ let restored = session.with_session_policy(None)?;
 The Rust source changes below do not change stored Turn, SQLite, JSONL
 or delegated wire formats. Migrate trait implementations and callers together.
 
+- Start with `Agent::builder().model(provider, options)` or
+  `Agent::builder().provider(selection)`. Attach optional callbacks to
+  the request, then await it once: `agent.prompt(text).on_event(report).await?`.
 - Replace `prompt_as` and `prompt_*with_options` with `generate` using
   `Generate::text` or `Generate::new`. Use `.using(&selection)` to pin the
   caller's selection. Trusted hosts use `generate_from` with provenance and
-  explicit selection. Use `.deliver(&mut callback)` for fallible text delivery;
-  the ordinary observer cannot veto acceptance.
+  explicit selection. Use `.on_output(&mut callback)` instead of `.deliver`.
+  Adapt an infallible observer with `|event| { observe(event); Ok(()) }`.
+  Direct and managed calls return `Turn`; use `record()` or `into_record()`
+  for persisted `TurnRecord` (the existing `conversation::Turn` format).
+- Replace the controller's `run_once*` combinations with a bound Session or
+  use `controller.drive(&mut agent, selection, &verify)` inside an existing
+  host's permit. Supply `Some(&selection)` or use `None` only where an
+  authenticated default already applies. Call `run_next()` explicitly.
 - Replace `stream`, `stream_tools` and `invoke*` with one `Provider::invoke`.
   Forward `ModelCall` without rebuilding authority from its context. Recheck
   `call.revalidate()?` after waits and immediately before each send. Direct
@@ -2021,19 +2405,34 @@ detail in the validator. The predicate runs before EOF, not at settlement.
 
 ### Continue or erase under owner custody
 
-- **Opt-in direct journals only.** Implement the [exchange protocol](../plans/shared-agent-apis/CONTINUITY.md#sealed-successor-not-transcript-replay)
-  on the same `TurnJournal`. Use versioned trusted Reads, no automatic retries
-  and an exact provider request projection. Inspect the authorized sealed head
-  and use `agent.continue_exchange(&reference, operation, &selected, cancel, on_event)`.
-  A claim must fence older writers, and `start_invocation` must atomically
-  consume its binding. Never reconstruct a new prompt from a paid prefix.
+```rust
+let mut session = controller.attach(agent, SessionJournal::Attached, verify_input)?;
+let next = session.turn(&selection).cancel_on(&stop).on_event(report).run_next().await?;
+```
+
+- Keep the controller for Stop. Choose `Memory`, `Attached` for an
+  already bound journal, or `Recorded(history, journal)` /
+  `Requests(history, journal)` for a fresh Agent. Only the last variant
+  newly enrolls public request disclosure. A verifier checks the actual
+  claimed Input once. Empty or paused: `Ok(None)`.
+- **Opt-in journals only.** Implement the [exchange protocol](../plans/shared-agent-apis/CONTINUITY.md#sealed-successor-not-transcript-replay)
+  on the same owner. For a full successful group of versioned public Reads,
+  commit the last receipt and checkpoint together. Inspect with
+  `journal.checkpoint(turn_id).await?`. Use
+  `session.turn(&selection).resume(&checkpoint, operation).await?`
+  for the retained abandoned claim, or `agent.turn(&selection).resume(...)`
+  for direct work. No mailbox reconstruction, repeated verification or new
+  Input. A claim must fence older writers. Commit its consumption,
+  `start.managed_admission()` if present, reservation and invocation start
+  atomically at ordinary or request-aware admission.
 - **Enrolled hosts only.** Under quarantine, open
-  `aw_host::service::erasure::Erasures::open(store, authority)` with the
+  `aw_store_api::erasure::Erasures::open(store, authority)` (feature
+  `erasure`; Host supplies the scoped request adapter) with the
   [independent suppression authority](../plans/shared-agent-apis/CONTINUITY.md#required-host-boundary).
   Inspect one canonical Session root, begin with that comparison and a stable
   `OperationKey`, and use `status` and bounded `advance` under fresh authority.
   `Fenced` is not `Complete`. Missing suppression must prevent opening.
-- Neither protocol is enabled on stock SQLite, Actor, worker or restored
+- Neither protocol is enabled on stock SQLite, JSONL, PostgreSQL, worker or restored
   Sessions. No wire operation, State migration or authority to activate a copy.
 
 ### Override one request
@@ -2049,7 +2448,7 @@ let request = RequestOptions { max_tokens: Some(768), ..Default::default() };
 let contract = session.resolve_request("writer", &request)?;
 let sources = session.explain_request("writer", &request)?;
 let request = Generate::text("Review the diff").settings(request);
-let result = agent.generate(request, std::future::pending(), |_| {}).await?;
+let result = agent.generate(request).await?;
 ```
 
 - Request settings: `max_tokens`, `temperature`, `reasoning_effort`,
@@ -4451,7 +4850,7 @@ Phase 11 preserved the then-current headless Agent/provider/tool/journal archite
 
 Standalone SummaryExecutor registrations now obey the same extension name/count/uniqueness rules as AgentBuilder. Invalid/duplicate names that previously slipped through the standalone path now fail at construction. Compiled hooks/providers/journals remain trusted code, not a sandbox; denying output cannot undo external effects.
 
-No SQLite, HTTP, filesystem, IPC, browser, new model loop or credentials are added to aw-agent-core. The new validation/CI utilities are development tooling, not native startup dependencies. Run `cargo test --locked -p aw-agent-core --test hardening` on a real host. [Source-bound acceptance](../plans/TODO-SPEC.md) records precisely which compiler/consumer/fixture steps actually pass.
+No SQLite, HTTP, filesystem, IPC, browser, new model loop or credentials are added to aw-agent-core. The new validation/CI utilities are development tooling, not native startup dependencies. Run `cargo test --locked -p aw-agent-core --test hardening` on a real host. See [SDK verification](../plans/shared-agent-apis/TODO.md#tests-and-verification) for executed checks and limits.
 
 ## Phase 10 / 0.11.0 — summary and ordered-context SDK
 

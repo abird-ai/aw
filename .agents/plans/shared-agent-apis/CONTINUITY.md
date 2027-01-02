@@ -3,10 +3,16 @@
 [Shared Agent APIs](README.md#settlement-and-lifecycle) · [Work and checks](TODO.md#current-work) · [Restore hold](../restored-state-authority/TODO.md)
 
 **SDK mechanisms implemented; production holds remain.** [Direct exchange](../../../crates/aw-agent-core/src/agent/exchange.rs)
-and [enrolled erasure](../../../crates/aw-host/src/service/erasure.rs) are
+and [enrolled erasure](../../../crates/aw-store-api/src/erasure.rs) are
 opt-in Rust ports, not wire operations. Stock journals do not opt in;
 SQLite v81 cannot establish an independent restore barrier. No migration,
 automatic requeue, ownership transfer or restored-State activation.
+
+The [managed Session](SESSIONS.md) and direct Agent share one Read
+checkpoint cut. A managed recovery needs the same retained Actor claim;
+a new Runtime cannot infer it from a journal. No production backend is
+enrolled. Selecting a [backend](STORAGE.md#backend-profiles) cannot supply
+the independent suppression authority or authorize resumption.
 
 ## Ownership
 
@@ -45,15 +51,15 @@ fn exchanges(&self) -> Option<&dyn ExchangeJournal> { None }
 pub trait ExchangeJournal: Send + Sync {
     fn head(&self, turn: u64) -> Result<[u8; 32]>;
     fn inspect(&self, turn: u64) -> JournalFuture<'_, ExchangeStatus>;
-    fn seal<'a>(&'a self, next: Successor<'a>) -> JournalFuture<'a, ExchangeBinding>;
-    fn claim<'a>(&'a self, expected: &'a ExchangeRef, operation: &'a str)
+    fn complete<'a>(&'a self, group: CompletedReads<'a>) -> JournalFuture<'a, ExchangeBinding>;
+    fn claim<'a>(&'a self, expected: &'a Checkpoint, operation: &'a str)
         -> JournalFuture<'a, ClaimedExchange>;
     fn revalidate(&self, binding: &ExchangeBinding) -> Result<()>;
 }
 
 pub enum ExchangeStatus {
     Unavailable,
-    Sealed(ExchangeRef),
+    Sealed(Checkpoint),
     Claimed,
     Advanced,
     Reconcile,
@@ -63,38 +69,31 @@ impl InvocationStart {
     pub fn exchange(&self) -> Option<&ExchangeBinding>;
 }
 impl ExchangeBinding {
-    pub fn reference(&self) -> &ExchangeRef;
+    pub fn reference(&self) -> &Checkpoint;
 }
 
-// Explicit owner entry for an Agent already bound to its journal.
-impl Agent {
-    pub async fn continue_exchange<F>(
-        &mut self, expected: &ExchangeRef, operation: &str,
-        selected: &ProviderSelection, cancel: CancellationToken, on_event: F,
-    ) -> Result<Turn>
-    where F: FnMut(&AgentEvent) -> Result<()> + Send;
-}
+// After authorization and original-writer fencing:
+let checkpoint = journal.checkpoint(turn_id).await?;
+let turn = session.turn(&selected).cancel_on(&stop)
+    .on_event(report).resume(&checkpoint, operation).await?;
 ```
 
 - `inspect` returns a bounded, authorized comparison, not messages or a
-  resume token. `ExchangeRef` identifies the exact immutable seal and head
+  resume token. `Checkpoint` identifies the exact immutable seal and head
   revision. The operation is the owner's stable **resume** intent, not a
   model request key. `head` binds the immutable original Run, receipts,
   funding, branch and deadline; it is not the replacement writer epoch.
   `revalidate` checks consumed admission before dispatch and on revalidation.
 - The [journal extension](../../../crates/aw-agent-core/src/journal/exchange.rs)
-  supports a scoped direct Agent, versioned trusted host Reads, a plain text
-  Turn, public history, one attempt per round and zero automatic retries.
-  `RoundPolicy` can narrow the offer. No Actor, resident, approval,
-  delegation, Hook, context program, compaction or retry projection capture.
-  Actor continuation would require the original controller writer/claim
-  gate; there is no direct fallback.
-- `Successor<'a>` is a borrowed view of the next `ModelRequest`, original
-  scope, identity, Turn, next round/ordinal, current declaration evidence,
-  completed group and remaining limits. It is **not** a `ModelCall`.
-  The journal calls `next.verify(entries)?` on its own records before sealing. Use the same deterministic
-  request projection as the provider. An adapter unable to compare the
-  precise successor cannot opt in. Never infer equality from `model` alone.
+  supports a scoped direct Agent or an abandoned managed claim, versioned
+  trusted host Reads, public text, fixed declarations and one attempt per
+  round. No dynamic round policy, resident, approval, delegation, Hook,
+  context program, compaction or retry projection capture. Actor continuation
+  requires the exact original segment and matching writer/claim gate.
+- `CompletedReads` borrows the verified prefix, not a future model request.
+  Append `group.receipt()?` inside the transaction, verify the resulting
+  entries via `group.verify(&entries)?`, and commit the binding with that
+  receipt. A backend unable to prove those facts cannot enroll.
 - `ClaimedExchange` is an owned, non-clonable snapshot returned only by the
   trusted journal. `ClaimedExchange::new(binding, prefix, source, deadline,
   entries)` checks the bounded original receipts. Supply the remaining
@@ -133,14 +132,11 @@ records remain available and authorized.
 
 ### One drive path
 
-1. **Live.** Append Assistant, Tool intents and receipts in normal order.
-   At `ReadyModel` after the final receipt, perform the normal authority and
-   offer checks. Before admitting the next invocation, call `seal` on the
-   opted-in journal. Verify or reuse a successor already retained by the
-   host. A lost seal acknowledgement is resolved by lookup. Do not seal a
-   prefix discovered opportunistically on restart. The live owner retains
-   its original claim. `seal` returns that owner's live binding, not a
-   second claim. A recovered binding can come only from `claim`.
+1. **Live.** Record Assistant, Tool intents and receipts in normal order.
+   At the last successful Read in the whole batch, `complete` commits the
+   verified group and final receipt together. Return the live binding,
+   not a second claim. No offer preparation or model send at this cut.
+   Recover a lost acknowledgement by lookup, not by scanning history.
 2. **Interrupted.** Pause. Require explicit host authorization to continue,
    the same current head and a revalidated caller, parent, selection, source,
    registrations, disclosures and remaining budget. `claim` atomically
@@ -161,7 +157,8 @@ records remain available and authorized.
 4. **Consume.** The live and recovered paths join the existing
    [driver](../../../crates/aw-agent-core/src/agent/drive.rs) before the
    next invocation. Core attaches the seal and live or recovered claim to
-   `InvocationStart`. `start_invocation` compares and consumes it **in the
+   `InvocationStart`. Record `managed_admission()` when present. Ordinary
+   or request-aware admission compares and consumes it **in the
    same transaction** as ordinal admission, request comparison and budget
    reservation. Do not convert a delegated allocation into a direct one.
    No `commit_claim()` after sending. Revalidate `ModelCall` and external
@@ -198,17 +195,17 @@ prove independent suppression across restore and control every covered
 disclosure path. Never claim physical destruction of external copies.
 
 ```rust
-// aw_host::service::erasure, with the service feature
+// aw_store_api::erasure, with the erasure feature
 impl<'a> Erasures<'a> {
     pub fn open(store: &'a dyn ErasureStore, authority: &'a dyn ErasureAuthority)
         -> Result<Self>;
-    pub fn inspect<'c>(&self, ctx: impl Into<ScopedCall<'c>>, root: &str)
+    pub fn inspect(&self, ctx: impl ErasureRequest, root: &str)
         -> Result<ErasureTarget>;
-    pub fn begin<'c>(&self, ctx: impl Into<ScopedCall<'c>>,
+    pub fn begin(&self, ctx: impl ErasureRequest,
         key: &OperationKey, expected: &ErasureTarget) -> Result<ErasureStatus>;
-    pub fn status<'c>(&self, ctx: impl Into<ScopedCall<'c>>,
+    pub fn status(&self, ctx: impl ErasureRequest,
         key: &OperationKey) -> Result<ErasureStatus>;
-    pub fn advance<'c>(&self, ctx: impl Into<ScopedCall<'c>>,
+    pub fn advance(&self, ctx: impl ErasureRequest,
         key: &OperationKey, max_items: NonZeroUsize) -> Result<ErasureStatus>;
 }
 
@@ -257,7 +254,7 @@ pub trait ErasureAuthority: Send + Sync {
     fn enroll(&self, store: StoreIdentity, high_water: u64) -> Result<()>;
     fn lookup(&self, store: StoreIdentity, origin: ErasureOrigin,
         key: &OperationKey) -> Result<Option<Barrier>>;
-    fn prepare(&self, store: StoreIdentity, caller: CallContext<'_>,
+    fn prepare(&self, store: StoreIdentity, caller: Maintenance<'_>,
         intent: &ErasureIntent) -> Result<Barrier>;
     fn confirm(&self, store: StoreIdentity, barrier: &Barrier, fence: &TreeFence)
         -> Result<()>;
@@ -339,7 +336,7 @@ pub trait ErasureAuthority: Send + Sync {
 - [Read waves](../../../crates/aw-agent-core/tests/parallel_read_waves.rs):
   live and claimed two-Read Turns, stale live owner, cancellation, lost
   admission acknowledgement, incomplete receipts and revoked Read access.
-- [Erasure owners](../../../crates/aw-host/src/service/erasure/tests.rs):
+- [Erasure owners](../../../crates/aw-store-api/src/erasure/tests.rs):
   independent in-memory log and images, stale writer, lost prepare/confirm,
   active reader, interrupted cleanup, older backup, authority outage,
   shared link, owned child, settlement and redacted keyed result.

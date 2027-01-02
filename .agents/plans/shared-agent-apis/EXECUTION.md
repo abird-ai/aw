@@ -205,8 +205,9 @@ It *does* share memory and fate, so require explicit trust to co-locate.
 ## Bind once, then use the same Agent
 
 Placement is decided **before constructing** the Agent, never by swapping
-an executor on a live Agent. Keep `Agent::builder(...).tool(...).build()?`
-and ordinary borrowed `Generate` unchanged. No worker dependencies in
+an executor on a live Agent. Keep placement out of
+`Agent::builder().provider(selection).tool(...).build()?` and borrowed
+`Generate` requests. No worker dependencies in
 `aw-agent-kernel`, `aw-embedded` or the direct Agent API.
 
 ```rust
@@ -223,7 +224,7 @@ session.retire().await?;
   Retiring a member releases its lease, not its group. Drop requests stop;
   only confirmed quiescence releases custody.
 - Keep [Actor admission](../../../crates/aw-agent-core/src/control.rs)
-  and the claim guard in the owner. Split `run_once_inner` at the gated prompt:
+  and the claim guard in the owner. In `run_claim`, preserve the gated prompt:
   verify the Input and Agent binding, drive `prompt_with_step_gate` on the
   resident Agent with its original authority segment and scope, then finish
   only the matching claim. Do not send claimed work through ungated
@@ -425,7 +426,7 @@ let plan = Execution::local()
    worker interrupts all its dispatched calls, not unrelated Turns. Fail
    unstarted requests without inventing receipts. The owner keeps listeners,
    pairing, pending Inputs and unrelated workers alive.
-3. Reuse the [Store receipt projection](../../../crates/aw-store/src/journal.rs)
+3. Reuse the [Store receipt projection](../../../crates/aw-store-sqlite/src/journal.rs)
    for **one** original Run, not global startup recovery. Verify owner process
    and generation, writer epoch, Session, branch, Run, Turn and original Input
    in the transaction. Preserve paid results and usage. If settled, only finish

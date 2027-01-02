@@ -541,9 +541,12 @@ Enter Input commands on one line. Receipts appear outside model history.
   settlement without returning a draft or running anything. Only a verified
   answer or a proven failure before provider dispatch qualifies. The latter
   stays unanswered in history. Inspect uncertain outcomes instead.
-- **Pull and recover** require an otherwise empty composer and recovery
-  buffer. Both return the actual text **unsent** after commit, not a saved
-  draft. If you type while waiting, your newer draft stays in place. Clear
+- **Pull and recover by ID** require a private audience, an empty composer
+  and an empty recovery buffer. Both save an encrypted, unsent Agent draft
+  in the same commit. After a lost reply, `/pending saved ID REV` uses
+  the original Queue ID and revision. The [staged copy](CLI.md#edit-staged-agent-inputs)
+  is separate from local edits; check it before sending other drafts.
+  If you type while waiting, your newer draft stays in place. Clear
   it, then choose **F1 → Recover Rejected or Pulled Draft**. This restores
   the local copy without reading the Queue again. The composer automatically
   quotes a leading slash as `//` to prevent command execution. Ordinary

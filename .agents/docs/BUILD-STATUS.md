@@ -20,7 +20,7 @@ The architecture and security contracts remain in the live [State](STATE.md), [D
 
 Native and cross packages share the Cargo fileset in
 [`nix/source.nix`](../../nix/source.nix): workspace sources, tests, fixtures and
-[`crates/aw-store/schema.sql`](../../crates/aw-store/schema.sql) for fresh SQLite
+[`crates/aw-store-sqlite/schema.sql`](../../crates/aw-store-sqlite/schema.sql) for fresh SQLite
 v81 databases; committed `web/dist`; legacy assets still embedded by Rust; and
 the JSX, CSS and `package.json` read by Rust tests. The fileset prunes caches even
 when imported directly from a local tree. Cargo gets `.cargo/config.toml`, not

@@ -2,7 +2,7 @@
 
 Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 
-[Design and API boundaries](README.md) · [Provider work](../provider-contracts-2026-12-20/TODO.md#remaining-work)
+[Caller journey](README.md#ask-show-interrupt-return) · [Design and API boundaries](README.md) · [Provider work](../provider-contracts-2026-12-20/TODO.md#remaining-work)
 
 ## Committed
 
@@ -37,6 +37,19 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   Preserve reported usage without clearing uncertain sends. Reject duplicate
   JSONL settlements. Correct discovery continuation and bounded MCP output.
 
+### `8c3ff7b6` — managed Sessions and selectable Stores
+
+- [x] Ported Agents, owners, adapters and examples to one Turn API.
+  Bound native Inputs, approvals, lifecycle gates, specialists and finite
+  timed media to existing authority. Extracted SQLite and added optional
+  backend profiles without changing stored or wire formats.
+  [Host migration](../../docs/SDK.md#port-a-rust-host).
+
+### `cbc8761f` — independent MCP selections
+
+- [x] Separated Tool installation, prompt resolution and resource reads
+  on one selected peer. Recheck the original offer on use.
+
 ## Current work
 
 - [x] **[Admitted text](README.md#selection-on-admitted-text).** Share
@@ -46,6 +59,216 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
 - [ ] **Held: production continuation and erasure.** Require
   approved owner, claim, retirement and restore guarantees. No new replay
   or transfer.
+
+### Caller API
+
+[Proposed Rust](AUTHORING.md) · [Pi, Goose, Rig and OpenAI](AUTHORING.md#what-the-other-libraries-teach-us) · [Checks](#caller-checks)
+
+- [x] Design review at `6af45d4c`: compared direct use, typed Tools,
+  submission identity, specialist calls, human review and live assistance.
+  Distinguished Skydive product behavior from public developer APIs.
+  No runtime, performance or parity claim.
+- [x] **One coordinated Rust migration.** Use one awaitable prompt or
+  ordered request, optional borrowed callbacks and one accepted-part
+  Turn view. Port direct, managed and trusted callers together. Preserve
+  fallible events, attribution, usage and existing serialized records.
+- [x] **Thin typed adapters.** Compile a checked answer contract once;
+  use it in direct and supported managed requests. Map a Rust function
+  and a typed specialist through the same validation, Tool dispatch and
+  release policies. Keep derive and remote dependencies optional.
+- [x] **Bound clients.** Attach scoped Inputs and approvals once. Take
+  the private watcher before the Session drive. No ambient discovery.
+- [ ] **Remaining bindings.** Qualify reusable component factories and
+  additional delivery owners. Keep these off the standalone path.
+
+### Managed Sessions
+
+[Target API and migration boundary](SESSIONS.md) · [Acceptance checks](#managed-session-checks)
+
+- [x] Design: one bound Session, two Turn entries, one journal owner.
+  Rust source breaks are intentional; durable and wire changes are not.
+- [x] **Execution and recovery — one coordinated change.** Replace the
+  `run_once*` family with `attach`, borrowed Turn configuration, `run_next`
+  and explicit `resume`. Port the Actor owner and child callers first.
+  Keep independent controls and the original claim and step gates.
+- [x] In that change, commit the checkpoint with the final eligible Read
+  receipt. Compose request-aware admission with exclusive claim consumption
+  and reservation. Share the fold and driver with direct journals. Migrate
+  adapters, examples and SDK guidance; remove superseded entry points.
+- [x] Extract backend-neutral erasure without Host or SQLite dependencies.
+- [ ] **Storage — independent.** Implement and qualify the Store adapter and
+  independent suppression authority under separate backend approval.
+- [ ] **Consumer adoption — separate owner.** Demonstrate a smaller
+  controller integration with the application's Store, resume authority and
+  child accounting. Retire duplicate execution logic only after equivalence.
+  No implicit downstream migration or transfer of Session ownership.
+
+### Durable Inputs
+
+[API and lifecycle](INPUTS.md) · [Migration](INPUTS.md#migration-boundary) · [Acceptance checks](#durable-input-checks)
+
+- [x] Design: one scoped Inputs handle, editable ordered content and
+  a durable pending-to-draft transfer.
+- [x] **SQLite private text.** Bind the current local writer, journal and
+  managed client. Use existing keyed Add/Send, revisioned edits, atomic
+  pending batches, hold and release, witnessed status and cancellable wait.
+  Save an encrypted unsent Agent draft on native pull or proven pre-Run
+  recovery. Recheck an observed head under the writer. No implicit driver.
+  See [SDK](../../docs/SDK.md#edit-and-follow-a-native-submission).
+- [x] **Draft operations.** Anchored stage/move, combined intent and text
+  edits, keyed delete, selected and observed-head pull, lost-response
+  lookup and fenced pre-Run recovery. The terminal can reopen a transfer
+  with `/pending saved ID REV`.
+- [ ] **Remaining handoffs.** Extend the [managed binding](#managed-sessions)
+  and exact claim-at-Begin checks beyond private native Followups. Cover
+  changing the intent of a pending delivery against admission and live
+  steering, with no retargeting of claimed work.
+- [ ] **Empty selection.** A key can recover a transferred revision.
+  No unobserved pop or durable empty outcome until its owner can record
+  one without losing the original delivery. Keep autosave separate.
+- [ ] **Ordered content.** Reuse [model parts](../provider-contracts-2026-12-20/MULTIMODAL.md#small-rust-surface)
+  and existing private media custody. Bind immutable attachments to each
+  revision; cover authorization, quota, cleanup, suppression and restore.
+  Qualify queued media first. Gate files, typed data and same-Turn media
+  independently on complete support; no text-only fallback.
+- [ ] **[Exact delivery](INPUTS.md#wait-for-my-submission).** Add
+  keyed status and cancellable wait over committed dispositions. Share
+  the correlation path with child, live and store-only readers. Separate
+  content replacement from order-only revisions.
+- [ ] **Callers and backends.** Port SDK, terminal, browser and remote
+  adapters to the same operations. Distinguish admission Hold, Stop,
+  checkpoint resume and delivery reconciliation. Preserve existing
+  formats, negotiation and receipts. Qualify each [backend target](INPUTS.md#backend-targets)
+  under the storage rollout; require separate format and consumer approval.
+
+### Live multimodal
+
+[Conversation design](REALTIME.md) · [Delivery order](REALTIME.md#delivery-order) · [Checks](#realtime-checks)
+
+- [x] Design: simultaneous tracks, ordered parts, one bounded take per
+  submission, explicit recording and one Session driver. No live support
+  or device-policy change implied.
+- [x] **Finite in-memory binding.** Optional `realtime`: explicitly
+  authorized tracks and provider, bounded encoded segments, ordered
+  references, timed points and a manual cut. One immediate Runtime
+  claim or refusal. Return accepted parts to the caller. Private scoped
+  watch over existing wake and Agent events, with gaps on stale cursors.
+- [ ] **Device and saved boundaries.** Bind revocable sources, playout
+  and presentations; verify device timing, exact frame identity and
+  decoded budgets. Save explicitly through qualified attachment custody.
+  Integrate durable Host Event checkpoints without a second event log.
+- [ ] **Composition.** Dictate into an exact draft revision. Save or
+  queue admitted clips. Mix typed content, camera, screen and aligned
+  pointer or typed data. Keep unsupported combinations explicit.
+- [ ] **Conversation.** Drive existing Turns, support manual and
+  hands-free capture, composed speech, dynamic track changes and
+  synchronized interruption. Gate continuous context and native duplex
+  on actual disclosure, usage, Tool custody and settlement evidence.
+- [ ] **[Live tasks and guidance](REALTIME.md#talk-while-work-runs).**
+  Bind task revision, authorized progress, commentary and results. Let
+  an application offer frame-bound guidance without granting control.
+  Keep effectful drivers separate and off without specific qualification.
+- [ ] **Qualification.** Keep hardware, browser permissions, live providers,
+  transport changes, storage formats and deployment independently gated.
+
+### Execution hooks
+
+[Typed registration](HOOKS.md) · [Coverage](HOOKS.md#lifecycle-catalog) · [Checks](#hook-checks)
+
+- [x] Design: one selection surface for typed gates and observation,
+  preserving runtime authority, Next/Defer and factual Event delivery.
+  [Codex and Claude Code comparison](HOOKS.md#reference-crosswalk) is
+  not a claim of implemented parity.
+- [x] Native SDK profile: [Agent decision and release selectors](../../docs/SDK.md#gate-an-action-and-observe-its-result),
+  independent [private local Ask client](../../docs/SDK.md#review-one-private-action),
+  exact display, natural vote key and original one-shot consumption.
+  No automatic enrollment of existing browser or worker approvals.
+- [x] **Native lifecycle.** Add model switch and admission, media
+  descriptors, approval, Tool group completion, specialist review and
+  live compaction selectors. Preserve observer failures without giving
+  observers a veto or a new dispatch path.
+- [ ] **Remaining hook owners.** Project existing Runtime and Event
+  bindings, the physical-send boundary and Host lifecycle. Port actual
+  handlers with exact registration and continuation custody. Reject
+  unsupported required selectors before effects. Never defer Stop.
+- [ ] **[Review pending actions](HOOKS.md#review-pending-actions).**
+  Project authorized requests across nested calls; route each keyed
+  decision to the original service. Preserve live-only boundaries.
+- [ ] **External adapters.** Qualify supervised commands with explicit
+  trust, disclosure, resource and recovery rules. Keep other transports
+  and side-effecting handlers separate until their owners can prove them.
+
+### Agent composition
+
+[Proposed Rust and MCP APIs](COMPOSITION.md) · [Source boundaries](COMPOSITION.md#what-we-have-and-what-we-need) · [Checks](#composition-checks)
+
+- [x] Design: one Agent usable directly, as a Tool or through MCP.
+  Separate reusable configuration from live Session ownership, and
+  execution placement from authority.
+- [x] **[Implemented profiles](COMPOSITION.md#current-implementation).**
+  Fresh direct and typed specialists, named and bounded catalog offers,
+  metadata search, progress, exact grants, local recursion and budgets.
+  Prepared workers support parent, private and authorized shared groups.
+  A private collaborator returns a keyed submission; inspect the same
+  child delivery separately. Connected MCP Tools, prompts and resource
+  reads are independent. No automatic foreground change or new wire.
+- [ ] **Reusable bindings and placement.** Go beyond the current fresh
+  configuration and single-use worker lane: qualify per-incarnation
+  component factories, recursive worker placement and workspace waits.
+  Keep grants, budgets and identity through nesting. Negotiate additions
+  to the existing `agent` schema separately.
+- [ ] **[Handoff](COMPOSITION.md#who-answers-next).** Exercise an
+  application-owned change of recipient and reconcile interrupted
+  delivery without moving the live Session or inventing a second driver.
+- [ ] **MCP integration.** Use existing transports and grants. Compose
+  Tools, prompt resolution, resource reads and approved local skills.
+  Separate consuming remote content from serving an existing Agent.
+  Gate richer media and server prompt publication on explicit support.
+
+### Composable storage
+
+[Design and examples](STORAGE.md) · [Rollout](STORAGE.md#rollout) · [Acceptance checks](#storage-checks)
+
+- [x] Design: first-class SQLite, PostgreSQL and JSONL; standalone,
+  application-owned transaction and bring-your-own-Store paths. No
+  implementation, schema change or downstream adoption implied.
+- [x] **S1 · Ownership.** Review real caller and Host dependencies alongside
+  [managed Sessions](#managed-sessions). Specify who reads, checks, commits
+  and reconciles each fact. Group capabilities by consumer, not by engine.
+  Identify authoritative async checks and native transaction boundaries.
+- [x] **S2 · Extraction.** Move SQLite mechanics to `aw-store-sqlite`; make
+  `aw-store` a thin facade. Migrate existing imports and feature forwarding.
+  Keep the SQLite directory, lock, schema, JSONL records and wire behavior.
+  Retain independent coordinator contracts when reviewing `aw-session`.
+- [x] **Local SDK profile.** Shared transitions, bounded async Session
+  access, scoped listing and exact idle-head forks on SQLite and JSONL.
+  Native borrowed transaction admission on both SQL adapters. PostgreSQL
+  additionally supports single-owner text Sessions on provisioned relations.
+- [ ] **S3 · Remaining owner services.** Qualify final Read receipts,
+  claim consumption, reservations, application-transaction submission
+  and forks under proven schema, writer and application ownership.
+  A backend accepting ordinary Turns has not proven recovery.
+- [ ] **S4 · PostgreSQL.** Extend the `tokio-postgres` profile to forks
+  and workflow-linked submission. Resolve schema and migration approval.
+  Implement the common contract on real PostgreSQL, including scoped pool
+  reuse, concurrent access, fencing and ambiguous commit reconciliation.
+  No claim of full Host support at this stage.
+- [ ] **S5 · Rich services.** Remove concrete SQLite assumptions at actual
+  Host call sites as coordination, identity, budget and child accounting,
+  context, events, maintenance and lifecycle services qualify. Require the
+  supported service before effects. Leave unqualified operations unavailable.
+- [ ] **S6 · Consumers.** Demonstrate both embedded SQL paths and an
+  application-owned journal over existing records. Compare the ownership
+  and integration code removed, not the number of tables adopted.
+  [Platform](STORAGE.md#abird-platform) keeps its own S1 decision; any
+  Platform/Z change requires separate authorization and qualification.
+- [ ] **S7 · Distribution.** Separate capabilities from backend features.
+  After qualification include all three in Full, SQLite selected locally;
+  keep independent SDK features and minimal and stateless builds. Review CLI
+  spelling, compatibility, startup failures, help and operator guidance.
+- [ ] **Held independently.** Durable format and schema changes require
+  explicit approval. No implicit migration, recovery enrollment, erasure,
+  [restored-State activation](../restored-state-authority/TODO.md) or release.
 
 ### Consumer APIs
 
@@ -139,6 +362,288 @@ Base: `8cfbbb30fab41ffc42c2a87385ca71b7d8ba5e21`
   providers, release performance, production load or deployment qualification.
 
 ## Tests and verification
+
+### Shared SDK checkpoint
+
+A1 Linux, combined source through `cbc8761f`. Suites overlap. Cargo ran
+locked and offline. No hardware capture, live provider or deployment.
+
+- [x] [Shared gate](../../docs/BUILD-STATUS.md#validate-the-current-candidate):
+  `bash scripts/bootstrap.sh`, `cargo fmt --all -- --check`,
+  `python3 tests/release_output.test.py` (8) and the six listed
+  `node --test` suites (206) passed.
+- [x] `cargo test --workspace --locked --offline --no-fail-fast`:
+  3,676 passed, 27 ignored, 0 failed. Both process suites
+  (`session_residency`, `component_workers`) passed separately from
+  the libtest count.
+- [x] `cargo test -p aw-agent-core --all-features`: 393 passed, 1 ignored,
+  including the finite take, typed specialists and lifecycle gates.
+- [x] `cargo clippy --workspace --all-targets --no-deps -- -D warnings`
+  and all-feature Core and Store Clippy passed. Rechecked all-feature
+  Core after the final capture and observer edits.
+- [x] `cargo check --no-default-features`: `aw-agent-kernel`, `aw-embedded`
+  with `alloc`, `aw-cli` stateless and `minimal`. Checked `aw-store` with
+  no features and each of `sqlite`, `jsonl`, `postgres`, `erasure` alone;
+  `cargo tree -e normal` excluded unselected engines and SQL clients.
+- [x] `cargo test -p aw-store --all-features --test local --test admission`:
+  2 passed, 1 ignored. SQLite and JSONL scoped forks, original receipts,
+  independent advancement and stale-head rejection. No new PostgreSQL run;
+  [earlier fixture and limits](#storage-checks).
+- [x] `cargo test -p aw-agent-core --no-default-features --test authoring
+  --test generation --test specialists`: 14 passed.
+- [x] `cargo test -p aw-mcp --test connected -- --ignored`: one local Node
+  stdio peer passed, including list invalidation and exact resource reads.
+
+### Caller checks
+
+- [ ] **Public Rust examples first.** Use [one connected review](AUTHORING.md#follow-one-review-through-the-library)
+  as the caller's test. Port one small external-style
+  example from plain text to ordered media, cancellation and preview
+  without changing the final-result handling. Exercise direct, managed
+  and trusted entry points. No private imports, CLI, database, HTTP,
+  schema derivation or media dependencies on the text-only Core path.
+  Port a combined fallible callback; assert ordered events, one copy of
+  each permitted delta and the original error semantics at cancellation.
+- [ ] **Keep the common path cheap.** Compare the same in-memory
+  provider and Tool workload before and after migration: allocations,
+  first released delta and total drive time with observation off and on.
+  Check one invocation, no hidden background task and no per-token
+  allocations introduced by the facade. Record actual results before
+  claiming a performance improvement.
+- [ ] **One typed review, several callers.** Use the same closed schema
+  and public projection directly and under a specialist. Check a refusal,
+  unsupported codec, mixed Tool round, invalid final and local decode
+  mismatch. Preserve actual charges, no automatic retry, and no leak of
+  the private field or system instructions. Exercise the optional-feature
+  boundary with the existing reduced builds. Show that registration
+  alone grants nothing and an MCP Tool cannot acquire host provenance.
+  Follow that same review through [submission wait](#durable-input-checks),
+  [nested approval](#hook-checks) and [guidance without control](#realtime-checks)
+  as each owner becomes available. Reuse these scenarios, not a second suite.
+
+### Managed Session checks
+
+- [x] Local fixtures: direct claim race, cancellation, revocation, lost
+  admission ACK, retained managed Input, two Reads and request-aware
+  successor. No production enrollment.
+
+Reuse these fixtures for the remaining qualification:
+
+- [ ] **One interrupted two-Read Turn.** Extend the
+  [sealed Read](../../../crates/aw-agent-core/tests/parallel_read_waves.rs)
+  and [controller](../../../crates/aw-agent-core/src/control.rs) cases.
+  Cut between Reads, after the checkpoint and around admission. Race claims,
+  lose an ACK, revoke access and Stop. Compare live and resumed IDs, ordered
+  results, remaining allowances and exact prepared send. No repeated Input
+  transition, Tool or payment. Leave the queued follow-up untouched.
+- [ ] **Child.** Cancel or replace the parent across correction, proven
+  capacity retry and interrupted settlement. Count each physical send once,
+  reject stale results and preserve the original authority ceiling.
+- [ ] **Erasure.** Extend the [owner cases](../../../crates/aw-store-api/src/erasure/tests.rs)
+  with two tenants, a child and a shared asset on disposable persistence.
+  Race recovery with deletion, interrupt cleanup and restore an older copy
+  with and without the barrier. No resurrection or lost settlement;
+  preserve the other tenant and quarantine an unprovable restore.
+- [ ] Qualify external adoption against its selected build and real owner,
+  independently of the [local gate](#shared-sdk-checkpoint).
+
+### Durable Input checks
+
+Use existing [Queue tests](../../../crates/aw-store-sqlite/src/actor_queue/tests.rs),
+[owner restart](../../../src/actor_owner.rs), [controller](../../../crates/aw-agent-core/src/control.rs)
+and [composer](../../../src/workspace/ui/drafts.rs) cases. These target
+outcomes are not current qualification.
+
+- [x] Native SQLite Queue and drafts: 13 cases passed, including activated managed
+  client, equal-text replacement versus move, stale batch rollback, lost
+  reply, restart and vault sweep, exact witnessed Run and cancellation.
+  Core/SQLite strict lint and text-only checks passed. No media, blind
+  pop, independent remote authority or other-backend qualification.
+- [ ] **Edit while running.** Queue five prompts, attach different content,
+  move, merge and pull, then hold and reopen. Compare exact saved order,
+  revisions, provenance and part identities. Race a stale batch against a
+  claim: one wins, no partial edits. Hidden or protected work is not a move
+  anchor or a bypass. Stop still works when the queue is full.
+- [ ] **Wait for the right answer.** Interleave two clients. Move,
+  replace, then settle while a waiter disconnects. Resume by the original
+  operation key; distinguish superseded, blocked, applied and settled.
+  Cancelling a wait must not cancel execution or expose another answer.
+- [ ] **Lose the pull response.** Cut before commit, after commit and
+  before the composer receives the draft. Reopen to exactly one pending
+  item or one unsent saved draft with intact attachments. Repeat the same
+  key: never pop the next item or overwrite a newer draft. No dispatch.
+- [ ] **Live delivery.** Race changing intent with Turn completion and
+  cancellation. Lose a steering acknowledgement. Keep the exact boundary
+  and original receipts; no retargeting, repeated work or double charge.
+  Distinguish proven unstarted recovery from a witnessed Run and an
+  unknown effect. Reuse the [checkpoint scenario](#managed-session-checks).
+- [ ] **Content and owners.** Interrupt an upload, revoke access, remove
+  a shared reference and reopen with a missing payload. Check ordered
+  delivery or explicit refusal, no unauthorized disclosure or lost shared
+  bytes. Run across qualified owners with the [storage checks](#storage-checks);
+  verify that reopening or inspecting alone cannot start work.
+
+### Realtime checks
+
+- [x] Design review at `6af45d4c`: checked live media and Hook examples
+  against the current kernel, Agent, provider and Event boundaries.
+  Preserved the seven caller examples for queueing, Turn execution,
+  conversation, dictation, recording, mixed takes and hook selection.
+  Markdown, local links, sample JSON/TOML and scoped whitespace checked
+  locally. Proposed Rust APIs, not compiled or runtime evidence.
+
+- [x] [Finite journey](../../../crates/aw-agent-core/src/control/tests/capture.rs):
+  real Actor and scripted provider, original audio and window clips,
+  pointer and typed text; microphone denial, held mailbox, incomplete
+  interval, stale key, cancellation, watcher gap and silent video answer.
+  This checks normalized input, not the capture device or a live service.
+
+Use bounded synthetic sources and real owners first.
+Keep live provider, device, privacy and latency claims separate.
+
+- [ ] **[One demonstration](README.md#ask-show-interrupt-return).**
+  Carry one shared-window question from capture to answer. Point at a
+  moving object, interleave audio, video, pen, still and typed text.
+  Verify the exact frame, geometry, interval, part order and single claim.
+  Deny screen transmission before the first remote byte, then exercise
+  an authorized take. Interrupt playback, explicitly save a separate draft
+  and reopen it with devices off. Check the same [hook decisions](#hook-checks)
+  and [delivery receipts](#durable-input-checks), not a second test harness.
+  Also submit silent video and get a non-text answer. Reject missing
+  tracks, incompatible combinations or ambiguous timing without substitution.
+- [ ] **Show, guide, act.** On that demonstration, draw a mark without
+  control. With a fake driver, change focus during review, take over
+  mid-batch and finish a superseded delegation late. No stale action,
+  suppressed settlement, duplicate effect or stale success announcement.
+  Reject a route that cannot withhold automatic speech or dispatch.
+- [ ] **Control and latency.** Delay the display and reorder frames under
+  load. Measure capture-to-preview, end-of-take to first released response,
+  synchronization error, interruption-to-silence and peak buffered bytes.
+  Revoke a source and confirm no new frames; fence late data and old IDs.
+  Stop and mute still work during a stalled hook, Tool or saturated link.
+- [ ] **Compose and recover.** Edit while dictating, cancel a partial,
+  lose a save or submit reply and reconnect a viewer across a gap. Check
+  stale edits, original receipts, no accidental recording or replay, and
+  [durable Input recovery](#durable-input-checks). A hold blocks immediate
+  delivery. Reopening never restarts a device.
+- [ ] **One paid outcome.** Interrupt mixed audio and video with a Tool
+  outstanding. Check actual per-sink positions, bounded context, no
+  duplicate execution, accurate charge or explicit uncertainty. Reuse
+  [Session checks](#managed-session-checks) for fencing and settlement.
+
+### Hook checks
+
+- [x] Native gate: original retry ordinals, Tool receipt versus model
+  projection, withheld answer and broadcast, Stop after receipt, observer
+  panic, three concurrent Asks, closed/foreign displays, conflicting vote
+  and consume-once replay.
+- [ ] **Same decision, one owner.** Exercise direct and resident Turns
+  with initial admission, changed Tool arguments, approvals, a completed
+  group, model retry and result filtering. Observe each actual boundary
+  once; never reuse stale approval or rewrite the receipt. Compare the
+  disabled path with existing behavior and allocations.
+- [ ] **Nested review.** Approve creation, deny one child effect and
+  leave another pending. Lose the reply and replace the reviewer or
+  writer. No blanket approval, stale vote or second dispatch.
+- [ ] **Fail safely.** Race Stop, lost owner and revocation with Defer.
+  Cover a timeout, invalid response, late continuation and failed
+  post-effect delivery. No unauthorized action, blocked cleanup, replay
+  or skipped settlement. A viewer cannot veto a completed operation.
+- [ ] **Completion and children.** Bound a requested follow-up across a
+  narrower child and a parent. No feedback loop, inherited device or
+  implicit execution after failure, cancellation or user interruption.
+- [ ] **Real adapter.** Reject an untrusted or changed command and an
+  unsupported required selector before activation. Exercise a bounded
+  supervised handler, changed recipient and lost acknowledgement. Keep
+  private content out of payloads, errors and ordinary diagnostics.
+
+### Composition checks
+
+- [x] Design review against `6af45d4c`: checked native recursion, placement,
+  root exclusion, MCP client/server and child-grant boundaries. Matched
+  all 32 original examples and diagrams to the discussion. Documentation
+  only; no compiled, device or provider qualification.
+
+- [x] Direct specialists: nested accounting, typed projection, Stop,
+  original offer revocation/regrant and bounded discovery. A1 placement
+  suite: parent, private and shared workers. Private child submission
+  and original Turn lookup survived worker change. Connected stdio
+  peer: separate Tool, prompt and exact resource grants.
+
+Extend [recursive delegation](../../../src/subagents.rs), [worker groups](../../../crates/aw-host/tests/component_workers.rs)
+and [the child handoff](../../../examples/sdk-client/README.md#recover-a-handoff-between-two-children).
+Use [one end-to-end interaction](COMPOSITION.md#bring-everything-together)
+for the joint checks, not a new test matrix.
+
+- [ ] **Two specialists, one parent.** Ask about the animation. Route
+  research to a dedicated worker and review to the actual parent.
+  Verify the query and exact diff each sees, permitted result and
+  original Turn. No microphone, transcript, extra grants or ambient
+  MCP credentials in either child.
+- [ ] **Recurse without widening.** Run a nested checker through named
+  and catalog offers. Check the same budget, policy and approval path.
+  Exhaust capacity, revoke an offer, change the harness or request an
+  incompatible placement. Never substitute the default or escape a limit.
+- [ ] **Progress under contention.** With the parent holding its root,
+  exercise a permitted immutable review and a conflicting write. No
+  nested wait on the parent's own claim. Keep Stop responsive, preserve
+  unrelated group members, and settle original effects after cancellation.
+- [ ] **Fresh versus persistent.** Distinct fresh calls share no private
+  state. Address an existing Session twice, lose a reply, interleave an
+  unrelated Input and reconnect. Recover only the original correlated
+  result, without re-creation, replay or answering from the latest Turn.
+- [ ] **Discovery and handoff.** Revoke or replace a ranked Tool between
+  disclosure and entry. No hidden name or fallback by alias. Interrupt
+  a recipient change at enqueue; reconcile one foreground owner or
+  leave routing fenced, never two speakers.
+- [ ] **MCP boundaries.** Exercise a prepared child Tool and bounded
+  prompt/resource reads. Reject stale, ungranted or unsupported content.
+  Check current server advertisements independently. No implicit model
+  call, privilege change, silent media conversion or duplicate charge.
+
+### Storage checks
+
+Use one behavioral suite for supported operations, not an engine-by-feature
+matrix. Extend the [managed scenarios](#managed-session-checks); test the
+real ownership boundary. Current local coverage:
+
+- Same scripted Core Agent on SQLite, JSONL and PostgreSQL: create,
+  first Turn, reopen, original receipt and scoped listing. PostgreSQL 18.7
+  on a disposable local socket: two service instances, one winning claim,
+  stale cursor rejection, tenant checks and writer replacement.
+- Borrowed SQLite and PostgreSQL transactions: reservation, admission
+  and workflow rollback or commit together; exact lookup and duplicate
+  refusal. These are owner-provisioned fixture relations, **not** AW DDL,
+  an enrolled payment system or a fault-injected ambiguous commit.
+- Optional erasure protocol passes suppression and interrupted cleanup
+  fixture. No stock enrollment. Host still owns its authenticated calls.
+  See [engine limits](../../docs/SDK.md#choose-a-session-store).
+
+- [ ] **Common contract.** Create, list a bounded page, reopen, fork and
+  advance history. Compare ordered receipts and exact admission across
+  owners. Race stale writers; keep a paid result if attachment loses CAS.
+  Refuse unsupported capabilities before disclosure or side effects.
+- [ ] **Application transaction.** In each SQL engine, abort after AW
+  admission but before workflow completion: no intent, consumed claim,
+  reservation or workflow change survives. On commit all survive once.
+  Lose the ACK and reconcile by the original key without another send.
+  Include [workflow-linked enqueue and fork](STORAGE.md#submit-and-fork-under-the-right-owner):
+  no wake before commit or on rollback; no live obligations on the fork.
+  Check the same semantics against a journal over application-native facts.
+- [ ] **Engine-specific.** JSONL: interrupted append, durable-before-effect
+  ordering, owner exclusion. SQLite: contention, reopen and recovery,
+  standalone file identity and no application schema takeover. PostgreSQL:
+  two real service instances, writer replacement, connection loss, rollback,
+  migration exclusion and tenant isolation on pooled reuse.
+- [ ] **Integration.** Exercise actual CLI and Host callers. Select each
+  SDK backend independently, inspect dependency cuts, and verify Full,
+  minimal, stateless and kernel builds. No PostgreSQL connection at local
+  startup or fallback on explicit configuration failure. Run the combined
+  workspace gate and compare representative admission, append, reopen and
+  listing costs against the SQLite baseline before changing defaults.
+- [ ] **Qualification.** Distinguish backend support, native platform and
+  distribution checks, consumer migration, recovery and erasure approval.
+  A passing shared suite alone qualifies none of the latter.
 
 ### Consumer API checks
 

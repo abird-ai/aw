@@ -773,8 +773,10 @@ Use unclaimed `Pending` items:
   other Queue ID and revision. Both need the same site, target and priority.
   Edit and move advance only the changed item's revision. Mailbox order is
   shown before priority and fairness; neither command runs anything.
-- `/pending pull ID REV` marks the item `Deleted` and returns its text as
-  an **unsent draft**. `/pending drop ID REV` (alias `/pending discard ID REV`)
+- `/pending pull ID REV` saves the text as an **unsent Agent draft** and
+  marks the item `Deleted` in one transaction. Use `/pending saved ID REV`
+  with the original ID and revision to reopen that draft after a lost reply.
+  `/pending drop ID REV` (alias `/pending discard ID REV`)
   deletes it without returning the text. Drop can also remove a local,
   unclaimed `Exact` item whose Turn has already passed. This exception
   doesn't allow editing, pulling or running it, or removing protected
@@ -832,10 +834,14 @@ cancels the wait without removing the unanswered prompt.
 If dispatch or effects are uncertain, or a Run lacks that evidence,
 inspect the original receipts instead. Don't resend.
 
-Both **pull** and **recover** need the matching SecretStore key, encrypted
-item and an otherwise empty interactive composer. They return the actual
-text **unsent** only after commit. If the handoff is lost or you exit, the
-Queue cannot supply a second copy. The composer quotes a leading slash
+Both **pull** and **recover ID REV** need a private audience, space in
+the staged plan, the original vault key and an empty interactive composer.
+They save an encrypted Agent draft before returning the text. It follows
+[staged Input permissions](#edit-staged-agent-inputs), not local composer
+privacy. Editing or submitting the composer copy does not remove the
+saved draft. Check the plan before sending a batch. If the draft has
+changed or been removed, `/pending saved` won't substitute another copy.
+The composer quotes a leading slash
 automatically: `//pending hold` sends the literal text `/pending hold` on
 Enter, subject to ordinary prompt templates. The extra slash escapes
 commands only; omit it in the text argument to `/pending edit` or `/queue`.

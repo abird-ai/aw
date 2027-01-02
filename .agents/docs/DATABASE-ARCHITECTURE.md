@@ -1,7 +1,7 @@
 # aw database, synchronization, identity and credential-storage architecture
 
 **Current SQLite contract:** v81 is a fresh baseline. The exclusive owner
-initializes a new database from [schema.sql](../../crates/aw-store/schema.sql).
+initializes a new database from [schema.sql](../../crates/aw-store-sqlite/schema.sql).
 Existing Stores require the unchanged AW `application_id` and `user_version = 81`.
 All older databases are refused. Neither owner nor direct mode performs an
 in-place migration. See [State](STATE.md) for backup and restore boundaries.

@@ -4,7 +4,7 @@ Author: @pvl
 Co-authors: GPT-6.3 Astra
 Owner: @pvl
 
-[Work and checks](TODO.md) · [Ordered model I/O](../provider-contracts-2026-12-20/MULTIMODAL.md)
+[Rust API and peer review](AUTHORING.md) · [Start with the experience](#one-conversation-from-the-callers-point-of-view) · [Work and checks](TODO.md) · [Ordered model I/O](../provider-contracts-2026-12-20/MULTIMODAL.md)
 
 ## Scope
 
@@ -13,6 +13,278 @@ repository tools. Keep one Agent, TurnMachine, ToolRegistry, ToolPolicy and
 authoritative TurnJournal. Applications choose policy and own their effects.
 Use [aw-tools](../../../crates/aw-tools/README.md) as the model: small direct
 operations, typed facts, borrowed data and thin adapters.
+
+## One conversation, from the caller's point of view
+
+**AW should be multimodal by design, not a text Agent with voice and
+video bolted on.** The same person should be able to speak, show, point,
+type, interrupt and return tomorrow without changing Agents. The same
+application should be able to offer that experience without changing
+databases.
+
+This is the proposed Rust design. For current APIs see the [SDK](../../docs/SDK.md)
+and [composition profiles](COMPOSITION.md#current-implementation).
+Start with the user experience; follow
+the links for the exact API examples, limits and failure behavior.
+[Shipped consumer APIs](#consumer-apis) and [open work](TODO.md#current-work)
+are separate.
+
+| Design | Responsibility | Start here |
+| --- | --- | --- |
+| [Sessions](SESSIONS.md) | Execution, Turns, children and checkpoints | [Prompt, attach, run or resume](SESSIONS.md#start-with-the-caller) |
+| [Inputs](INPUTS.md) | Editable multimodal intent and durable queues | [Stage, enqueue, edit, reorder or pull](INPUTS.md#an-editable-collection) |
+| [Realtime](REALTIME.md) | Live multimodal conversations, capture, dictation and streaming | [Six experiences, one API](REALTIME.md#the-experiences-to-design-for) |
+| [Hooks](HOOKS.md) | Execution lifecycle, interception and observation | [Select gates and observers together](HOOKS.md#protect-writes-and-observe-results) |
+| [Composition](COMPOSITION.md) | Recursive Agent Tools, execution environments and MCP | [Call a researcher and reviewer](COMPOSITION.md#bring-everything-together) |
+| [Storage](STORAGE.md) | SQLite, PostgreSQL, JSONL and application-owned persistence | [Choose who owns each fact](STORAGE.md#start-with-the-caller) |
+
+[Follow one review through the library](AUTHORING.md#follow-one-review-through-the-library),
+from the simplest prompt to a typed specialist and nested human review,
+or read the [comparison with Pi, Goose, Rig and OpenAI](AUTHORING.md#what-the-other-libraries-teach-us).
+These decisions apply across the six designs. They do not describe a
+separate SDK, runtime or product.
+
+### Ask, show, interrupt, return
+
+*“Why does this jump when I click here?”* The person asking is looking
+at a moving window. The answer depends on **which frame was on screen
+when they pointed**, not the screenshot available when the network
+request finishes.
+
+**1. Bind once.** A standalone caller can still use `agent.prompt(...)`.
+A managed application opens the original branch and selects its
+[review and disclosure rules](HOOKS.md#protect-writes-and-observe-results).
+The following is one connected example; `hooks` is the set shown there.
+
+```rust
+let branch = store.sessions(&access)
+    .open(&session_id, &branch_id).await?;
+
+let controller = controller.with_hooks(hooks)?;
+let mut session = controller.attach(agent, branch.journal(), verify_input)?;
+
+let inputs = session.inputs();
+let updates = session.watch().open().await?;
+```
+
+The application can supply its own journal in place of `branch.journal()`.
+Give the editor `inputs` and the viewer `updates` before the conversation
+borrows the Session. Neither handle owns the drive. A viewer joining later
+needs current disclosure rights, not a microphone or a new model call.
+
+**2. Show the problem.** Open the [conversation](REALTIME.md#ask-about-what-you-see)
+on that Session. The microphone, window and pointer are three tracks
+in one [take](REALTIME.md#what-does-this-mean). Sending the screen to
+a remote model requires a decision *before the first frame leaves*.
+“Show me where” permits neither a click nor a write. [Guidance and
+control](REALTIME.md#show-guide-or-act) have their own boundaries.
+Authorizing the eventual prompt cannot retroactively authorize an upload.
+An incompatible route must explain what it cannot preserve, not quietly
+replace the demonstration with a caption.
+
+**3. Answer naturally.** The model can speak and show a diagram. If a
+whole-answer check is required, both wait for release. If the user talks
+over the answer, [silence playback immediately](REALTIME.md#when-the-user-talks-over-an-answer).
+What was generated, what was released and what was actually presented
+are different facts. A late frame must not bring the old answer back.
+
+**4. Decide what happens next.** “Actually, compare it with this clip”
+can be a [new live take with a reference](REALTIME.md#add-typed-text-to-a-live-take).
+“Fix it, but leave the tests alone” can be an explicitly targeted
+[steer](INPUTS.md#steering-and-follow-ups) if that Turn is still running.
+A proposed write follows ordinary approval and Tool policy. An interrupted
+speaker does not prove an interrupted write. If the outcome is unknown,
+inspect the original operation before acting again.
+
+For the [multi-Agent version](COMPOSITION.md#bring-everything-together),
+the parent can delegate research to a private worker and review to a
+specialist in the parent's environment. Pass the exact change under review,
+not the entire screen or an implicit right to modify the workspace.
+[Check nested approvals](HOOKS.md#review-pending-actions) at the original
+owner, not through a general “trust this reviewer” switch.
+
+**5. Keep the work, not the devices.** To leave a note for tomorrow,
+[dictate a draft](REALTIME.md#dictate-a-draft). To keep the demonstration,
+[save a recording explicitly](REALTIME.md#save-a-demonstration-instead-of-sending-it).
+These are alternatives, not automatic copies of what just happened.
+A user who chose not to record cannot recover expired frames later.
+Here the user edits a saved note and attaches a clip already in custody:
+
+```rust
+// The editor holds a saved draft, not a live recording handle.
+let mut edit = inputs.edit(&draft).await?;
+edit.attach(reference_clip);
+let saved = edit.save(edit_key).await?;
+
+// Only on Send, after the user has reviewed that exact revision:
+let pending = inputs.enqueue_draft(&saved, send_key).await?;
+```
+
+While the conversation owns the drive, the editor can save, reorder or
+submit work without driving the Agent. Once the call releases its borrow,
+the same Session can use
+[ordinary `run_next`](INPUTS.md#start-with-the-caller). There is no
+second loop polling the queue in parallel. To find this particular
+answer, [follow the returned submission](INPUTS.md#wait-for-my-submission),
+not the next Turn that happens to finish.
+
+### What survives a disconnect?
+
+| The user says… | Recover | Never infer |
+| --- | --- | --- |
+| “Show me where we were.” | [Authorized snapshot and committed changes](REALTIME.md#join-follow-and-reconnect) | Permission to capture or run |
+| “I want to finish editing.” | [Saved revision and attachments](INPUTS.md#after-a-crash) | That a partial transcript was saved |
+| “Did you send it?” | [Original take receipt](REALTIME.md#add-typed-text-to-a-live-take) or [queue receipt](INPUTS.md#a-lost-reply-must-not-pop-twice) | That a lost reply means nothing happened |
+| “Did that write finish?” | [Original Tool and settlement evidence](HOOKS.md#recovery-and-replay) | That an observer failure undid the effect |
+| “Continue the interrupted Turn.” | [An eligible, explicitly claimed checkpoint](SESSIONS.md#checkpoint-completed-work-not-a-future-send) | That reconnecting a call resumes a Turn |
+
+The initial checkpoint path **does not** resume this live, hook-bearing
+example. Reopening a saved draft, resuming a viewer and continuing a
+verified Read group solve different problems.
+
+### What composes across the six designs
+
+- **[Dynamic Tool discovery](COMPOSITION.md#discover-before-disclosing)** — large specialist and MCP catalogs without sending every schema to every model request.
+- **[Retrieval and context composition](COMPOSITION.md#discover-before-disclosing)** — application-selected indexes and evidence without mandatory vector database dependencies.
+- **[Explicit Agent handoffs](COMPOSITION.md#who-answers-next)** — distinguish asking another Agent from transferring conversational responsibility.
+- **[Transaction-local Input submission](STORAGE.md#submit-and-fork-under-the-right-owner)** — commit application workflow changes and AW submissions together.
+- **[Explicit branching](STORAGE.md#submit-and-fork-under-the-right-owner)** — explore alternative approaches without duplicating execution obligations.
+- **[Nested progress observation](COMPOSITION.md#typed-specialist-boundaries)** — follow children without starting additional execution loops.
+- **[Actionable failure semantics](AUTHORING.md#make-failure-actionable)** — distinguish rejection, conflict, proven non-dispatch, uncertain execution and failed result delivery.
+- **[Optional observability](AUTHORING.md#stream-without-a-second-run)** — derive tracing and timing from existing execution identities without imposing a telemetry backend.
+
+### Implementation order
+
+- Compile [the proposed caller examples](AUTHORING.md) against public
+  exports first. Reconcile the direct and managed result, typed Tool and
+  projection contracts before migrating implementations. No SDK caller
+  should have to import the CLI.
+- Settle the [Session and journal boundary](SESSIONS.md#migration-boundary)
+  together with [storage ownership](STORAGE.md#rollout) and
+  [Input delivery](INPUTS.md#migration-boundary). Port existing Rust
+  callers together. Do not wait for a PostgreSQL rollout to make the
+  execution model coherent.
+- Use [existing hook owners](HOOKS.md#build-on-what-ships) and one
+  [audio **and video** path](REALTIME.md#delivery-order) from the first
+  live integration. Exercise a silent demonstration and speech with a
+  shared window through the same driver. Avoid an audio-only core that
+  has to be redesigned for video.
+- Exercise [specialist composition](COMPOSITION.md#implementation-order)
+  against the same driver. Start with one named call, then reuse it for
+  multiple specialists, constrained recursion and catalog selection.
+- Qualify actual backends, live transports, providers and devices where
+  their guarantees are needed. Use [the same demonstration](TODO.md#realtime-checks)
+  to check the boundaries together. No source break authorizes a storage
+  migration, new device permission or downstream rollout.
+
+The desired outcome is **more capability with fewer concepts, fewer
+methods and less integration code**. A text-only caller still needs none
+of the media, hook or storage machinery.
+
+## Managed Sessions
+
+[Session, Turn and checkpoint design](SESSIONS.md) · [Migration and checks](TODO.md#managed-sessions)
+
+Bind once with `controller.attach`; use `session.turn(&selection)` for
+`run_next` or an explicit, eligible `resume`. Children use the same
+execution path. One journal owns the evidence. Checkpoint and erasure
+enrollment remain separate from the ordinary managed driver.
+
+## Durable Inputs
+
+[Input design and API examples](INPUTS.md) · [Work](TODO.md#durable-inputs) · [Checks](TODO.md#durable-input-checks)
+
+An Input is editable intent. A Turn is an admitted execution. The journal
+records immutable evidence. Keep a scoped `session.inputs()` handle usable
+while the Agent is running. Stage, enqueue, reorder, change content and
+attachments, or [pull into a saved draft](INPUTS.md#pull-is-a-durable-transfer)
+without losing the last copy. A claim ends editing. Follow-ups start new
+Turns; steering and interrupts target one exact live Turn.
+
+The [private SQLite client](../../docs/SDK.md#edit-and-follow-a-native-submission)
+supports text, anchored draft edits, keyed transfers and exact waits.
+Build on the [existing owners](INPUTS.md#what-already-exists), not on a
+second mailbox. The target includes durable multimodal composition; current
+private prompt media support does not imply queued or same-Turn support.
+
+## Live multimodal
+
+[Conversation API](REALTIME.md) · [Work](TODO.md#live-multimodal) · [Checks](TODO.md#realtime-checks)
+
+The first [finite SDK profile](../../docs/SDK.md#submit-a-timed-demonstration)
+uses explicitly supplied clips and one in-memory Session claim. The
+broader experience below is the design target.
+
+Show a camera, share a window, point, speak or type in one conversation.
+`session.conversation(&selection)` binds typed inputs and outputs; a
+[take](REALTIME.md#what-does-this-mean) groups simultaneous tracks into one
+Input. Ordered parts still describe discrete content. One controller
+drives ordinary Turns. Neither a frame nor a connection starts a Turn.
+
+- [Dictate into a draft](REALTIME.md#dictation-is-composition), keep a
+  clip, or submit an authorized live take. Do not record implicitly.
+- [Watch](REALTIME.md#watch-without-driving) committed facts and optional
+  previews without opening a device or taking execution custody.
+- Negotiate [the actual combination](REALTIME.md#negotiate-the-whole-operation).
+  No silent conversion to text, screenshot substitution or second model.
+
+## Execution hooks
+
+[Authoring API and examples](HOOKS.md) · [Work](TODO.md#execution-hooks) · [Checks](TODO.md#hook-checks)
+
+`before` selects a typed gate for a pending decision. `on` observes a
+released fact. Keep [Next and Defer](HOOKS.md#one-flow-two-verbs), exact
+registration and existing Event owners. Cover [main lifecycle points](HOOKS.md#lifecycle-catalog)
+without giving a hook new authority. Reviewing a normal finish must never
+delay Stop, mute, revocation or required settlement.
+
+## Agent composition
+
+[Caller API and examples](COMPOSITION.md) · [Work](TODO.md#agent-composition) · [Checks](TODO.md#composition-checks)
+
+Use the same configured Agent directly, as a model-callable Tool, or
+through an explicitly selected MCP projection. Compose focused specialists
+recursively without another execution loop.
+
+- `reviewer.as_tool(...)` offers a [fresh focused execution](COMPOSITION.md#fresh-focused-execution).
+  `reviewer_session.as_tool(...)` addresses a [persistent collaborator](COMPOSITION.md#continuing-an-existing-specialist).
+  Never copy a running Agent to implement the first, or start a second
+  driver to implement the second.
+- [Named Tools and a catalog](COMPOSITION.md#named-tools-and-the-agent-constructor)
+  present the same authorized delegation path. The model chooses a task
+  and an eligible capability, not the child's credentials or resource limits.
+- [Placement belongs to the binding](COMPOSITION.md#execution-environments-are-an-independent-choice).
+  A reviewer can run with the parent while a researcher uses a private
+  worker. **Shared execution is not shared authority.** Workspace access,
+  funding, physical limits and Session history remain distinct.
+- [MCP Tools, prompts, resources and skills](COMPOSITION.md#mcp-servers-prompts-skills-and-resources)
+  retain source and trust boundaries. Discovery does not grant access or
+  turn retrieved content into system instructions.
+
+## Composable storage
+
+[Store design and API examples](STORAGE.md) · [Work](TODO.md#composable-storage) · [Checks](TODO.md#storage-checks)
+
+Make SQLite, PostgreSQL and JSONL first-class choices in the standard AW
+distribution. SQLite remains the local default. The [SDK](../../docs/SDK.md#choose-a-session-store)
+now separates local SQLite and JSONL from an optional PostgreSQL adapter
+for provisioned application projections. Full Host service parity and
+distribution defaults remain separate qualification decisions.
+
+- [Use AW's Store](STORAGE.md#start-with-the-caller) for a standalone
+  application. Select a backend without teaching the Agent about databases.
+- [Embed AW operations](STORAGE.md#application-owned-transactions) in an
+  application's native transaction. One commit covers the AW intent and
+  local business decision. AW never commits behind the application's back.
+- [Bring your own Store](STORAGE.md#abird-platform) when the application
+  already owns those facts. Reuse AW's validation and transitions without
+  adopting an AW schema or recording the same operation twice.
+
+These designs meet at [one journal owner per execution](SESSIONS.md#one-journal-owner).
+Link parent and child evidence without duplicating either history.
+Execution and checkpoint recovery change together. Storage extraction,
+production qualification and downstream adoption have separate decisions.
+The remaining sections describe the existing SDK work, not the new signatures.
 
 ## Consumer APIs
 
@@ -35,6 +307,10 @@ Run before explicit reactivation. See [worker lifetimes](../../docs/SDK.md#hoste
 
 ## One breaking Rust change
 
+This table describes the **earlier** coordinated migration. The next
+[caller API](AUTHORING.md#one-way-to-ask-one-kind-of-result) changes Rust
+construction and call signatures, not the underlying validation contracts.
+
 The [SDK migration guide](../../docs/SDK.md#port-a-rust-host) covers the
 coordinated source change. Keep the ordinary text call. Replace implementor
 contracts that allowed contradictory states, without a parallel `V2` family.
@@ -55,8 +331,12 @@ caches or dependencies.
 
 ## Agent entry
 
+At `6af45d4c` the shipped calls look like this. For the **replacement**
+and the exact callback and accepted-answer semantics, use
+[the common Rust surface](AUTHORING.md#one-way-to-ask-one-kind-of-result).
+
 ```rust
-// Everyday text. No parts, options builder or new result type to learn.
+// Current direct calls, before the proposed caller migration.
 let turn = agent.prompt("Summarise this change.", cancel_text, on_event).await?;
 
 // Select a provider for this submission. Omitting using() uses the default.
@@ -372,7 +652,7 @@ fn prepare_context<'a>(&'a self, read: ContextRead<'a>)
 - `start_invocation` accepts only a typed start and its exact attempt proof.
   Distinguish ordinary from opening retry following a settled refusal. Only
   the latter may return the owner's budget deferral; never dispatch on it.
-  Route all starts through this path, including [delegated budget accounting](../../../crates/aw-store/src/journal/delegated.rs).
+  Route all starts through this path, including [delegated budget accounting](../../../crates/aw-store-sqlite/src/journal/delegated.rs).
   Guard against bypass via generic append and double reservation.
 - `finish` moves the Turn with optional failure evidence and borrows indexed
   source updates. Retain paid settlement even on lost attachment authority.
@@ -382,7 +662,7 @@ fn prepare_context<'a>(&'a self, read: ContextRead<'a>)
   plain path: `admission.into_plain()?` returns the existing start and
   source only when no stronger evidence is required. Reject unsupported
   requirements **before** the effect, never by dropping fields at finish.
-  Preserve [JSONL](../../../crates/aw-store-jsonl/src/lib.rs) and [Store](../../../crates/aw-store/src/journal.rs)
+  Preserve [JSONL](../../../crates/aw-store-jsonl/src/lib.rs) and [Store](../../../crates/aw-store-sqlite/src/journal.rs)
   semantics, including writer epochs and compare-and-swap.
 
 ## Settlement and lifecycle

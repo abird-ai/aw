@@ -1,7 +1,7 @@
 # Durable State
 
-**SQLite schema v81 is a fresh baseline.** The [Store](../../crates/aw-store/src/lib.rs)
-initializes new databases from [schema.sql](../../crates/aw-store/schema.sql)
+**SQLite schema v81 is a fresh baseline.** The [Store](../../crates/aw-store-sqlite/src/lib.rs)
+initializes new databases from [schema.sql](../../crates/aw-store-sqlite/schema.sql)
 alone. Existing Stores require AW's unchanged `application_id` and
 `user_version = 81`. AW refuses every older schema, including v80. There is
 no in-place migration. Keep older State intact and start in a separate,
